@@ -267,7 +267,7 @@ object RadioCommander : TextToSpeech.OnInitListener {
             c.play()
             statusDetail = "Wznowiono transmisję"
         } else {
-            playRadioPreset(Catalog.radios)
+            playRadioPreset(Catalog.radios[3])
         }
         notifyUi()
     }
@@ -1413,7 +1413,7 @@ class MainActivity : AppCompatActivity() {
             if (query.isNotBlank()) {
                 RadioCommander.processVoiceCommand(query)
             } else {
-                RadioCommander.playRadioPreset(Catalog.radios)
+                RadioCommander.playRadioPreset(Catalog.radios[3])
             }
         }
     }
