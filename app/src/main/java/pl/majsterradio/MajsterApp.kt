@@ -479,7 +479,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
 
     private fun openStreamWithRedirects(urlStr: String): InputStream {
         var currentUrl = urlStr
-        repeat(5) {
+        for (step in 0 until 5) {
             val conn = (URL(currentUrl).openConnection() as HttpURLConnection).apply {
                 instanceFollowRedirects = false
                 connectTimeout = 10000
