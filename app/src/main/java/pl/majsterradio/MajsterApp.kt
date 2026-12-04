@@ -33,6 +33,8 @@ import androidx.activity.OnBackPressedCallback
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -49,6 +51,8 @@ class MainActivity : AppCompatActivity() {
     private var activeBottomTab = 1
     private var openChannelPodcast: PodcastPreset? = null
 
+    private lateinit var topBarContainer: LinearLayout
+    private lateinit var bottomDockContainer: LinearLayout
     private lateinit var mainContentScroll: ScrollView
     private lateinit var mainDeckContainer: LinearLayout
     private lateinit var channelOverlayHost: FrameLayout
@@ -84,7 +88,7 @@ class MainActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window.statusBarColor = Color.parseColor("#08090C")
-        window.navigationBarColor = Color.parseColor("#08090C")
+        window.navigationBarColor = Color.parseColor("#0A0C10")
 
         RadioCommander.init(this)
         buildSpinner2049Screen()
@@ -100,8 +104,10 @@ class MainActivity : AppCompatActivity() {
             }
         })
 
-        RadioCommander.onStateChanged = { refreshSpinnerUi() }
-        RadioCommander.onProgressTick = { posMs, durMs -> updateLiveProgressUi(posMs, durMs) }
+        // Zawsze bezpieczne odswiezanie na watku UI!
+        RadioCommander.onStateChanged = { runOnUiThread { refreshSpinnerUi() } }
+        RadioCommander.onProgressTick = { posMs, durMs -> runOnUiThread { updateLiveProgressUi(posMs, durMs) } }
+
         refreshSpinnerUi()
         checkVoiceIntent(intent)
     }
@@ -153,10 +159,10 @@ class MainActivity : AppCompatActivity() {
             layoutParams = FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT)
         }
 
-        val topBar = LinearLayout(this).apply {
+        topBarContainer = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(16), dp(14), dp(16), dp(12))
+            setPadding(dp(14), dp(12), dp(14), dp(10))
         }
 
         val leftBrandCol = LinearLayout(this).apply {
@@ -170,84 +176,67 @@ class MainActivity : AppCompatActivity() {
         }
         titleLine.addView(View(this).apply {
             background = roundedPanel("#FF9E00", "#FF6D00", "#FFB74D", radiusDp = 8)
-            layoutParams = LinearLayout.LayoutParams(dp(7), dp(13)).apply { setMargins(0, 0, dp(8), 0) }
+            layoutParams = LinearLayout.LayoutParams(dp(6), dp(14)).apply { setMargins(0, 0, dp(7), 0) }
         })
         titleLine.addView(TextView(this).apply {
-            text = "K-2049 "
+            text = "K-2049 // SPINNER"
             setTextColor(Color.WHITE)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 19f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 16.5f)
             typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
-            letterSpacing = 0.06f
-        })
-        titleLine.addView(TextView(this).apply {
-            text = "// "
-            setTextColor(Color.parseColor("#FF7A00"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 19f)
-            typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
-        })
-        titleLine.addView(TextView(this).apply {
-            text = "AUDIO"
-            setTextColor(Color.WHITE)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 19f)
-            typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+            isSingleLine = true
+            ellipsize = TextUtils.TruncateAt.END
+            letterSpacing = 0.04f
         })
         leftBrandCol.addView(titleLine)
 
-        leftBrandCol.addView(TextView(this).apply {
-            text = "SPINNER"
-            setTextColor(Color.WHITE)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 18f)
-            typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
-            letterSpacing = 0.08f
-            setPadding(dp(15), 0, 0, dp(4))
-        })
-
         headerFreqText = TextView(this).apply {
-            text = "LOCAL AI // JOI OFFLINE • 98.4 MHZ"
+            text = "JOI OFFLINE • 98.4 MHZ"
             setTextColor(Color.parseColor("#00DCEB"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.5f)
             typeface = Typeface.MONOSPACE
-            letterSpacing = 0.10f
-            setPadding(dp(2), 0, 0, 0)
+            isSingleLine = true
+            ellipsize = TextUtils.TruncateAt.END
+            letterSpacing = 0.08f
+            setPadding(dp(2), dp(3), dp(4), 0)
         }
         leftBrandCol.addView(headerFreqText)
-        topBar.addView(leftBrandCol)
+        topBarContainer.addView(leftBrandCol)
 
         speakerMuteBtn = TextView(this).apply {
             text = "🔊"
             gravity = Gravity.CENTER
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
-            background = ripplePanel("#151920", "#0E1117", "#66FF8A00", radiusDp = 16)
-            layoutParams = LinearLayout.LayoutParams(dp(38), dp(46)).apply { setMargins(dp(6), 0, dp(10), 0) }
+            background = ripplePanel("#151920", "#0E1117", "#66FF8A00", radiusDp = 14)
+            layoutParams = LinearLayout.LayoutParams(dp(38), dp(42)).apply { setMargins(dp(4), 0, dp(8), 0) }
             setOnClickListener {
                 RadioCommander.ttsMuted = !RadioCommander.ttsMuted
                 refreshSpinnerUi()
             }
         }
-        topBar.addView(speakerMuteBtn)
+        topBarContainer.addView(speakerMuteBtn)
 
         val noirBox = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(11), dp(8), dp(10), dp(8))
+            setPadding(dp(10), dp(7), dp(9), dp(7))
             background = ripplePanel("#15181F", "#0D1015", "#77B85D00", radiusDp = 14)
             setOnClickListener { toggleBackgroundGuard() }
         }
         val noirTextCol = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(0, 0, dp(8), 0)
+            setPadding(0, 0, dp(7), 0)
         }
         noirTextCol.addView(TextView(this).apply {
             text = "TRYB BUDOWA\n/ JOI TŁO"
             setTextColor(Color.WHITE)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.5f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 9f)
             typeface = Typeface.create("sans-serif-black", Typeface.BOLD)
-            letterSpacing = 0.05f
+            letterSpacing = 0.04f
         })
         noirStatusSub = TextView(this).apply {
             text = "WYŁ. • ZGAŚ EKRAN"
             setTextColor(Color.parseColor("#8A99AD"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 8.5f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 8f)
             typeface = Typeface.MONOSPACE
             setPadding(0, dp(2), 0, 0)
         }
@@ -255,12 +244,12 @@ class MainActivity : AppCompatActivity() {
         noirBox.addView(noirTextCol)
 
         noirSwitchView = NoirSwitchPillView(this).apply {
-            layoutParams = LinearLayout.LayoutParams(dp(38), dp(24))
+            layoutParams = LinearLayout.LayoutParams(dp(36), dp(22))
         }
         noirBox.addView(noirSwitchView)
-        topBar.addView(noirBox)
+        topBarContainer.addView(noirBox)
 
-        screenVertical.addView(topBar)
+        screenVertical.addView(topBarContainer)
         screenVertical.addView(View(this).apply {
             setBackgroundColor(Color.parseColor("#1D242E"))
             layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(1))
@@ -273,7 +262,7 @@ class MainActivity : AppCompatActivity() {
         mainContentScroll = ScrollView(this).apply { isFillViewport = true }
         mainDeckContainer = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(14), dp(14), dp(14), dp(22))
+            setPadding(dp(14), dp(14), dp(14), dp(20))
         }
 
         terminalSectionWrap = buildVoightKampffCard()
@@ -298,9 +287,20 @@ class MainActivity : AppCompatActivity() {
         middleFrame.addView(channelOverlayHost)
 
         screenVertical.addView(middleFrame)
-        screenVertical.addView(buildBottomDock())
+
+        bottomDockContainer = buildBottomDock()
+        screenVertical.addView(bottomDockContainer)
 
         rootFrame.addView(screenVertical)
+
+        // Odsuniecie od paska stanu u gory i systemowych przyciskow Androida na dole!
+        ViewCompat.setOnApplyWindowInsetsListener(rootFrame) { _, insets ->
+            val sysBars = insets.getInsets(WindowInsetsCompat.Type.systemBars())
+            topBarContainer.setPadding(dp(14), sysBars.top + dp(10), dp(14), dp(10))
+            bottomDockContainer.setPadding(dp(14), dp(8), dp(14), sysBars.bottom + dp(12))
+            insets
+        }
+
         setContentView(rootFrame)
     }
 
@@ -952,7 +952,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun buildBottomDock(): LinearLayout = LinearLayout(this).apply {
         orientation = LinearLayout.VERTICAL
-        setPadding(dp(14), dp(8), dp(14), dp(14))
+        setPadding(dp(14), dp(8), dp(14), dp(16))
         setBackgroundColor(Color.parseColor("#0A0C10"))
 
         val playerConsole = LinearLayout(context).apply {
@@ -1145,7 +1145,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun refreshSpinnerUi() {
-        headerFreqText.text = "LOCAL AI // JOI OFFLINE • ${RadioCommander.frequencyTag}"
+        headerFreqText.text = "JOI OFFLINE • ${RadioCommander.frequencyTag}"
         speakerMuteBtn.text = if (RadioCommander.ttsMuted) "🔇" else "🔊"
 
         noirSwitchView.checked = RadioCommander.guardEnabled
@@ -1195,7 +1195,9 @@ class MainActivity : AppCompatActivity() {
             ActivityCompat.requestPermissions(this, missing.toTypedArray(), 202)
             return
         }
-        ContextCompat.startForegroundService(this, Intent(this, VoiceGuardService::class.java))
+        runCatching {
+            ContextCompat.startForegroundService(this, Intent(this, VoiceGuardService::class.java))
+        }
     }
 
     private fun startQuickVoiceCommand() {
@@ -1217,7 +1219,9 @@ class MainActivity : AppCompatActivity() {
         val audioOk = ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
         if (reqCode == 101 && audioOk) startQuickVoiceCommand()
         if (reqCode == 202 && audioOk) {
-            ContextCompat.startForegroundService(this, Intent(this, VoiceGuardService::class.java))
+            runCatching {
+                ContextCompat.startForegroundService(this, Intent(this, VoiceGuardService::class.java))
+            }
         }
     }
 
