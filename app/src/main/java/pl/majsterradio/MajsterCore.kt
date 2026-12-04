@@ -526,7 +526,7 @@ object RadioCommander {
    private fun ensurePlaybackServiceRunning() {
         val ctx = appContext ?: return
         try {
-            androidx.core.content.ContextCompat.startForegroundService(ctx, Intent(ctx, PlaybackService::class.java))
+            ctx.startService(Intent(ctx, PlaybackService::class.java))
         } catch (_: Throwable) {}
     }
 
