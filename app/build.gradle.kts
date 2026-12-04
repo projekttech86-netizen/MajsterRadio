@@ -10,7 +10,7 @@ android {
     defaultConfig {
         applicationId = "pl.majsterradio"
         minSdk = 26
-        targetSdk = 35
+        targetSdk = 34
         versionCode = 23
         versionName = "2.3-JOI-OFFLINE"
 
