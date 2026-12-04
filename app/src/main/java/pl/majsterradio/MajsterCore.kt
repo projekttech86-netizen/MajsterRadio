@@ -1227,7 +1227,6 @@ class VoiceGuardService : Service() {
     private var wakeLock: PowerManager.WakeLock? = null
     private var workerThread: Thread? = null
     @Volatile private var running = false
-    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     override fun onCreate() {
         super.onCreate()
@@ -1250,7 +1249,11 @@ class VoiceGuardService : Service() {
             .setOngoing(true)
             .build()
 
-        startForeground(2049, notif)
+        if (Build.VERSION.SDK_INT >= 34) {
+            startForeground(2049, notif, android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
+        } else {
+            startForeground(2049, notif)
+        }
 
         val pm = getSystemService(PowerManager::class.java)
         wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "MajsterRadio::JoiGuardLock").apply {
@@ -1277,96 +1280,81 @@ class VoiceGuardService : Service() {
                 sr, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT
             ).coerceAtLeast(3200)
 
-            val rec = try {
-                AudioRecord(
-                    MediaRecorder.AudioSource.VOICE_COMMUNICATION,
-                    sr,
-                    AudioFormat.CHANNEL_IN_MONO,
-                    AudioFormat.ENCODING_PCM_16BIT,
-                    minBuf * 2
-                )
-            } catch (_: SecurityException) {
-                updateGuardUi("BRAK UPRAWNIEŃ MIKROFONU")
-                return@Thread
-            }
-
-            if (rec.state != AudioRecord.STATE_INITIALIZED) {
-                rec.release()
-                updateGuardUi("MIKROFON ZAJĘTY")
-                return@Thread
-            }
-
-            val aec = runCatching {
-                if (AcousticEchoCanceler.isAvailable()) AcousticEchoCanceler.create(rec.audioSessionId)?.apply { enabled = true } else null
-            }.getOrNull()
-            val ns = runCatching {
-                if (NoiseSuppressor.isAvailable()) NoiseSuppressor.create(rec.audioSessionId)?.apply { enabled = true } else null
-            }.getOrNull()
-
             val frame = ShortArray(1024)
-            val preRoll = ArrayDeque<ShortArray>(8)
-            val burstSamples = ArrayList<Short>(sr * 5)
-            var rollingFloor = 0.012f
-            var inBurst = false
-            var quietFrames = 0
-            var lastTriggerMs = 0L
+            var rollingFloor = 0.014f
 
-            try {
-                rec.startRecording()
-                while (running && !Thread.currentThread().isInterrupted) {
-                    if (JoiAssistant.isBusyListeningOrSpeaking) {
-                        Thread.sleep(120)
-                        continue
-                    }
-
-                    val n = rec.read(frame, 0, frame.size)
-                    if (n <= 0) continue
-
-                    var sumSq = 0.0
-                    for (i in 0 until n) {
-                        val v = frame[i] / 32768.0
-                        sumSq += v * v
-                    }
-                    val rms = sqrt(sumSq / n).toFloat()
-
-                    if (!inBurst) {
-                        rollingFloor = (rollingFloor * 0.96f + rms * 0.04f).coerceIn(0.008f, 0.08f)
-                        if (preRoll.size >= 6) preRoll.removeFirst()
-                        preRoll.addLast(frame.copyOf(n))
-
-                        val now = System.currentTimeMillis()
-                        if (rms > (rollingFloor * 2.6f).coerceAtLeast(0.028f) && now - lastTriggerMs > 4000L) {
-                            inBurst = true
-                            quietFrames = 0
-                            burstSamples.clear()
-                            preRoll.forEach { chunk -> for (s in chunk) burstSamples.add(s) }
-                        }
-                    } else {
-                        for (i in 0 until n) burstSamples.add(frame[i])
-                        if (rms < (rollingFloor * 1.6f).coerceAtLeast(0.018f)) {
-                            quietFrames++
-                        } else {
-                            quietFrames = 0
-                        }
-
-                        if (quietFrames >= 10 || burstSamples.size >= sr * 4) {
-                            inBurst = false
-                            val captured = burstSamples.toShortArray()
-                            burstSamples.clear()
-                            if (captured.size in (sr / 2)..(sr * 5)) {
-                                lastTriggerMs = System.currentTimeMillis()
-                                serviceScope.launch {
-                                    JoiAssistant.handleStandbyBurstPcm(applicationContext, captured)
-                                }
-                            }
-                        }
-                    }
+            while (running && !Thread.currentThread().isInterrupted) {
+                if (JoiAssistant.isBusyListeningOrSpeaking) {
+                    Thread.sleep(250)
+                    continue
                 }
-            } catch (_: InterruptedException) {
-            } finally {
-                runCatching { aec?.release() }
-                runCatching { ns?.release() }
-                runCatching { rec.stop(); rec.release() }
+
+                val rec = try {
+                    AudioRecord(
+                        MediaRecorder.AudioSource.VOICE_COMMUNICATION,
+                        sr,
+                        AudioFormat.CHANNEL_IN_MONO,
+                        AudioFormat.ENCODING_PCM_16BIT,
+                        minBuf * 2
+                    )
+                } catch (_: Throwable) {
+                    updateGuardUi("BRAK UPRAWNIEŃ MIKROFONU")
+                    return@Thread
+                }
+
+                if (rec.state != AudioRecord.STATE_INITIALIZED) {
+                    runCatching { rec.release() }
+                    Thread.sleep(1000)
+                    continue
+                }
+
+                val aec = runCatching {
+                    if (AcousticEchoCanceler.isAvailable()) AcousticEchoCanceler.create(rec.audioSessionId)?.apply { enabled = true } else null
+                }.getOrNull()
+                val ns = runCatching {
+                    if (NoiseSuppressor.isAvailable()) NoiseSuppressor.create(rec.audioSessionId)?.apply { enabled = true } else null
+                }.getOrNull()
+
+                var triggeredWake = false
+                try {
+                    rec.startRecording()
+                    var loudFrames = 0
+                    while (running && !Thread.currentThread().isInterrupted && !JoiAssistant.isBusyListeningOrSpeaking) {
+                        val n = rec.read(frame, 0, frame.size)
+                        if (n <= 0) continue
+
+                        var sumSq = 0.0
+                        for (i in 0 until n) {
+                            val v = frame.get(i) / 32768.0
+                            sumSq += v * v
+                        }
+                        val rms = sqrt(sumSq / n).toFloat()
+
+                        if (rms > (rollingFloor * 2.8f).coerceAtLeast(0.032f)) {
+                            loudFrames++
+                            if (loudFrames >= 4) {
+                                triggeredWake = true
+                                break
+                            }
+                        } else {
+                            loudFrames = 0
+                            rollingFloor = (rollingFloor * 0.96f + rms * 0.04f).coerceIn(0.008f, 0.08f)
+                        }
+                    }
+                    runCatching { rec.stop() }
+                } catch (_: Throwable) {
+                } finally {
+                    runCatching { aec?.release() }
+                    runCatching { ns?.release() }
+                    runCatching { rec.release() }
+                }
+
+                if (triggeredWake && running) {
+                    kotlinx.coroutines.runBlocking {
+                        JoiAssistant.triggerStandbyWakeSession(applicationContext)
+                    }
+                    Thread.sleep(1500)
+                }
             }
         }.apply { start() }
     }
