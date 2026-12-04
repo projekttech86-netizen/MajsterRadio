@@ -1,26 +1,20 @@
 package pl.majsterradio
 
 import android.content.Context
+import android.content.Intent
 import android.media.AudioAttributes
 import android.media.AudioFormat
-import android.media.AudioRecord
 import android.media.AudioTrack
-import android.media.MediaRecorder
-import android.media.audiofx.AcousticEchoCanceler
-import android.media.audiofx.NoiseSuppressor
 import android.media.audiofx.PresetReverb
 import android.os.Bundle
+import android.speech.RecognitionListener
+import android.speech.RecognizerIntent
+import android.speech.SpeechRecognizer
 import android.speech.tts.TextToSpeech
+import android.speech.tts.UtteranceProgressListener
+import android.speech.tts.Voice
 import android.util.Log
-import com.k2fsa.sherpa.onnx.FeatureConfig
-import com.k2fsa.sherpa.onnx.OfflineModelConfig
-import com.k2fsa.sherpa.onnx.OfflineRecognizer
-import com.k2fsa.sherpa.onnx.OfflineRecognizerConfig
-import com.k2fsa.sherpa.onnx.OfflineTts
-import com.k2fsa.sherpa.onnx.OfflineTtsConfig
-import com.k2fsa.sherpa.onnx.OfflineTtsModelConfig
-import com.k2fsa.sherpa.onnx.OfflineTtsVitsModelConfig
-import com.k2fsa.sherpa.onnx.OfflineWhisperModelConfig
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -28,59 +22,37 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
-import okhttp3.OkHttpClient
-import okhttp3.Request
-import org.apache.commons.compress.archivers.tar.TarArchiveInputStream
-import org.apache.commons.compress.compressors.bzip2.BZip2CompressorInputStream
-import java.io.BufferedInputStream
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
-import java.io.FileOutputStream
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.util.Calendar
 import java.util.Locale
-import java.util.concurrent.TimeUnit
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.PI
 import kotlin.math.exp
 import kotlin.math.roundToInt
 import kotlin.math.sin
-import kotlin.math.sqrt
 import kotlin.random.Random
 
 object JoiAssistant {
 
     private const val TAG = "JoiAssistant"
 
-    private const val VOICE_URL_PRIMARY =
-        "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/vits-piper-pl_PL-justyna_wg_glos-medium.tar.bz2"
-    private const val VOICE_URL_MIRROR =
-        "https://huggingface.co/4-alokk/piper-voices/resolve/main/pl/vits-piper-pl_PL-justyna_wg_glos-medium.tar.bz2"
-    private const val VOICE_URL_FALLBACK =
-        "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/vits-piper-pl_PL-gosia-medium.tar.bz2"
-
-    private const val WHISPER_BASE_PRIMARY =
-        "https://huggingface.co/csukuangfj/sherpa-onnx-whisper-tiny/resolve/main"
-    private const val WHISPER_BASE_MIRROR =
-        "https://huggingface.co/newbeeforever/whisper-tiny-sherpa-onnx/resolve/main"
-
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private val nativeMutex = Mutex()
-
-    private val httpClient = OkHttpClient.Builder()
-        .connectTimeout(15, TimeUnit.SECONDS)
-        .readTimeout(60, TimeUnit.SECONDS)
-        .followRedirects(true)
-        .build()
+    private val speechMutex = Mutex()
+    private val uttCounter = AtomicInteger(1)
+    private val pendingUtterances = ConcurrentHashMap<String, CompletableDeferred<Boolean>>()
 
     private var appCtx: Context? = null
-    @Volatile private var sherpaTts: OfflineTts? = null
-    @Volatile private var sherpaStt: OfflineRecognizer? = null
-    @Volatile private var isInitializingModels = false
-    @Volatile private var greetedOnce = false
+    private var ttsEngine: TextToSpeech? = null
+    @Volatile private var ttsReady = false
+    private var activeRecognizer: SpeechRecognizer? = null
 
     @Volatile var isBusyListeningOrSpeaking: Boolean = false
         private set
-
-    private var fallbackTts: TextToSpeech? = null
-    @Volatile private var fallbackReady = false
 
     data class JoiDecision(
         val action: String,
@@ -96,356 +68,79 @@ object JoiAssistant {
         val ctx = context.applicationContext
         appCtx = ctx
 
+        // Automatycznie czyscimy wszystkie stare foldery modeli z pamieci telefonu (~220 MB wolnego miejsca!)
+        scope.launch {
+            listOf("vosk_pl_model", "vosk_pl_022", "joi_piper_pl", "joi_piper_pl_v2", "joi_whisper_pl").forEach { dirName ->
+                runCatching { File(ctx.filesDir, dirName).deleteRecursively() }
+            }
+            runCatching { File(ctx.cacheDir, "vosk_pl_temp.zip").delete() }
+        }
+
         runCatching {
-            fallbackTts = TextToSpeech(ctx) { status ->
+            ttsEngine = TextToSpeech(ctx) { status ->
                 if (status == TextToSpeech.SUCCESS) {
-                    runCatching {
-                        val res = fallbackTts?.setLanguage(Locale("pl", "PL"))
-                        if (res != TextToSpeech.LANG_MISSING_DATA && res != TextToSpeech.LANG_NOT_SUPPORTED) {
-                            fallbackTts?.setSpeechRate(0.95f)
-                            fallbackReady = true
-                        }
-                    }
+                    configureBestPolishFemaleVoice()
+                } else {
+                    RadioCommander.updateStatus(RadioCommander.channelTitle, "Brak systemowego syntezatora mowy.")
                 }
             }
         }
+    }
 
-        scope.launch {
-            runCatching { File(ctx.filesDir, "vosk_pl_model").deleteRecursively() }
-            runCatching { File(ctx.filesDir, "vosk_pl_022").deleteRecursively() }
-            runCatching { File(ctx.cacheDir, "vosk_pl_temp.zip").delete() }
-            runCatching { File(ctx.filesDir, "joi_piper_pl").deleteRecursively() }
-            ensureOfflineModelsReady(ctx)
+    private fun configureBestPolishFemaleVoice() {
+        val tts = ttsEngine ?: return
+        runCatching {
+            tts.setLanguage(Locale("pl", "PL"))
+
+            // Wybieramy najlepszy kobiecy polski glos neuronowy w telefonie
+            val plVoices = tts.voices?.filter { v ->
+                v.locale.language.equals("pl", ignoreCase = true)
+            }.orEmpty()
+
+            val bestFemale = plVoices.sortedWith(
+                compareByDescending<Voice> { v ->
+                    if (!v.isNetworkConnectionRequired) 1 else 0
+                }.thenByDescending { v ->
+                    val n = v.name.lowercase(Locale.ROOT)
+                    when {
+                        n.contains("oda") || n.contains("bmg") || n.contains("sfs") || n.contains("female") -> 2
+                        n.contains("jmk") || n.contains("zfg") || n.contains("male") -> 0
+                        else -> 1
+                    }
+                }.thenByDescending { v -> v.quality }
+            ).firstOrNull()
+
+            if (bestFemale != null) {
+                tts.voice = bestFemale
+            }
+
+            tts.setPitch(1.05f)
+            tts.setSpeechRate(0.95f)
+            tts.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+                override fun onStart(utteranceId: String?) {}
+                override fun onDone(utteranceId: String?) {
+                    if (utteranceId != null) pendingUtterances.remove(utteranceId)?.complete(true)
+                }
+                @Deprecated("Deprecated in Java")
+                override fun onError(utteranceId: String?) {
+                    if (utteranceId != null) pendingUtterances.remove(utteranceId)?.complete(false)
+                }
+                override fun onError(utteranceId: String?, errorCode: Int) {
+                    if (utteranceId != null) pendingUtterances.remove(utteranceId)?.complete(false)
+                }
+            })
+
+            ttsReady = true
+            RadioCommander.updateStatus(
+                RadioCommander.channelTitle,
+                "Hologram Joi K-2049 gotowy. Kliknij 🎙️ MÓW."
+            )
         }
     }
 
     private fun setBusyState(busy: Boolean) {
         isBusyListeningOrSpeaking = busy
         RadioCommander.notifyUiState()
-    }
-
-    private fun isNativeHandleValid(instance: Any): Boolean {
-        return try {
-            val field = instance.javaClass.getDeclaredField("ptr")
-            field.isAccessible = true
-            field.getLong(instance) != 0L
-        } catch (t: Throwable) {
-            Log.e(TAG, "Ptr check failed: ${t.message}")
-            false
-        }
-    }
-
-    private suspend fun ensureOfflineModelsReady(ctx: Context) {
-        if (isInitializingModels) return
-        var shouldGreetNow = false
-
-        nativeMutex.withLock {
-            if (sherpaTts != null && sherpaStt != null) return
-            isInitializingModels = true
-            try {
-                if (sherpaTts == null) {
-                    initLocalVoice(ctx)
-                    if (sherpaTts != null && !greetedOnce) {
-                        greetedOnce = true
-                        shouldGreetNow = true
-                    }
-                }
-                if (sherpaStt == null) {
-                    initLocalWhisper(ctx)
-                }
-
-                when {
-                    sherpaTts != null && sherpaStt != null -> {
-                        RadioCommander.updateStatus(
-                            RadioCommander.channelTitle,
-                            "Hologram Joi K-2049 aktywny. Kliknij 🎙️ MÓW."
-                        )
-                    }
-                    sherpaTts != null -> {
-                        RadioCommander.updateStatus(
-                            RadioCommander.channelTitle,
-                            "Głos Joi aktywny (sprawdź Wi-Fi, by dokończyć słuch Whisper)."
-                        )
-                    }
-                    else -> {
-                        RadioCommander.updateStatus(
-                            RadioCommander.channelTitle,
-                            "Tryb zapasowy audio — sprawdź połączenie z internetem."
-                        )
-                    }
-                }
-            } finally {
-                isInitializingModels = false
-            }
-        }
-
-        if (shouldGreetNow) {
-            runCatching { speakBlocking("Systemy pokładowe Joi aktywne.", withChime = true) }
-        }
-    }
-
-    private fun initLocalVoice(ctx: Context) {
-        val voiceRoot = File(ctx.filesDir, "joi_piper_pl_v2")
-        try {
-            var onnxFile = findValidVoiceOnnx(voiceRoot)
-            if (onnxFile == null) {
-                RadioCommander.updateStatus("INSTALACJA JOI (1/2)", "Pobieranie pełnego głosu Justyna (64 MB): 0%...")
-                val ok = downloadAndExtractTarBz2(VOICE_URL_PRIMARY, voiceRoot) ||
-                    downloadAndExtractTarBz2(VOICE_URL_MIRROR, voiceRoot) ||
-                    downloadAndExtractTarBz2(VOICE_URL_FALLBACK, voiceRoot)
-                if (!ok) return
-                onnxFile = findValidVoiceOnnx(voiceRoot)
-            }
-
-            val modelFile = onnxFile ?: run {
-                voiceRoot.deleteRecursively()
-                return
-            }
-            val parent = modelFile.parentFile ?: voiceRoot
-            val tokensFile = File(parent, "tokens.txt")
-            val espeakDir = File(parent, "espeak-ng-data")
-            val phontabFile = File(espeakDir, "phontab")
-
-            if (!tokensFile.exists() || tokensFile.length() < 100L || !phontabFile.exists()) {
-                Log.e(TAG, "Incomplete voice package, cleaning up")
-                voiceRoot.deleteRecursively()
-                return
-            }
-
-            val vitsCfg = OfflineTtsVitsModelConfig().apply {
-                model = modelFile.absolutePath
-                tokens = tokensFile.absolutePath
-                dataDir = espeakDir.absolutePath
-                lengthScale = 1.06f
-            }
-            val modelCfg = OfflineTtsModelConfig().apply {
-                vits = vitsCfg
-                numThreads = 2
-                debug = false
-                provider = "cpu"
-            }
-            val ttsCfg = OfflineTtsConfig().apply {
-                model = modelCfg
-                maxNumSentences = 1
-            }
-
-            val candidate = OfflineTts(assetManager = null, config = ttsCfg)
-            if (isNativeHandleValid(candidate) && candidate.sampleRate() > 0) {
-                sherpaTts = candidate
-            } else {
-                Log.e(TAG, "OfflineTts returned null native ptr (0L), deleting corrupted model")
-                voiceRoot.deleteRecursively()
-            }
-        } catch (e: Throwable) {
-            Log.e(TAG, "Voice init error: ${e.message}", e)
-            runCatching { voiceRoot.deleteRecursively() }
-        }
-    }
-
-    private fun findValidVoiceOnnx(dir: File): File? {
-        if (!dir.exists()) return null
-        return dir.walkTopDown().firstOrNull {
-            it.isFile && it.extension == "onnx" && it.length() > 20_000_000L
-        }
-    }
-
-    private fun initLocalWhisper(ctx: Context) {
-        val sttDir = File(ctx.filesDir, "joi_whisper_pl").apply { mkdirs() }
-        try {
-            val encFile = File(sttDir, "tiny-encoder.int8.onnx")
-            val decFile = File(sttDir, "tiny-decoder.int8.onnx")
-            val tokFile = File(sttDir, "tiny-tokens.txt")
-
-            if (!encFile.exists() || encFile.length() < 8_000_000L) {
-                val ok = downloadSingleFileAtomic(
-                    "$WHISPER_BASE_PRIMARY/tiny-encoder.int8.onnx",
-                    "$WHISPER_BASE_MIRROR/tiny-encoder.int8.onnx",
-                    encFile,
-                    "Słuch Whisper (enkoder)"
-                )
-                if (!ok) return
-            }
-
-            if (!decFile.exists() || decFile.length() < 60_000_000L) {
-                val ok = downloadSingleFileAtomic(
-                    "$WHISPER_BASE_PRIMARY/tiny-decoder.int8.onnx",
-                    "$WHISPER_BASE_MIRROR/tiny-decoder.int8.onnx",
-                    decFile,
-                    "Słuch Whisper (dekoder PL)"
-                )
-                if (!ok) return
-            }
-
-            if (!tokFile.exists() || tokFile.length() < 200_000L) {
-                val ok = downloadSingleFileAtomic(
-                    "$WHISPER_BASE_PRIMARY/tiny-tokens.txt",
-                    "$WHISPER_BASE_MIRROR/tiny-tokens.txt",
-                    tokFile,
-                    "Słownik Whisper"
-                )
-                if (!ok) return
-            }
-
-            val whisperCfg = OfflineWhisperModelConfig().apply {
-                encoder = encFile.absolutePath
-                decoder = decFile.absolutePath
-                language = "pl"
-                task = "transcribe"
-                tailPaddings = 800
-            }
-            val modelCfg = OfflineModelConfig().apply {
-                whisper = whisperCfg
-                tokens = tokFile.absolutePath
-                numThreads = 2
-                debug = false
-                provider = "cpu"
-                modelType = "whisper"
-            }
-            val featCfg = FeatureConfig().apply {
-                sampleRate = 16000
-                featureDim = 80
-            }
-            val recCfg = OfflineRecognizerConfig().apply {
-                featConfig = featCfg
-                modelConfig = modelCfg
-                decodingMethod = "greedy_search"
-            }
-
-            val candidate = OfflineRecognizer(assetManager = null, config = recCfg)
-            if (isNativeHandleValid(candidate)) {
-                sherpaStt = candidate
-            } else {
-                Log.e(TAG, "OfflineRecognizer returned null native ptr (0L), resetting files")
-                sttDir.deleteRecursively()
-            }
-        } catch (e: Throwable) {
-            Log.e(TAG, "Whisper init error: ${e.message}", e)
-        }
-    }
-
-    private fun downloadSingleFileAtomic(
-        primaryUrl: String,
-        mirrorUrl: String,
-        destFile: File,
-        label: String
-    ): Boolean {
-        for (url in listOf(primaryUrl, mirrorUrl)) {
-            val partFile = File(destFile.parentFile, "${destFile.name}.part")
-            try {
-                partFile.delete()
-                val req = Request.Builder().url(url).build()
-                httpClient.newCall(req).execute().use { resp ->
-                    if (!resp.isSuccessful) return@use
-                    val body = resp.body ?: return@use
-                    val total = body.contentLength().coerceAtLeast(1L)
-                    var readBytes = 0L
-                    var lastStep = -1
-                    val buf = ByteArray(32 * 1024)
-
-                    body.byteStream().use { input ->
-                        FileOutputStream(partFile).use { fos ->
-                            var r: Int
-                            while (input.read(buf).also { r = it } != -1) {
-                                fos.write(buf, 0, r)
-                                readBytes += r
-                                val pct = ((readBytes * 100L) / total).toInt().coerceIn(0, 99)
-                                if (pct / 5 != lastStep) {
-                                    lastStep = pct / 5
-                                    RadioCommander.updateStatus("INSTALACJA JOI (2/2)", "$label: $pct%")
-                                }
-                            }
-                        }
-                    }
-                    if (partFile.length() > 100_000L) {
-                        destFile.delete()
-                        if (partFile.renameTo(destFile)) return true
-                    }
-                }
-            } catch (e: Exception) {
-                Log.w(TAG, "Download failed ($url): ${e.message}")
-                partFile.delete()
-            }
-        }
-        return false
-    }
-
-    private fun downloadAndExtractTarBz2(url: String, targetDir: File): Boolean {
-        return try {
-            targetDir.deleteRecursively()
-            targetDir.mkdirs()
-            val req = Request.Builder().url(url).build()
-            httpClient.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) return false
-                val body = resp.body ?: return false
-                val total = body.contentLength().coerceAtLeast(1L)
-                var readTotal = 0L
-                var lastStep = -1
-
-                val progressIn = object : BufferedInputStream(body.byteStream(), 64 * 1024) {
-                    override fun read(b: ByteArray, off: Int, len: Int): Int {
-                        val n = super.read(b, off, len)
-                        if (n > 0) {
-                            readTotal += n
-                            val pct = ((readTotal * 100L) / total).toInt().coerceIn(0, 99)
-                            if (pct / 4 != lastStep) {
-                                lastStep = pct / 4
-                                RadioCommander.updateStatus("INSTALACJA JOI (1/2)", "Pobieranie głosu Justyna: $pct%")
-                            }
-                        }
-                        return n
-                    }
-                }
-
-                BZip2CompressorInputStream(progressIn, true).use { bzIn ->
-                    TarArchiveInputStream(bzIn).use { tarIn ->
-                        var entry = tarIn.nextEntry
-                        val buf = ByteArray(32 * 1024)
-                        while (entry != null) {
-                            if (!entry.isSymbolicLink) {
-                                val outFile = File(targetDir, entry.name)
-                                if (entry.isDirectory) {
-                                    outFile.mkdirs()
-                                } else {
-                                    outFile.parentFile?.mkdirs()
-                                    FileOutputStream(outFile).use { fos ->
-                                        var r: Int
-                                        while (tarIn.read(buf).also { r = it } != -1) {
-                                            fos.write(buf, 0, r)
-                                        }
-                                    }
-                                }
-                            }
-                            entry = tarIn.nextEntry
-                        }
-                    }
-                }
-            }
-            findValidVoiceOnnx(targetDir) != null
-        } catch (e: Exception) {
-            Log.e(TAG, "Voice download failed ($url): ${e.message}")
-            targetDir.deleteRecursively()
-            false
-        }
-    }
-
-    private suspend fun transcribeOfflineWhisper(pcm: ShortArray): String {
-        val recognizer = sherpaStt ?: return ""
-        if (!isNativeHandleValid(recognizer)) return ""
-        val samples = FloatArray(pcm.size) { i -> (pcm[i] / 32768.0f).coerceIn(-1f, 1f) }
-        return nativeMutex.withLock {
-            val stream = runCatching { recognizer.createStream() }.getOrNull() ?: return@withLock ""
-            try {
-                if (!isNativeHandleValid(stream)) return@withLock ""
-                stream.acceptWaveform(samples, 16000)
-                recognizer.decode(stream)
-                recognizer.getResult(stream).text.trim()
-            } catch (e: Throwable) {
-                Log.e(TAG, "Offline Whisper decode error: ${e.message}")
-                ""
-            } finally {
-                runCatching { stream.release() }
-            }
-        }
     }
 
     fun speak(text: String, withChime: Boolean = true) {
@@ -459,33 +154,111 @@ object JoiAssistant {
         if (RadioCommander.ttsMuted) return
         val clean = sanitizeForPolishSpeech(rawText)
         if (clean.isBlank()) return
+        val ctx = appCtx ?: return
+        val tts = ttsEngine ?: return
+        if (!ttsReady) return
 
-        val engine = sherpaTts
-        if (engine == null || !isNativeHandleValid(engine)) {
-            if (fallbackReady) {
-                RadioCommander.setAudioDucked(true)
-                val params = Bundle().apply { putFloat(TextToSpeech.Engine.KEY_PARAM_VOLUME, 1.0f) }
-                runCatching { fallbackTts?.speak(clean, TextToSpeech.QUEUE_FLUSH, params, "joi_fb") }
-                delay((clean.length * 65L).coerceIn(900L, 4000L))
+        speechMutex.withLock {
+            setBusyState(true)
+            RadioCommander.setAudioDucked(true)
+            val wavFile = File(ctx.cacheDir, "joi_holo_tts.wav")
+            try {
+                wavFile.delete()
+                val uttId = "joi_utt_${uttCounter.getAndIncrement()}"
+                val deferred = CompletableDeferred<Boolean>()
+                pendingUtterances.put(uttId, deferred)
+
+                val callRes = tts.synthesizeToFile(clean, Bundle(), wavFile, uttId)
+                val ok = if (callRes == TextToSpeech.SUCCESS) {
+                    withTimeoutOrNull(6000L) { deferred.await() } == true
+                } else {
+                    pendingUtterances.remove(uttId)
+                    false
+                }
+
+                val parsedWav = if (ok && wavFile.exists() && wavFile.length() > 100L) {
+                    readWavFileToFloatMono(wavFile)
+                } else null
+
+                if (parsedWav != null && parsedWav.first.isNotEmpty()) {
+                    playHolographicPcm(parsedWav.first, parsedWav.second, withChime)
+                } else {
+                    val fallbackId = "joi_direct_${uttCounter.getAndIncrement()}"
+                    val fbDef = CompletableDeferred<Boolean>()
+                    pendingUtterances.put(fallbackId, fbDef)
+                    val params = Bundle().apply { putFloat(TextToSpeech.Engine.KEY_PARAM_VOLUME, 1.0f) }
+                    if (tts.speak(clean, TextToSpeech.QUEUE_FLUSH, params, fallbackId) == TextToSpeech.SUCCESS) {
+                        withTimeoutOrNull(5000L) { fbDef.await() }
+                    } else {
+                        pendingUtterances.remove(fallbackId)
+                    }
+                }
+            } catch (e: Throwable) {
+                Log.w(TAG, "TTS speak error: ${e.message}")
+            } finally {
+                runCatching { wavFile.delete() }
                 RadioCommander.setAudioDucked(false)
+                setBusyState(false)
             }
-            return
         }
+    }
 
-        setBusyState(true)
-        RadioCommander.setAudioDucked(true)
-        try {
-            val generated = nativeMutex.withLock {
-                runCatching { engine.generate(text = clean, sid = 0, speed = 0.94f) }.getOrNull()
+    // Odczytuje naglowek RIFF/WAVE wygenerowany przez synthesizeToFile i zamienia probki 16-bit PCM na FloatArray
+    private fun readWavFileToFloatMono(file: File): Pair<FloatArray, Int>? {
+        return try {
+            val bytes = file.readBytes()
+            if (bytes.size < 44) return null
+            val headerTag = String(bytes, 0, 4, Charsets.US_ASCII)
+            val waveTag = String(bytes, 8, 4, Charsets.US_ASCII)
+            if (headerTag != "RIFF" || waveTag != "WAVE") return null
+
+            val buf = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
+            var offset = 12
+            var channels = 1
+            var sampleRate = 22050
+            var bitsPerSample = 16
+            var dataOffset = -1
+            var dataSize = 0
+
+            while (offset + 8 <= bytes.size) {
+                val chunkId = String(bytes, offset, 4, Charsets.US_ASCII)
+                val chunkSize = buf.getInt(offset + 4)
+                if (chunkSize < 0) break
+                val bodyPos = offset + 8
+
+                if (chunkId == "fmt " && bodyPos + 16 <= bytes.size) {
+                    channels = buf.getShort(bodyPos + 2).toInt().coerceAtLeast(1)
+                    sampleRate = buf.getInt(bodyPos + 4).coerceIn(8000, 48000)
+                    bitsPerSample = buf.getShort(bodyPos + 14).toInt()
+                } else if (chunkId == "data") {
+                    dataOffset = bodyPos
+                    dataSize = chunkSize.coerceAtMost(bytes.size - bodyPos)
+                    break
+                }
+                offset = bodyPos + chunkSize + (chunkSize and 1)
             }
-            if (generated != null && generated.samples.isNotEmpty() && generated.sampleRate > 0) {
-                playHolographicPcm(generated.samples, generated.sampleRate, withChime)
+
+            if (dataOffset < 0 || dataSize <= 4 || bitsPerSample != 16) return null
+
+            val totalShorts = dataSize / 2
+            val frameCount = totalShorts / channels
+            val mono = FloatArray(frameCount)
+            var pos = dataOffset
+
+            for (f in 0 until frameCount) {
+                var sum = 0f
+                for (c in 0 until channels) {
+                    if (pos + 1 < bytes.size) {
+                        sum += buf.getShort(pos) / 32768.0f
+                        pos += 2
+                    }
+                }
+                mono.set(f, (sum / channels).coerceIn(-1f, 1f))
             }
+            mono to sampleRate
         } catch (e: Throwable) {
-            Log.e(TAG, "Sherpa TTS error: ${e.message}")
-        } finally {
-            RadioCommander.setAudioDucked(false)
-            setBusyState(false)
+            Log.w(TAG, "WAV parse error: ${e.message}")
+            null
         }
     }
 
@@ -543,17 +316,24 @@ object JoiAssistant {
         }
     }
 
+    fun playWakeChimeOnly() {
+        val sr = 22050
+        val empty = FloatArray(100)
+        playHolographicPcm(empty, sr, withChime = true)
+    }
+
+    // Procesor dzwieku K-2049: dwutonowy impuls emitera Joi + filtr 170 Hz + krystaliczna projekcja + krotkie odbicie 24 ms
     private fun applyBladeRunnerDsp(raw: FloatArray, sr: Int, withChime: Boolean): ShortArray {
-        val chimeLen = if (withChime) (sr * 0.085f).toInt() else 0
+        val chimeLen = if (withChime) (sr * 0.09f).toInt() else 0
         val out = ShortArray(chimeLen + raw.size)
 
         if (withChime) {
             for (i in 0 until chimeLen) {
                 val t = i.toDouble() / sr
-                val env = exp(-t * 28.0)
+                val env = exp(-t * 26.0)
                 val freq = if (i < chimeLen / 2) 880.0 else 1318.5
                 val sig = sin(2.0 * PI * freq * t) * env * 0.22
-                out[i] = (sig * 32767.0).toInt().coerceIn(-32768, 32767).toShort()
+                out.set(i, (sig * 32767.0).toInt().coerceIn(-32768, 32767).toShort())
             }
         }
 
@@ -567,18 +347,19 @@ object JoiAssistant {
         var prevHp = 0f
 
         for (i in raw.indices) {
-            val x = raw[i].coerceIn(-1f, 1f)
+            val x = raw.get(i).coerceIn(-1f, 1f)
             val hp = alphaHp * (prevHp + x - prevIn)
             prevIn = x
             val diff = hp - prevHp
             prevHp = hp
 
             val air = hp + diff * 0.34f
-            val echoed = air + delayBuf[dIdx] * 0.14f
-            delayBuf[dIdx] = air
+            val echoed = air + delayBuf.get(dIdx) * 0.15f
+            delayBuf.set(dIdx, air)
             dIdx = (dIdx + 1) % delayLen
 
-            out[chimeLen + i] = ((echoed * 1.15f).coerceIn(-1f, 1f) * 32767f).toInt().toShort()
+            val sampleShort = ((echoed * 1.15f).coerceIn(-1f, 1f) * 32767f).toInt().toShort()
+            out.set(chimeLen + i, sampleShort)
         }
         return out
     }
@@ -587,30 +368,124 @@ object JoiAssistant {
         if (isBusyListeningOrSpeaking) return
         val appContext = ctx.applicationContext
         scope.launch {
-            if (sherpaStt == null) {
-                RadioCommander.updateStatus("INICJALIZACJA JOI", "Pobieranie modeli offline w toku — poczekaj na 100%...")
-                ensureOfflineModelsReady(appContext)
-                if (sherpaStt == null) return@launch
-            }
-
             setBusyState(true)
             RadioCommander.setAudioDucked(true)
-            RadioCommander.updateStatus("JOI SŁUCHA (OFFLINE)", "Powiedz stację, podcast lub głośność...")
+            RadioCommander.updateStatus("JOI SŁUCHA", "Powiedz stację, podcast lub głośność...")
             try {
-                val pcm = recordVoiceCommandPcm(maxDurationMs = 4600L)
-                if (pcm == null || pcm.size < 3200) {
-                    RadioCommander.updateStatus(RadioCommander.channelTitle, "Nie wykryto głosu — spróbuj ponownie.")
+                val spoken = recognizePolishSpeechHeadless(appContext, onPartial = onTranscript)
+                if (spoken.isBlank()) {
+                    RadioCommander.updateStatus(RadioCommander.channelTitle, "Nie usłyszałam polecenia — kliknij 🎙️ MÓW.")
                     return@launch
                 }
-                RadioCommander.updateStatus("JOI ANALIZUJE", "Przetwarzanie lokalne K-2049...")
-                processCapturedPcmOffline(pcm, requireWakeWord = false, onTranscript = onTranscript)
+                onTranscript?.invoke(spoken)
+                executeLocalNlu(spoken)
             } catch (e: Throwable) {
-                Log.e(TAG, "Listen error: ${e.message}")
+                Log.e(TAG, "Interactive listen error: ${e.message}")
             } finally {
                 RadioCommander.setAudioDucked(false)
                 setBusyState(false)
             }
         }
+    }
+
+    suspend fun triggerStandbyWakeSession(ctx: Context) {
+        if (isBusyListeningOrSpeaking) return
+        val appContext = ctx.applicationContext
+        setBusyState(true)
+        RadioCommander.setAudioDucked(true)
+        try {
+            playWakeChimeOnly()
+            RadioCommander.updateStatus("CZUWANIE JOI", "Słucham polecenia...")
+            val spoken = recognizePolishSpeechHeadless(appContext, onPartial = null)
+            if (spoken.length >= 2) {
+                val norm = normalizePl(spoken)
+                val wakes = listOf("joi", "dzoj", "joy", "majster", "majstrze", "wlacz", "pusc", "glosn", "ciszej", "pauza", "stop", "nastepn")
+                if (wakes.any { norm.contains(it) } || Catalog.radios.any { r -> r.keywords.any { norm.contains(it) } } || Catalog.podcasts.any { p -> p.keywords.any { norm.contains(it) } }) {
+                    executeLocalNlu(spoken)
+                }
+            }
+        } catch (_: Throwable) {
+        } finally {
+            RadioCommander.setAudioDucked(false)
+            setBusyState(false)
+        }
+    }
+
+    // Zachowane dla zgodnosci sygnatur
+    suspend fun handleStandbyBurstPcm(ctx: Context, pcm: ShortArray) {
+        triggerStandbyWakeSession(ctx)
+    }
+
+    private suspend fun recognizePolishSpeechHeadless(
+        ctx: Context,
+        onPartial: ((String) -> Unit)?
+    ): String {
+        val resultDef = CompletableDeferred<String>()
+
+        withContext(Dispatchers.Main) {
+            runCatching {
+                activeRecognizer?.destroy()
+                activeRecognizer = null
+
+                if (!SpeechRecognizer.isRecognitionAvailable(ctx)) {
+                    resultDef.complete("")
+                    return@runCatching
+                }
+
+                val sr = SpeechRecognizer.createSpeechRecognizer(ctx)
+                activeRecognizer = sr
+
+                sr.setRecognitionListener(object : RecognitionListener {
+                    override fun onReadyForSpeech(params: Bundle?) {}
+                    override fun onBeginningOfSpeech() {}
+                    override fun onRmsChanged(rmsdB: Float) {}
+                    override fun onBufferReceived(buffer: ByteArray?) {}
+                    override fun onEndOfSpeech() {}
+
+                    override fun onError(error: Int) {
+                        if (!resultDef.isCompleted) resultDef.complete("")
+                    }
+
+                    override fun onResults(results: Bundle?) {
+                        val list = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                        val best = list?.firstOrNull()?.trim().orEmpty()
+                        if (!resultDef.isCompleted) resultDef.complete(best)
+                    }
+
+                    override fun onPartialResults(partialResults: Bundle?) {
+                        val part = partialResults
+                            ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                            ?.firstOrNull()
+                            ?.trim()
+                            .orEmpty()
+                        if (part.isNotBlank()) onPartial?.invoke(part)
+                    }
+
+                    override fun onEvent(eventType: Int, params: Bundle?) {}
+                })
+
+                val recIntent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+                    putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                    putExtra(RecognizerIntent.EXTRA_LANGUAGE, "pl-PL")
+                    putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
+                    putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 3)
+                }
+                sr.startListening(recIntent)
+            }.onFailure {
+                if (!resultDef.isCompleted) resultDef.complete("")
+            }
+        }
+
+        val recognized = withTimeoutOrNull(6500L) { resultDef.await() }.orEmpty()
+
+        withContext(Dispatchers.Main) {
+            runCatching {
+                activeRecognizer?.cancel()
+                activeRecognizer?.destroy()
+                activeRecognizer = null
+            }
+        }
+        return recognized
     }
 
     fun handleTypedCommand(ctx: Context, text: String) {
@@ -628,62 +503,12 @@ object JoiAssistant {
         }
     }
 
-    suspend fun handleStandbyBurstPcm(ctx: Context, pcm: ShortArray) {
-        if (isBusyListeningOrSpeaking || sherpaStt == null) return
-        setBusyState(true)
-        try {
-            processCapturedPcmOffline(pcm, requireWakeWord = true, onTranscript = null)
-        } catch (_: Throwable) {
-        } finally {
-            RadioCommander.setAudioDucked(false)
-            setBusyState(false)
-        }
-    }
-
-    private suspend fun processCapturedPcmOffline(
-        pcm: ShortArray,
-        requireWakeWord: Boolean,
-        onTranscript: ((String) -> Unit)?
-    ) {
-        val transcript = transcribeOfflineWhisper(pcm)
-        if (transcript.length < 2) {
-            if (!requireWakeWord) {
-                RadioCommander.updateStatus(RadioCommander.channelTitle, "Cisza na kanale głosowym.")
-            }
-            return
-        }
-
-        val norm = normalizePl(transcript)
-        if (requireWakeWord) {
-            val wakes = listOf("joi", "dzoj", "joy", "majster", "majstrze", "hej joi", "halo joi")
-            if (wakes.none { norm.contains(it) }) return
-
-            val stripped = wakes.fold(norm) { acc, w -> acc.replace(w, " ") }.trim()
-            if (stripped.length < 3) {
-                RadioCommander.updateStatus("JOI SŁUCHA", "Podaj polecenie głosowe...")
-                speakBlocking("Jestem tutaj. Co włączyć?", withChime = true)
-                RadioCommander.setAudioDucked(true)
-                val followPcm = recordVoiceCommandPcm(maxDurationMs = 4500L)
-                if (followPcm != null && followPcm.size >= 3200) {
-                    val nextText = transcribeOfflineWhisper(followPcm)
-                    if (nextText.length >= 2) {
-                        onTranscript?.invoke(nextText)
-                        executeLocalNlu(nextText)
-                    }
-                }
-                return
-            }
-        }
-
-        onTranscript?.invoke(transcript)
-        executeLocalNlu(transcript)
-    }
-
     private suspend fun executeLocalNlu(userText: String) {
         val decision = analyzePolishIntentOffline(userText)
         RadioCommander.applyJoiDecision(decision)
         if (decision.reply.isNotBlank()) {
             RadioCommander.updateStatus(RadioCommander.channelTitle, "Joi: ${decision.reply}")
+            delay(150L)
             speakBlocking(decision.reply, withChime = true)
         }
     }
@@ -811,7 +636,7 @@ object JoiAssistant {
         if (cmd.contains("kim jestes") || cmd.contains("przedstaw sie")) {
             return JoiDecision(
                 "chat", "", -1,
-                "Jestem Joi, Twoją lokalną holograficzną asystentką pokładową. Działam bezpiecznie w pamięci telefonu."
+                "Jestem Joi, Twoją holograficzną asystentką pokładową. Wszystkie systemy działają stabilnie."
             )
         }
 
@@ -824,7 +649,7 @@ object JoiAssistant {
             "Systemy Spinnera czekają na rozkaz. Co mam dla Ciebie włączyć?",
             "Jestem tuż obok. Możesz poprosić o zmianę stacji, podcast o kosmosie albo ściszenie muzyki."
         )
-        return JoiDecision("chat", "", -1, bladeRunnerReplies[Random.nextInt(bladeRunnerReplies.size)])
+        return JoiDecision("chat", "", -1, bladeRunnerReplies.get(Random.nextInt(bladeRunnerReplies.size)))
     }
 
     private fun extractPolishVolumePercent(rawText: String, normCmd: String): Int? {
@@ -848,88 +673,20 @@ object JoiAssistant {
     }
 
     private fun numberToPolishWords(n: Int): String {
-        val units = arrayOf("zero", "jeden", "dwa", "trzy", "cztery", "pięć", "sześć", "siedem", "osiem", "dziewięć")
-        val teens = arrayOf("dziesięć", "jedenaście", "dwanaście", "trzynaście", "czternaście", "piętnaście", "szesnaście", "siedemnaście", "osiemnaście", "dziewiętnaście")
-        val tens = arrayOf("", "dziesięć", "dwadzieścia", "trzydzieści", "czterdzieści", "pięćdziesiąt", "sześćdziesiąt", "siedemdziesiąt", "osiemdziesiąt", "dziewięćdziesiąt")
+        val units = listOf("zero", "jeden", "dwa", "trzy", "cztery", "pięć", "sześć", "siedem", "osiem", "dziewięć")
+        val teens = listOf("dziesięć", "jedenaście", "dwanaście", "trzynaście", "czternaście", "piętnaście", "szesnaście", "siedemnaście", "osiemnaście", "dziewiętnaście")
+        val tens = listOf("", "dziesięć", "dwadzieścia", "trzydzieści", "czterdzieści", "pięćdziesiąt", "sześćdziesiąt", "siedemdziesiąt", "osiemdziesiąt", "dziewięćdziesiąt")
         return when {
             n == 100 -> "sto"
-            n in 0..9 -> units[n]
-            n in 10..19 -> teens[n - 10]
+            n in 0..9 -> units.get(n)
+            n in 10..19 -> teens.get(n - 10)
             n in 20..99 -> {
-                val t = tens[n / 10]
+                val t = tens.get(n / 10)
                 val u = n % 10
-                if (u == 0) t else "$t ${units[u]}"
+                if (u == 0) t else "$t ${units.get(u)}"
             }
             else -> n.toString()
         }
-    }
-
-    private fun recordVoiceCommandPcm(maxDurationMs: Long): ShortArray? {
-        val sr = 16000
-        val minBuf = AudioRecord.getMinBufferSize(
-            sr, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT
-        ).coerceAtLeast(3200)
-
-        val rec = try {
-            AudioRecord(
-                MediaRecorder.AudioSource.VOICE_RECOGNITION,
-                sr,
-                AudioFormat.CHANNEL_IN_MONO,
-                AudioFormat.ENCODING_PCM_16BIT,
-                minBuf * 2
-            )
-        } catch (_: Throwable) {
-            return null
-        }
-
-        if (rec.state != AudioRecord.STATE_INITIALIZED) {
-            runCatching { rec.release() }
-            return null
-        }
-
-        val ns = runCatching {
-            if (NoiseSuppressor.isAvailable()) NoiseSuppressor.create(rec.audioSessionId)?.apply { enabled = true } else null
-        }.getOrNull()
-        val aec = runCatching {
-            if (AcousticEchoCanceler.isAvailable()) AcousticEchoCanceler.create(rec.audioSessionId)?.apply { enabled = true } else null
-        }.getOrNull()
-
-        val out = ArrayList<Short>(sr * 5)
-        val buf = ShortArray(1024)
-        var speechStarted = false
-        var quietFrames = 0
-        val startMs = System.currentTimeMillis()
-
-        try {
-            rec.startRecording()
-            while (System.currentTimeMillis() - startMs < maxDurationMs) {
-                val n = rec.read(buf, 0, buf.size)
-                if (n <= 0) continue
-
-                var sumSq = 0.0
-                for (i in 0 until n) {
-                    out.add(buf[i])
-                    val v = buf[i] / 32768.0
-                    sumSq += v * v
-                }
-                val rms = sqrt(sumSq / n).toFloat()
-
-                if (rms > 0.022f) {
-                    speechStarted = true
-                    quietFrames = 0
-                } else if (speechStarted) {
-                    quietFrames++
-                    if (quietFrames >= 11) break
-                }
-            }
-            runCatching { rec.stop() }
-        } catch (_: Throwable) {
-        } finally {
-            runCatching { ns?.release() }
-            runCatching { aec?.release() }
-            runCatching { rec.release() }
-        }
-        return if (speechStarted) out.toShortArray() else null
     }
 
     fun normalizePl(text: String): String = text.lowercase(Locale("pl", "PL"))
@@ -950,7 +707,6 @@ object JoiAssistant {
             .replace("K-2049", "ka dwa tysiące czterdzieści dziewięć", ignoreCase = true)
             .replace("%", " procent")
             .replace("•", " ")
-            .replace(Regex("[^a-zA-ZąćęłńóśźżĄĆĘŁŃÓŚŹŻ0-9 .,?!-]"), " ")
             .replace(Regex("\\s+"), " ")
             .trim()
     }
