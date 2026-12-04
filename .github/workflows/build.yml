@@ -29,10 +29,9 @@ jobs:
         run: echo "org.gradle.jvmargs=-Xmx4g -Dfile.encoding=UTF-8" >> gradle.properties
 
       - name: Zbuduj plik APK (bez demona)
-        env:
-          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
         uses: gradle/actions/setup-gradle@v3
         with:
+          gradle-version: '8.9'
           arguments: assembleDebug --no-daemon --stacktrace
 
       - name: Zapisz gotowy plik APK do pobrania
