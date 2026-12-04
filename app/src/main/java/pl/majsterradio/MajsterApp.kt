@@ -2,6 +2,7 @@ package pl.majsterradio
 
 import android.Manifest
 import android.annotation.SuppressLint
+import android.app.AlertDialog
 import android.app.SearchManager
 import android.content.Context
 import android.content.Intent
@@ -14,9 +15,7 @@ import android.graphics.drawable.RippleDrawable
 import android.os.Build
 import android.os.Bundle
 import android.provider.MediaStore
-import android.speech.RecognitionListener
-import android.speech.RecognizerIntent
-import android.speech.SpeechRecognizer
+import android.text.InputType
 import android.text.TextUtils
 import android.util.TypedValue
 import android.view.Gravity
@@ -32,6 +31,7 @@ import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
+import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
@@ -47,11 +47,9 @@ import kotlin.math.roundToInt
 @SuppressLint("ClickableViewAccessibility")
 class MainActivity : AppCompatActivity() {
 
-    private var speechRecognizer: SpeechRecognizer? = null
     private val uiScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
 
     private var activeBottomTab = 1
-    private var isListeningQuick = false
     private var openChannelPodcast: PodcastPreset? = null
 
     private lateinit var mainContentScroll: ScrollView
@@ -59,6 +57,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var channelOverlayHost: FrameLayout
 
     private lateinit var headerFreqText: TextView
+    private lateinit var apiKeyBtn: TextView
     private lateinit var speakerMuteBtn: TextView
     private lateinit var noirStatusSub: TextView
     private lateinit var noirSwitchView: NoirSwitchPillView
@@ -208,7 +207,7 @@ class MainActivity : AppCompatActivity() {
         })
 
         headerFreqText = TextView(this).apply {
-            text = "OFF-WORLD LINK // LIVE  •  98.4 MHZ"
+            text = "OFF-WORLD LINK // JOI HOLOGRAM • 98.4 MHZ"
             setTextColor(Color.parseColor("#00DCEB"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
             typeface = Typeface.MONOSPACE
@@ -218,12 +217,22 @@ class MainActivity : AppCompatActivity() {
         leftBrandCol.addView(headerFreqText)
         topBar.addView(leftBrandCol)
 
+        apiKeyBtn = TextView(this).apply {
+            text = "🔑"
+            gravity = Gravity.CENTER
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            background = ripplePanel("#151920", "#0E1117", "#6600DCEB", radiusDp = 16)
+            layoutParams = LinearLayout.LayoutParams(dp(36), dp(46)).apply { setMargins(dp(4), 0, dp(4), 0) }
+            setOnClickListener { showGroqKeyDialog() }
+        }
+        topBar.addView(apiKeyBtn)
+
         speakerMuteBtn = TextView(this).apply {
             text = "🔊"
             gravity = Gravity.CENTER
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
             background = ripplePanel("#151920", "#0E1117", "#66FF8A00", radiusDp = 16)
-            layoutParams = LinearLayout.LayoutParams(dp(36), dp(46)).apply { setMargins(dp(6), 0, dp(8), 0) }
+            layoutParams = LinearLayout.LayoutParams(dp(36), dp(46)).apply { setMargins(dp(2), 0, dp(8), 0) }
             setOnClickListener {
                 RadioCommander.ttsMuted = !RadioCommander.ttsMuted
                 refreshSpinnerUi()
@@ -243,7 +252,7 @@ class MainActivity : AppCompatActivity() {
             setPadding(0, 0, dp(8), 0)
         }
         noirTextCol.addView(TextView(this).apply {
-            text = "TRYB BUDOWA\n/ NOIR TŁO"
+            text = "TRYB BUDOWA\n/ JOI TŁO"
             setTextColor(Color.WHITE)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.5f)
             typeface = Typeface.create("sans-serif-black", Typeface.BOLD)
@@ -323,7 +332,7 @@ class MainActivity : AppCompatActivity() {
             gravity = Gravity.CENTER_VERTICAL
         }
         topHeader.addView(TextView(context).apply {
-            text = "VOIGHT-KAMPFF // ANALIZATOR GŁOSU"
+            text = "VOIGHT-KAMPFF // HOLOGRAM JOI"
             setTextColor(Color.parseColor("#FF8A00"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
             typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
@@ -345,11 +354,15 @@ class MainActivity : AppCompatActivity() {
                 setMargins(0, dp(12), 0, dp(12))
             }
             setOnClickListener { startQuickVoiceCommand() }
+            setOnLongClickListener {
+                showGroqKeyDialog()
+                true
+            }
         }
         addView(waveView)
 
         terminalPromptText = TextView(context).apply {
-            text = "Terminal K-2049 gotowy. Wydaj polecenie głosowe np. „Włącz Radio Eska” lub „Astrofaza”."
+            text = "Joi K-2049 gotowa. Powiedz np. „Włącz Radio Eska”, „Astrofaza” lub „Głośność na osiemdziesiąt procent”."
             setTextColor(Color.parseColor("#E2E8F0"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
             setLineSpacing(0f, 1.18f)
@@ -365,7 +378,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         val mowBtn = TextView(context).apply {
-            text = "🎙️  MÓW"
+            text = "🎙️ MÓW"
             gravity = Gravity.CENTER
             setTextColor(Color.parseColor("#FF8A00"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
@@ -378,11 +391,15 @@ class MainActivity : AppCompatActivity() {
                 LinearLayout.LayoutParams.WRAP_CONTENT
             ).apply { setMargins(0, 0, dp(10), 0) }
             setOnClickListener { startQuickVoiceCommand() }
+            setOnLongClickListener {
+                showGroqKeyDialog()
+                true
+            }
         }
         inputRow.addView(mowBtn)
 
         commandEdit = EditText(context).apply {
-            hint = "„Włącz polskie radio lub podcast...”"
+            hint = "„Napisz do Joi: stacja, podcast, głośność...”"
             setHintTextColor(Color.parseColor("#94A3B8"))
             setTextColor(Color.WHITE)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
@@ -399,7 +416,11 @@ class MainActivity : AppCompatActivity() {
                     if (typed.isNotBlank()) {
                         val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
                         imm.hideSoftInputFromWindow(v.windowToken, 0)
-                        RadioCommander.processVoiceCommand(typed)
+                        if (JoiAssistant.hasApiKey(this@MainActivity)) {
+                            JoiAssistant.handleTypedCommand(this@MainActivity, typed)
+                        } else {
+                            RadioCommander.processVoiceCommand(typed)
+                        }
                     }
                     true
                 } else false
@@ -972,7 +993,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         playBarBtn = TextView(context).apply {
-            text = "▶  PLAY"
+            text = "▶ PLAY"
             gravity = Gravity.CENTER
             setTextColor(Color.WHITE)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
@@ -1150,26 +1171,38 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun refreshSpinnerUi() {
-        headerFreqText.text = "OFF-WORLD LINK // LIVE  •  ${RadioCommander.frequencyTag}"
+        headerFreqText.text = "OFF-WORLD LINK // JOI • ${RadioCommander.frequencyTag}"
         speakerMuteBtn.text = if (RadioCommander.ttsMuted) "🔇" else "🔊"
+
+        val hasKey = JoiAssistant.hasApiKey(this)
+        apiKeyBtn.background = ripplePanel(
+            "#151920",
+            "#0E1117",
+            if (hasKey) "#AA00DCEB" else "#CCFF6D00",
+            radiusDp = 16
+        )
 
         noirSwitchView.checked = RadioCommander.guardEnabled
         noirStatusSub.text = RadioCommander.guardStatusText
         noirStatusSub.setTextColor(Color.parseColor(if (RadioCommander.guardEnabled) "#FF8A00" else "#8A99AD"))
 
+        val joiActive = JoiAssistant.isBusyListeningOrSpeaking
         waveView.activeAudio = RadioCommander.isPlaying
-        waveView.listeningVoice = isListeningQuick || RadioCommander.guardEnabled
+        waveView.listeningVoice = joiActive || RadioCommander.guardEnabled
 
         vkStateLabel.text = when {
-            isListeningQuick -> "NASŁUCH..."
+            joiActive -> "JOI AKTYWNA"
             RadioCommander.isPlaying -> "TRANSMISJA"
-            RadioCommander.guardEnabled -> "NOIR CZUWA"
+            RadioCommander.guardEnabled -> "JOI CZUWA"
             else -> "STANDBY"
         }
-        vkStateLabel.setTextColor(Color.parseColor(if (RadioCommander.isPlaying || isListeningQuick) "#00DCEB" else "#788596"))
+        vkStateLabel.setTextColor(Color.parseColor(if (RadioCommander.isPlaying || joiActive) "#00DCEB" else "#788596"))
 
         terminalPromptText.text = "${RadioCommander.channelTitle} — ${RadioCommander.statusDetail}"
-        playBarBtn.text = if (RadioCommander.isPlaying) "⏸  PAUZA" else "▶  PLAY"
+        playBarBtn.text = if (RadioCommander.isPlaying) "⏸ PAUZA" else "▶ PLAY"
+
+        gainSlider.progress = RadioCommander.userGain
+        gainPctText.text = "${(RadioCommander.userGain * 100).roundToInt()}%"
 
         cardMap.forEach { (id, card) ->
             val selected = id == RadioCommander.activeId
@@ -1189,6 +1222,10 @@ class MainActivity : AppCompatActivity() {
             stopService(Intent(this, VoiceGuardService::class.java))
             return
         }
+        if (!JoiAssistant.hasApiKey(this)) {
+            showGroqKeyDialog()
+            return
+        }
         val needed = mutableListOf(Manifest.permission.RECORD_AUDIO)
         if (Build.VERSION.SDK_INT >= 33) needed.add("android.permission.POST_NOTIFICATIONS")
         val missing = needed.filter { ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED }
@@ -1204,48 +1241,43 @@ class MainActivity : AppCompatActivity() {
             ActivityCompat.requestPermissions(this, arrayOf(Manifest.permission.RECORD_AUDIO), 101)
             return
         }
-        isListeningQuick = true
-        RadioCommander.setAudioDucked(true)
-        refreshSpinnerUi()
+        if (!JoiAssistant.hasApiKey(this)) {
+            showGroqKeyDialog()
+            return
+        }
+        JoiAssistant.triggerInteractiveListen(this) { spoken ->
+            runOnUiThread {
+                if (spoken.isNotBlank()) {
+                    commandEdit.setText("„$spoken”")
+                }
+            }
+        }
+    }
 
-        speechRecognizer?.destroy()
-        speechRecognizer = SpeechRecognizer.createSpeechRecognizer(this).apply {
-            setRecognitionListener(object : RecognitionListener {
-                override fun onReadyForSpeech(params: Bundle?) {
-                    RadioCommander.statusDetail = "🎙️ Mów teraz (np. „Astrofaza”, „Radio Eska”, „Dokończ”)..."
-                    RadioCommander.notifyUi()
-                }
-                override fun onBeginningOfSpeech() {}
-                override fun onRmsChanged(rmsdB: Float) {}
-                override fun onBufferReceived(buffer: ByteArray?) {}
-                override fun onEndOfSpeech() {}
-                override fun onError(error: Int) {
-                    isListeningQuick = false
-                    RadioCommander.setAudioDucked(false)
-                    RadioCommander.statusDetail = "Brak rozpoznania mowy (kod $error). Powtórz lub wpisz w polu."
-                    RadioCommander.notifyUi()
-                }
-                override fun onResults(results: Bundle?) {
-                    isListeningQuick = false
-                    RadioCommander.setAudioDucked(false)
-                    val spoken = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull().orEmpty()
-                    if (spoken.isNotBlank()) {
-                        commandEdit.setText("„$spoken”")
-                        RadioCommander.processVoiceCommand(spoken)
-                    } else {
-                        RadioCommander.notifyUi()
-                    }
-                }
-                override fun onPartialResults(partialResults: Bundle?) {}
-                override fun onEvent(eventType: Int, params: Bundle?) {}
-            })
+    private fun showGroqKeyDialog() {
+        val input = EditText(this).apply {
+            hint = "gsk_..."
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+            setText(JoiAssistant.getApiKey(this@MainActivity))
+            setTextColor(Color.WHITE)
+            setHintTextColor(Color.parseColor("#94A3B8"))
+            setPadding(dp(18), dp(14), dp(18), dp(14))
         }
-        val recIntent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
-            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-            putExtra(RecognizerIntent.EXTRA_LANGUAGE, "pl-PL")
-            putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
-        }
-        speechRecognizer?.startListening(recIntent)
+        AlertDialog.Builder(this)
+            .setTitle("ŁĄCZE K-2049 // PRYWATNY KLUCZ GROQ")
+            .setMessage("Wklej swój darmowy klucz z console.groq.com. Klucz zapisuje się wyłącznie lokalnie w pamięci Twojego telefonu:")
+            .setView(input)
+            .setPositiveButton("ZAPISZ") { _, _ ->
+                JoiAssistant.saveApiKey(this, input.text.toString())
+                refreshSpinnerUi()
+                Toast.makeText(this, "Klucz łączności Joi zapisany prywatnie w telefonie", Toast.LENGTH_SHORT).show()
+            }
+            .setNeutralButton("WYCZYŚĆ") { _, _ ->
+                JoiAssistant.saveApiKey(this, "")
+                refreshSpinnerUi()
+            }
+            .setNegativeButton("ANULUJ", null)
+            .show()
     }
 
     override fun onRequestPermissionsResult(reqCode: Int, perms: Array<out String>, res: IntArray) {
@@ -1261,7 +1293,11 @@ class MainActivity : AppCompatActivity() {
         if (intent?.action == MediaStore.INTENT_ACTION_MEDIA_PLAY_FROM_SEARCH) {
             val query = intent.getStringExtra(SearchManager.QUERY).orEmpty()
             if (query.isNotBlank()) {
-                RadioCommander.processVoiceCommand(query)
+                if (JoiAssistant.hasApiKey(this)) {
+                    JoiAssistant.handleTypedCommand(this, query)
+                } else {
+                    RadioCommander.processVoiceCommand(query)
+                }
             } else {
                 RadioCommander.playRadioPreset(Catalog.radios[0])
             }
@@ -1272,7 +1308,6 @@ class MainActivity : AppCompatActivity() {
         uiScope.cancel()
         if (RadioCommander.onStateChanged != null) RadioCommander.onStateChanged = null
         if (RadioCommander.onProgressTick != null) RadioCommander.onProgressTick = null
-        speechRecognizer?.destroy()
         super.onDestroy()
     }
 }
