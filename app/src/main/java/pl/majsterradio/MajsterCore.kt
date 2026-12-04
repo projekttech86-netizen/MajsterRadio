@@ -1,27 +1,22 @@
 package pl.majsterradio
 
-import android.Manifest
-import android.annotation.SuppressLint
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
-import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
-import android.content.pm.PackageManager
-import android.content.pm.ServiceInfo
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.LinearGradient
 import android.graphics.Paint
-import android.graphics.RadialGradient
 import android.graphics.RectF
 import android.graphics.Shader
 import android.graphics.Typeface
 import android.media.AudioFormat
+import android.media.AudioManager
 import android.media.AudioRecord
 import android.media.MediaRecorder
 import android.media.audiofx.AcousticEchoCanceler
@@ -33,11 +28,9 @@ import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.os.PowerManager
-import android.speech.tts.TextToSpeech
 import android.util.Xml
 import androidx.annotation.OptIn
 import androidx.core.app.NotificationCompat
-import androidx.core.content.ContextCompat
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
@@ -49,1092 +42,1180 @@ import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.session.LibraryResult
-import androidx.media3.session.MediaController
 import androidx.media3.session.MediaLibraryService
 import androidx.media3.session.MediaSession
-import androidx.media3.session.SessionToken
 import com.google.common.collect.ImmutableList
 import com.google.common.util.concurrent.Futures
 import com.google.common.util.concurrent.ListenableFuture
-import com.google.common.util.concurrent.SettableFuture
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.cancel
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import okhttp3.OkHttpClient
+import okhttp3.Request
 import org.json.JSONArray
 import org.json.JSONObject
-import org.vosk.Model
-import org.vosk.Recognizer
 import org.xmlpull.v1.XmlPullParser
-import java.io.BufferedInputStream
 import java.io.ByteArrayOutputStream
-import java.io.File
-import java.io.FileOutputStream
-import java.io.InputStream
-import java.net.HttpURLConnection
-import java.net.URL
+import java.io.StringReader
 import java.net.URLEncoder
 import java.util.Locale
-import java.util.concurrent.ConcurrentHashMap
-import java.util.zip.ZipInputStream
+import java.util.concurrent.TimeUnit
+import kotlin.math.roundToInt
+import kotlin.math.sqrt
 
 data class RadioPreset(
     val name: String,
     val code: String,
-    val subtitle: String,
-    val subtitleHex: String,
     val badgeStyle: String,
     val badgeBgHex: String,
     val badgeFgHex: String,
+    val subtitle: String,
+    val subtitleHex: String,
     val searchQuery: String,
-    val keywords: List<String>,
-    val fallbackUrls: List<String>
+    val directUrls: List<String>,
+    val keywords: List<String>
 )
 
 data class PodcastPreset(
     val name: String,
     val topLine: String,
     val botLine: String,
-    val subtitle: String,
-    val accentHex: String,
     val badgeBgStart: String,
     val badgeBgEnd: String,
-    val searchQuery: String,
-    val keywords: List<String>,
-    val appleId: String? = null
+    val accentHex: String,
+    val subtitle: String,
+    val rssUrls: List<String>,
+    val itunesQuery: String,
+    val keywords: List<String>
 )
 
 data class EpisodeItem(
     val title: String,
     val audioUrl: String,
-    val pubDate: String,
-    val durationLabel: String
+    val pubDate: String = "",
+    val durationLabel: String = ""
 )
 
 data class SavedProgress(
+    val audioUrl: String,
     val podcastName: String,
     val episodeTitle: String,
-    val audioUrl: String,
     val positionMs: Long,
     val durationMs: Long,
-    val updatedAt: Long,
-    val accentHex: String
+    val accentHex: String,
+    val updatedAt: Long
 )
 
 object Catalog {
     val radios = listOf(
         RadioPreset(
-            "Radio Eska", "ESKA", "OBŁE KAPSUŁY • HITY", "#FF8A00",
-            "ESKA", "#F4F6F9", "#0066CC",
-            "Eska Warszawa", listOf("eska", "eske", "eski"),
-            listOf("https://ic1.smcdn.pl/2380-1.mp3")
-        ),
-        RadioPreset(
-            "Radio ZET", "ZET", "OSTRE CIĘCIA • POP", "#FF3D3D",
-            "ZET", "#E30613", "#FFFFFF",
-            "Radio ZET", listOf("radio zet", "zetka", "zetke"),
-            listOf("https://zt01.cdn.eurozet.pl/zet-net.mp3")
-        ),
-        RadioPreset(
-            "VOX FM", "VOX", "ASYMETRYCZNY DANCE", "#00E5FF",
-            "VOX", "#0055FF", "#FFFFFF",
-            "VOX FM", listOf("vox", "woks", "dance"),
-            listOf("https://ic1.smcdn.pl/3990-1.mp3")
-        ),
-        RadioPreset(
-            "Meloradio", "melo", "ORGANICZNY FLOW", "#B2FF00",
-            "MELO", "#C6FF00", "#1A1C20",
-            "Meloradio", listOf("meloradio", "melo"),
-            listOf("https://ml01.cdn.eurozet.pl/mel-net.mp3")
-        ),
-        RadioPreset(
-            "Plus Warszawa", "PLUS", "KLASYKA • WARSZAWA", "#FFB300",
-            "BOX", "#0D3B66", "#FFD166",
-            "Radio Plus Warszawa", listOf("plus warszawa", "radio plus", "plusa"),
-            listOf("https://pl02.cdn.eurozet.pl/plu-waw.mp3")
-        ),
-        RadioPreset(
-            "Złote Przeboje", "ZŁOTE", "RETRO PASMO • 80/90", "#FF9E00",
-            "BOX", "#2B1908", "#FFB703",
-            "Zlote Przeboje", listOf("zlote przeboje", "zlotych przebojow", "zlote"),
-            emptyList()
-        ),
-        RadioPreset(
-            "Radio Kolor", "KOLOR", "BARWY MIASTA 103 FM", "#00F5D4",
-            "BOX", "#12262E", "#00F5D4",
-            "Radio Kolor", listOf("kolor"),
+            "Radio Eska", "eska", "ESKA", "#FF5E00", "#FFFFFF",
+            "HITY NA CZASIE", "#FF8A00", "Radio Eska Warszawa",
             listOf(
-                "https://stream.rcs.revma.com/nrfscb49xd3vv",
-                "https://stream.rcs.revma.com/zbq79057xd3vv"
-            )
+                "https://ic1.smcdn.pl/2380-1.mp3",
+                "https://ic2.smcdn.pl/2380-1.mp3",
+                "https://radio.stream.smcdn.pl/icradio-p/2380-1.aac/playlist.m3u8"
+            ),
+            listOf("eska", "eske", "eski", "radio eska")
         ),
         RadioPreset(
-            "Radio FaMa", "FAMA", "LOKALNY PRZEKAŹNIK", "#FF4D8D",
-            "BOX", "#2B1022", "#FF4D8D",
-            "Radio Fama", listOf("fama", "fame"),
-            listOf("http://stream2.nadaje.com:8076/;")
+            "Radio ZET", "ZET", "ZET", "#E30613", "#FFFFFF",
+            "SIŁA MUZYKI", "#FF5252", "Radio ZET",
+            listOf(
+                "https://zt.cdn.eurozet.pl/zet-net.mp3",
+                "https://n-15-12.dcs.redcdn.pl/sc/o2/Eurozet/live/audio.livx",
+                "https://zet-net-01.cdn.eurozet.pl/zet-net.mp3"
+            ),
+            listOf("zet", "zetka", "zetke", "radio zet")
+        ),
+        RadioPreset(
+            "VOX FM", "VOX", "VOX", "#FF9800", "#FFFFFF",
+            "W RYTMIE HITÓW", "#FFAB00", "VOX FM",
+            listOf(
+                "https://ic1.smcdn.pl/3990-1.mp3",
+                "https://ic2.smcdn.pl/3990-1.mp3",
+                "https://radio.stream.smcdn.pl/icradio-p/3990-1.aac/playlist.m3u8"
+            ),
+            listOf("vox", "woks", "voks", "vox fm")
+        ),
+        RadioPreset(
+            "Meloradio", "melo", "MELO", "#9C27B0", "#FFD54F",
+            "ŁAGODNE PRZEBOJE", "#E040FB", "Meloradio",
+            listOf(
+                "https://ml.cdn.eurozet.pl/mel-net.mp3",
+                "https://n-4-2.dcs.redcdn.pl/sc/o2/Eurozet/live/meloradio.livx"
+            ),
+            listOf("melo", "meloradio", "melo radio")
+        ),
+        RadioPreset(
+            "Plus Warszawa", "Plus+", "PLUS", "#FFD600", "#0B1B3D",
+            "PRZEBOJE ZAWSZE MŁODE", "#FFD740", "Radio Plus Warszawa",
+            listOf(
+                "https://ic1.smcdn.pl/4000-1.mp3",
+                "https://ic2.smcdn.pl/4000-1.mp3",
+                "https://pl02.cdn.eurozet.pl/plu-waw.mp3"
+            ),
+            listOf("plus", "plus warszawa", "radio plus")
+        ),
+        RadioPreset(
+            "Złote Przeboje", "ZŁOTE", "ZLOTE", "#FFB300", "#1A1200",
+            "NAJWIĘKSZE KLASYKI", "#FFD54F", "Złote Przeboje",
+            listOf(
+                "https://radiostream.pl/tuba9-1.mp3",
+                "https://radiostream.pl/tuba8920-1.mp3",
+                "https://fm.tuba.pl/play/9/2/radio-zlote-przeboje"
+            ),
+            listOf("zlote", "zlote przeboje", "klasyki")
+        ),
+        RadioPreset(
+            "Radio Kolor", "103", "KOLOR", "#00ACC1", "#FFFFFF",
+            "BARWNE BRZMIENIE 103 FM", "#00E5FF", "Radio Kolor 103",
+            listOf(
+                "https://stream.radiokolor.pl:8000/kolor128.mp3",
+                "http://stream.radiokolor.pl:8000/kolor128.mp3"
+            ),
+            listOf("kolor", "radio kolor", "sto trzy")
+        ),
+        RadioPreset(
+            "Radio FaMa", "FaMa", "FAMA", "#1E88E5", "#FFEB3B",
+            "MUZYCZNA ENERGIA", "#40C4FF", "Radio FaMa",
+            listOf(
+                "https://stream2.nadaje.com:8076/;stream.mp3",
+                "http://stream2.nadaje.com:8076/;"
+            ),
+            listOf("fama", "radio fama")
         )
     )
 
     val podcasts = listOf(
         PodcastPreset(
-            "Astrofaza", "ASTRO", "FAZA", "TERMINAL WALLACE • KOSMOS",
-            "#00D4FF", "#0A3A5E", "#061A2E",
-            "Astrofaza", listOf("astrofaza", "astro", "kosmos")
+            "Astrofaza", "ASTRO", "FAZA", "#1A103C", "#090617", "#B388FF",
+            "TERMINAL WALLACE • KOSMOS",
+            listOf("https://anchor.fm/s/4b58f7dc/podcast/rss"),
+            "Astrofaza",
+            listOf("astrofaza", "astro faza", "kosmos")
         ),
         PodcastPreset(
-            "Radio Naukowe", "NAUKA", "2049", "TERMINAL WALLACE • NAUKA",
-            "#FF2A85", "#561243", "#240920",
-            "Radio Naukowe", listOf("radio naukowe", "naukowe")
+            "Radio Naukowe", "RADIO", "NAUKOWE", "#072B2E", "#041417", "#00E5FF",
+            "TERMINAL WALLACE • NAUKA",
+            listOf("https://radionaukowe.pl/feed/podcast/"),
+            "Radio Naukowe Karolina Głowacka",
+            listOf("radio naukowe", "naukowe", "glowacka")
         ),
         PodcastPreset(
-            "Dział Zagraniczny", "DZ", "REPORT", "TERMINAL WALLACE • ŚWIAT",
-            "#FF8A00", "#3B1F0B", "#1A0E06",
-            "Dział Zagraniczny", listOf("dzial zagraniczny", "zagraniczny")
+            "Dział Zagraniczny", "DZIAŁ", "ZAGR.", "#381B08", "#170A03", "#FF9100",
+            "TERMINAL WALLACE • ŚWIAT",
+            listOf("https://anchor.fm/s/127b1050/podcast/rss"),
+            "Dział Zagraniczny",
+            listOf("dzial zagraniczny", "zagraniczny", "okraszewski")
         ),
         PodcastPreset(
-            "Przemek Górczyk", "PG", "TALK", "DŁUGIE ROZMOWY • ROZWÓJ",
-            "#FFB703", "#38260A", "#171005",
-            "Przemek Górczyk Podcast", listOf("gorczyk", "przemek")
+            "Przemek Górczyk", "PRZEMEK", "GÓRCZYK", "#2E1509", "#120804", "#FFAB40",
+            "TERMINAL WALLACE • ROZMOWY",
+            listOf("https://anchor.fm/s/12627b3c/podcast/rss"),
+            "Przemek Górczyk Podcast",
+            listOf("przemek", "gorczyk", "przemek gorczyk")
         ),
         PodcastPreset(
-            "Nauka. To Lubię", "NTL", "LAB", "TOMASZ ROŻEK • ODKRYCIA",
-            "#00E5FF", "#0A2E3D", "#06151E",
-            "Nauka. To Lubię", listOf("nauka to lubie", "rozek")
+            "Nauka. To Lubię", "NAUKA", "TO LUBIĘ", "#0A223D", "#050F1C", "#40C4FF",
+            "TERMINAL WALLACE • ROŻEK",
+            listOf(),
+            "Nauka To Lubię Tomasz Rożek",
+            listOf("nauka to lubie", "rozek", "tomasz rozek")
         ),
         PodcastPreset(
-            "Szewko • Na Wschód", "WSZ", "GEO", "GEOPOLITYKA • BLISKI WSCHÓD",
-            "#FF6D00", "#381908", "#180B04",
-            "Na Wschód od Bliskiego Wschodu", listOf("szewko", "na wschod", "bliskiego wschodu")
+            "Szewko • Na Wschód", "NA", "WSCHÓD", "#331018", "#140609", "#FF5252",
+            "TERMINAL WALLACE • GEOPOLITYKA",
+            listOf(),
+            "Wojciech Szewko Na Wschód od Bliskiego Wschodu",
+            listOf("szewko", "na wschod", "wojciech szewko", "bliskiego wschodu")
         ),
         PodcastPreset(
-            "Wojciech Cejrowski", "WC", "DZIKI", "STUDIO DZIKI ZACHÓD",
-            "#FFA000", "#332208", "#160F04",
-            "Wojciech Cejrowski", listOf("cejrowski", "dziki zachod")
+            "Wojciech Cejrowski", "WC", "STUDIO", "#2B2208", "#141003", "#FFD740",
+            "TERMINAL WALLACE • DZIKI ZACHÓD",
+            listOf(),
+            "Wojciech Cejrowski Radiowy Przegląd Prasy",
+            listOf("cejrowski", "wojciech cejrowski", "dziki zachod")
         ),
         PodcastPreset(
-            "SCE TV • Woźniak", "SCE", "BIO", "OSZUKAJ CZAS • LONGEVITY",
-            "#00F5D4", "#09302B", "#051715",
-            "Tomasz Woźniak longevity", listOf("sce", "wozniak", "oszukaj czas")
+            "SCE TV • Woźniak", "SCE", "TV", "#122B1D", "#07140D", "#69F0AE",
+            "TERMINAL WALLACE • ENERGIA",
+            listOf(),
+            "Piotr Woźniak geopolityka energia",
+            listOf("sce", "sce tv", "piotr wozniak", "wozniak")
         ),
         PodcastPreset(
-            "Cyprian Majcher", "CM", "TECH", "BIZNES • TECHNOLOGIA",
-            "#E040FB", "#36124A", "#170822",
-            "Cyprian Majcher", listOf("cyprian", "majcher"), appleId = "1347731235"
+            "Cyprian Majcher", "CYPRIAN", "MAJCHER", "#261433", "#100817", "#EA80FC",
+            "TERMINAL WALLACE • WYWIADY",
+            listOf(),
+            "Cyprian Majcher Podcast",
+            listOf("cyprian", "majcher", "cyprian majcher")
         )
     )
 }
 
 object PodcastHistoryStore {
     private const val PREF_NAME = "k2049_podcast_history"
-    private const val KEY_ITEMS = "saved_episodes_json"
+    private const val KEY_JSON = "saved_episodes_v2"
 
-    fun saveProgress(ctx: Context, item: SavedProgress) {
-        if (item.audioUrl.isBlank() || item.positionMs < 3000L) return
-        val current = getAll(ctx).toMutableList()
-        current.removeAll { it.audioUrl == item.audioUrl }
-        current.add(0, item)
-        val trimmed = current.take(25)
+    fun save(context: Context, item: SavedProgress) {
+        if (item.positionMs < 4000L) return
+        val prefs = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+        val existing = getAll(context).toMutableList()
+        existing.removeAll { it.audioUrl == item.audioUrl || it.episodeTitle == item.episodeTitle }
+        existing.add(0, item)
+        val trimmed = existing.take(25)
+
         val arr = JSONArray()
-        for (s in trimmed) {
+        trimmed.forEach { s ->
             arr.put(JSONObject().apply {
+                put("audioUrl", s.audioUrl)
                 put("podcastName", s.podcastName)
                 put("episodeTitle", s.episodeTitle)
-                put("audioUrl", s.audioUrl)
                 put("positionMs", s.positionMs)
                 put("durationMs", s.durationMs)
-                put("updatedAt", s.updatedAt)
                 put("accentHex", s.accentHex)
+                put("updatedAt", s.updatedAt)
             })
         }
-        ctx.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
-            .edit()
-            .putString(KEY_ITEMS, arr.toString())
-            .apply()
+        prefs.edit().putString(KEY_JSON, arr.toString()).apply()
     }
 
-    fun getAll(ctx: Context): List<SavedProgress> {
-        val raw = ctx.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
-            .getString(KEY_ITEMS, null) ?: return emptyList()
-        val list = mutableListOf<SavedProgress>()
+    fun getForUrl(context: Context, audioUrl: String): SavedProgress? =
+        getAll(context).firstOrNull { it.audioUrl == audioUrl }
+
+    fun getAll(context: Context): List<SavedProgress> {
+        val prefs = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+        val raw = prefs.getString(KEY_JSON, null) ?: return emptyList()
+        val out = mutableListOf<SavedProgress>()
         try {
             val arr = JSONArray(raw)
             for (i in 0 until arr.length()) {
                 val o = arr.getJSONObject(i)
-                list.add(
+                out.add(
                     SavedProgress(
+                        audioUrl = o.optString("audioUrl"),
                         podcastName = o.optString("podcastName"),
                         episodeTitle = o.optString("episodeTitle"),
-                        audioUrl = o.optString("audioUrl"),
                         positionMs = o.optLong("positionMs", 0L),
                         durationMs = o.optLong("durationMs", 0L),
-                        updatedAt = o.optLong("updatedAt", 0L),
-                        accentHex = o.optString("accentHex", "#FF8A00")
+                        accentHex = o.optString("accentHex", "#FF8A00"),
+                        updatedAt = o.optLong("updatedAt", 0L)
                     )
                 )
             }
         } catch (_: Exception) {}
-        return list.sortedByDescending { it.updatedAt }
+        return out.sortedByDescending { it.updatedAt }
     }
-
-    fun getForUrl(ctx: Context, audioUrl: String): SavedProgress? =
-        getAll(ctx).firstOrNull { it.audioUrl == audioUrl }
 }
 
 object CarArtGenerator {
-    private val cache = ConcurrentHashMap<String, ByteArray>()
+    private val cache = mutableMapOf<String, ByteArray>()
 
-    fun getCoverBytes(key: String, topText: String, subText: String, accentHex: String): ByteArray {
+    fun getPngBytes(key: String, top: String, bot: String, bg1Hex: String, bg2Hex: String, accentHex: String): ByteArray {
         cache[key]?.let { return it }
         val size = 320
         val bmp = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
         val c = Canvas(bmp)
-        val accent = Color.parseColor(accentHex)
+        val p = Paint(Paint.ANTI_ALIAS_FLAG)
 
-        val bg = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            shader = LinearGradient(
-                0f, 0f, size.toFloat(), size.toFloat(),
-                intArrayOf(Color.parseColor("#0D1017"), Color.parseColor("#18131A"), Color.parseColor("#07090E")),
-                null, Shader.TileMode.CLAMP
-            )
+        p.shader = LinearGradient(
+            0f, 0f, size.toFloat(), size.toFloat(),
+            Color.parseColor(bg1Hex), Color.parseColor(bg2Hex), Shader.TileMode.CLAMP
+        )
+        c.drawRoundRect(RectF(0f, 0f, size.toFloat(), size.toFloat()), 44f, 44f, p)
+        p.shader = null
+
+        p.style = Paint.Style.STROKE
+        p.strokeWidth = 8f
+        p.color = Color.parseColor(accentHex)
+        c.drawRoundRect(RectF(12f, 12f, size - 12f, size - 12f), 36f, 36f, p)
+
+        p.style = Paint.Style.FILL
+        p.textAlign = Paint.Align.CENTER
+        p.typeface = Typeface.create("sans-serif-black", Typeface.BOLD)
+        p.color = Color.WHITE
+
+        if (bot.isBlank() || bot == "FM") {
+            p.textSize = if (top.length <= 3) 104f else 74f
+            c.drawText(top, size / 2f, size * 0.56f, p)
+            p.color = Color.parseColor(accentHex)
+            p.textSize = 30f
+            c.drawText("K-2049 • AUDIO", size / 2f, size * 0.80f, p)
+        } else {
+            p.textSize = 52f
+            c.drawText(top.take(8), size / 2f, size * 0.46f, p)
+            p.color = Color.parseColor(accentHex)
+            p.textSize = 44f
+            c.drawText(bot.take(9), size / 2f, size * 0.66f, p)
         }
-        c.drawRoundRect(RectF(0f, 0f, size.toFloat(), size.toFloat()), 42f, 42f, bg)
 
-        val glow = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            shader = RadialGradient(
-                size * 0.5f, size * 0.5f, size * 0.52f,
-                intArrayOf(Color.argb(95, Color.red(accent), Color.green(accent), Color.blue(accent)), Color.TRANSPARENT),
-                null, Shader.TileMode.CLAMP
-            )
-        }
-        c.drawCircle(size * 0.5f, size * 0.5f, size * 0.5f, glow)
-
-        val border = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            style = Paint.Style.STROKE
-            strokeWidth = 6f
-            color = accent
-        }
-        c.drawRoundRect(RectF(18f, 18f, size - 18f, size - 18f), 36f, 36f, border)
-
-        val pTop = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.WHITE
-            textAlign = Paint.Align.CENTER
-            typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
-            textSize = if (topText.length > 4) 50f else 66f
-        }
-        c.drawText(topText, size * 0.5f, 170f, pTop)
-
-        val pSub = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = accent
-            textAlign = Paint.Align.CENTER
-            typeface = Typeface.MONOSPACE
-            isFakeBoldText = true
-            textSize = 26f
-            letterSpacing = 0.16f
-        }
-        c.drawText(subText, size * 0.5f, 232f, pSub)
-
-        val out = ByteArrayOutputStream()
-        bmp.compress(Bitmap.CompressFormat.PNG, 90, out)
-        bmp.recycle()
-        val bytes = out.toByteArray()
+        val bos = ByteArrayOutputStream()
+        bmp.compress(Bitmap.CompressFormat.PNG, 92, bos)
+        val bytes = bos.toByteArray()
         cache[key] = bytes
         return bytes
     }
-
-    fun buildRadioBrowseItem(index: Int, preset: RadioPreset): MediaItem {
-        val art = getCoverBytes("R_$index", preset.code, "FM LIVE", preset.subtitleHex)
-        val meta = MediaMetadata.Builder()
-            .setTitle(preset.name)
-            .setSubtitle(preset.subtitle)
-            .setArtist("K-2049 • Pasmo FM")
-            .setArtworkData(art, MediaMetadata.PICTURE_TYPE_FRONT_COVER)
-            .setIsBrowsable(false)
-            .setIsPlayable(true)
-            .build()
-        return MediaItem.Builder().setMediaId("AutoR:$index").setMediaMetadata(meta).build()
-    }
-
-    fun buildPodcastBrowseItem(index: Int, preset: PodcastPreset): MediaItem {
-        val art = getCoverBytes("P_$index", preset.topLine, preset.botLine, preset.accentHex)
-        val meta = MediaMetadata.Builder()
-            .setTitle(preset.name)
-            .setSubtitle("Najnowszy odcinek RSS")
-            .setArtist(preset.subtitle)
-            .setArtworkData(art, MediaMetadata.PICTURE_TYPE_FRONT_COVER)
-            .setIsBrowsable(false)
-            .setIsPlayable(true)
-            .build()
-        return MediaItem.Builder().setMediaId("AutoP:$index").setMediaMetadata(meta).build()
-    }
 }
 
-object RadioCommander : TextToSpeech.OnInitListener {
-    private var appCtx: Context? = null
+object RadioCommander {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private val mainHandler = Handler(Looper.getMainLooper())
-    private var controllerFuture: ListenableFuture<MediaController>? = null
-    private var controller: MediaController? = null
-    private var tts: TextToSpeech? = null
-    private var ttsReady = false
-    private val backupStreams = mutableListOf<Triple<String, String, ByteArray?>>()
-    private var pendingCommand: String? = null
-    private val episodeCache = ConcurrentHashMap<String, List<EpisodeItem>>()
 
-    var activeId: String = ""
-    var channelTitle: String = "Terminal K-2049 gotowy."
-    var statusDetail: String = "Wydaj polecenie głosowe np. „Włącz Radio Eska” lub kliknij kanał."
+    val httpClient: OkHttpClient = OkHttpClient.Builder()
+        .connectTimeout(12, TimeUnit.SECONDS)
+        .readTimeout(15, TimeUnit.SECONDS)
+        .followRedirects(true)
+        .followSslRedirects(true)
+        .build()
+
+    var appContext: Context? = null
+    var player: ExoPlayer? = null
+
+    var channelTitle: String = "SPINNER K-2049"
+    var statusDetail: String = "Hologram Joi K-2049 gotowy. Kliknij 🎙️ MÓW."
     var frequencyTag: String = "98.4 MHZ"
+    var activeId: String = ""
     var isPlaying: Boolean = false
-    var ttsMuted: Boolean = false
-    var userGain: Float = 0.78f
     var guardEnabled: Boolean = false
-    var guardStatusText: String = "WYŁ. • NASŁUCH TŁA"
+    var guardStatusText: String = "WYŁ. • ZGAŚ EKRAN"
+    var ttsMuted: Boolean = false
+    var userGain: Float = 0.88f
 
-    private var currentPodcastName: String? = null
-    private var currentEpisodeTitle: String? = null
-    private var currentEpisodeUrl: String? = null
-    private var currentPodcastAccent: String = "#FF8A00"
+    var currentPodcastPreset: PodcastPreset? = null
+    var currentEpisodeItem: EpisodeItem? = null
+    private var currentStreamQueue: List<String> = emptyList()
+    private var currentStreamIndex: Int = 0
+    private var isDucked: Boolean = false
+
+    private val episodesMemoryCache = mutableMapOf<String, List<EpisodeItem>>()
 
     var onStateChanged: (() -> Unit)? = null
     var onProgressTick: ((Long, Long) -> Unit)? = null
 
-    private val progressTicker = object : Runnable {
+    private val progressSaveRunnable = object : Runnable {
         override fun run() {
-            val c = controller
-            val ctx = appCtx
-            if (c != null && ctx != null) {
-                val pos = c.currentPosition.coerceAtLeast(0L)
-                val dur = c.duration.let { if (it == C.TIME_UNSET || it < 0L) 0L else it }
-                onProgressTick?.invoke(pos, dur)
-                val pName = currentPodcastName
-                val eTitle = currentEpisodeTitle
-                val eUrl = currentEpisodeUrl
-                if (c.isPlaying && pName != null && eTitle != null && eUrl != null && pos > 4000L) {
-                    PodcastHistoryStore.saveProgress(
+            val ctx = appContext
+            val p = player
+            val pod = currentPodcastPreset
+            val ep = currentEpisodeItem
+            if (ctx != null && p != null && pod != null && ep != null) {
+                val pos = p.currentPosition
+                val dur = p.duration.coerceAtLeast(0L)
+                if (p.isPlaying && pos > 4000L) {
+                    PodcastHistoryStore.save(
                         ctx,
                         SavedProgress(
-                            podcastName = pName,
-                            episodeTitle = eTitle,
-                            audioUrl = eUrl,
+                            audioUrl = ep.audioUrl,
+                            podcastName = pod.name,
+                            episodeTitle = ep.title,
                             positionMs = pos,
                             durationMs = dur,
-                            updatedAt = System.currentTimeMillis(),
-                            accentHex = currentPodcastAccent
+                            accentHex = pod.accentHex,
+                            updatedAt = System.currentTimeMillis()
                         )
                     )
                 }
+                onProgressTick?.invoke(pos, dur)
             }
-            mainHandler.postDelayed(this, 2500L)
+            mainHandler.postDelayed(this, 2000L)
         }
     }
 
     fun init(context: Context) {
-        if (appCtx != null) return
-        val ctx = context.applicationContext
-        appCtx = ctx
-        tts = TextToSpeech(ctx, this)
-
-        val token = SessionToken(ctx, ComponentName(ctx, PlaybackService::class.java))
-        val future = MediaController.Builder(ctx, token).buildAsync()
-        controllerFuture = future
-        future.addListener({
-            controller = future.get()
-            controller?.volume = userGain
-            controller?.addListener(object : Player.Listener {
-                override fun onIsPlayingChanged(playing: Boolean) {
-                    isPlaying = playing
-                    notifyUi()
-                }
-
-                override fun onPlayerError(error: PlaybackException) {
-                    if (backupStreams.isNotEmpty()) {
-                        val next = backupStreams.removeAt(0)
-                        statusDetail = "Przełączanie na zapasowy przekaźnik..."
-                        notifyUi()
-                        startStream(next.first, next.second, "PRZEKAŹNIK ZAPASOWY • LIVE", next.third, 0L)
-                    } else {
-                        statusDetail = "Utracono połączenie ze strumieniem (${error.errorCodeName})"
-                        notifyUi()
-                        speak("Błąd połączenia ze strumieniem")
-                    }
-                }
-            })
-            mainHandler.post(progressTicker)
-            pendingCommand?.let { cmd ->
-                pendingCommand = null
-                processVoiceCommand(cmd)
-            }
-        }, ContextCompat.getMainExecutor(ctx))
-    }
-
-    override fun onInit(status: Int) {
-        if (status == TextToSpeech.SUCCESS) {
-            tts?.language = Locale("pl", "PL")
-            ttsReady = true
+        if (appContext == null) {
+            val app = context.applicationContext
+            appContext = app
+            JoiAssistant.init(app)
+            mainHandler.postDelayed(progressSaveRunnable, 2000L)
         }
     }
 
-    fun notifyUi() {
+    fun notifyUiState() {
         mainHandler.post { onStateChanged?.invoke() }
     }
 
-    fun updateGuardState(enabled: Boolean, message: String) {
-        guardEnabled = enabled
-        guardStatusText = message
-        notifyUi()
-    }
+    @OptIn(UnstableApi::class)
+    fun ensurePlayer(context: Context): ExoPlayer {
+        init(context)
+        player?.let { return it }
 
-    fun setGain(gain: Float) {
-        userGain = gain.coerceIn(0f, 1f)
-        mainHandler.post { controller?.volume = userGain }
-        notifyUi()
-    }
-
-    fun setAudioDucked(ducked: Boolean) {
-        mainHandler.post {
-            controller?.volume = if (ducked) (userGain * 0.18f) else userGain
-        }
-    }
-
-    fun seekRelativeMs(deltaMs: Long) {
-        val c = controller ?: return
-        val dur = c.duration
-        val target = (c.currentPosition + deltaMs).coerceAtLeast(0L)
-        c.seekTo(if (dur > 0 && dur != C.TIME_UNSET) target.coerceAtMost(dur) else target)
-    }
-
-    fun seekToFraction(fraction: Float) {
-        val c = controller ?: return
-        val dur = c.duration
-        if (dur > 0 && dur != C.TIME_UNSET) {
-            c.seekTo((dur * fraction.coerceIn(0f, 1f)).toLong())
-        }
-    }
-
-    fun isCurrentPodcastPlaying(): Boolean = currentPodcastName != null
-
-    fun speak(message: String) {
-        if (ttsReady && !ttsMuted) {
-            mainHandler.post {
-                tts?.speak(message, TextToSpeech.QUEUE_FLUSH, null, "k2049_tts")
-            }
-        }
-    }
-
-    fun togglePlayPause() {
-        val c = controller ?: return
-        if (c.isPlaying) {
-            c.pause()
-            statusDetail = "Transmisja wstrzymana • STANDBY"
-        } else if (c.mediaItemCount > 0) {
-            c.play()
-            statusDetail = "Wznowiono transmisję audio"
-        } else {
-            playRadioPreset(Catalog.radios[0])
-        }
-        notifyUi()
-    }
-
-    fun norm(text: String): String = text.lowercase(Locale("pl", "PL"))
-        .replace('ą', 'a').replace('ć', 'c').replace('ę', 'e')
-        .replace('ł', 'l').replace('ń', 'n').replace('ó', 'o')
-        .replace('ś', 's').replace('ź', 'z').replace('ż', 'z')
-
-    fun processVoiceCommand(rawCommand: String) {
-        if (controller == null) {
-            pendingCommand = rawCommand
-            return
-        }
-        val cmd = norm(rawCommand).trim()
-        if (cmd.isBlank()) return
-        statusDetail = "Polecenie: „$rawCommand”"
-        notifyUi()
-
-        if (cmd.contains("stop") || cmd.contains("zatrzymaj") || cmd.contains("pauza") || cmd.contains("cisza")) {
-            backupStreams.clear()
-            controller?.pause()
-            speak("Zatrzymano")
-            statusDetail = "Wstrzymano poleceniem głosowym"
-            notifyUi()
-            return
-        }
-
-        if (cmd == "graj" || cmd == "start" || cmd.contains("wznow") || cmd.contains("dokoncz")) {
-            val ctx = appCtx
-            val lastSaved = if (ctx != null) PodcastHistoryStore.getAll(ctx).firstOrNull() else null
-            if (cmd.contains("dokoncz") && lastSaved != null) {
-                resumeSavedPodcast(lastSaved)
-            } else {
-                controller?.play()
-                statusDetail = "Wznowiono odtwarzanie"
-                notifyUi()
-            }
-            return
-        }
-
-        val matchedPodcast = Catalog.podcasts.firstOrNull { p -> p.keywords.any { cmd.contains(it) } }
-        if (matchedPodcast != null) {
-            playPodcastLatest(matchedPodcast)
-            return
-        }
-
-        val matchedRadio = Catalog.radios.firstOrNull { r -> r.keywords.any { cmd.contains(it) } }
-        if (matchedRadio != null) {
-            playRadioPreset(matchedRadio)
-            return
-        }
-
-        if (cmd.contains("podcast") || cmd.contains("odcinek")) {
-            val cleanQuery = rawCommand
-                .replace(Regex("(?i)(majster|przelacz|przełącz|podcast|odcinek|nowy|wlacz|włącz)"), "")
-                .trim()
-            if (cleanQuery.length >= 3) {
-                playPodcastLatest(
-                    PodcastPreset(cleanQuery, "POD", "RSS", "WYSZUKIWANIE KANAŁU", "#00D4FF", "#0A3A5E", "#061A2E", cleanQuery, emptyList())
-                )
-            }
-        } else {
-            val cleanStation = rawCommand
-                .replace(Regex("(?i)(majster|przelacz|przełącz|radio|polskie|jakies|jakieś|z muzyka|z muzyką|wlacz|włącz)"), "")
-                .trim()
-            if (cleanStation.length >= 2) {
-                playRadioPreset(
-                    RadioPreset(cleanStation, "FM", "WYSZUKIWANIE ONLINE", "#FF8A00", "BOX", "#1C2026", "#FF8A00", cleanStation, emptyList(), emptyList())
-                )
-            }
-        }
-    }
-
-    fun playRadioPreset(preset: RadioPreset) {
-        currentPodcastName = null
-        currentEpisodeTitle = null
-        currentEpisodeUrl = null
-        activeId = "R:${preset.name}"
-        channelTitle = preset.name
-        frequencyTag = "LIVE FM"
-        statusDetail = "Strojenie przekaźnika ${preset.name}..."
-        notifyUi()
-        speak("Włączam ${preset.name}")
-
-        scope.launch {
-            val apiUrls = withContext(Dispatchers.IO) { fetchRadioBrowserUrls(preset.searchQuery) }
-            val allUrls = (preset.fallbackUrls + apiUrls).distinct()
-            if (allUrls.isEmpty()) {
-                statusDetail = "Brak aktywnego przekaźnika dla: ${preset.name}"
-                notifyUi()
-                speak("Nie znaleziono stacji ${preset.name}")
-                return@launch
-            }
-            val art = CarArtGenerator.getCoverBytes("R_${preset.code}", preset.code, "FM LIVE", preset.subtitleHex)
-            backupStreams.clear()
-            allUrls.drop(1).forEach { backupStreams.add(Triple(preset.name, it, art)) }
-            delay(650)
-            startStream(preset.name, allUrls.first(), preset.subtitle, art, 0L)
-        }
-    }
-
-    fun playPodcastLatest(preset: PodcastPreset) {
-        activeId = "P:${preset.name}"
-        channelTitle = preset.name
-        frequencyTag = "RSS FEED"
-        statusDetail = "Pobieranie najnowszego odcinka ${preset.name}..."
-        notifyUi()
-        speak("Włączam ${preset.name}")
-
-        scope.launch {
-            val episodes = fetchPodcastEpisodesList(preset)
-            val latest = episodes.firstOrNull()
-            if (latest == null) {
-                statusDetail = "Brak odpowiedzi kanału RSS dla: ${preset.name}"
-                notifyUi()
-                speak("Nie znaleziono odcinka ${preset.name}")
-                return@launch
-            }
-            playPodcastEpisode(preset, latest, autoResume = true)
-        }
-    }
-
-    fun playPodcastEpisode(preset: PodcastPreset, episode: EpisodeItem, autoResume: Boolean = true) {
-        val ctx = appCtx
-        val saved = if (autoResume && ctx != null) PodcastHistoryStore.getForUrl(ctx, episode.audioUrl) else null
-        val resumeMs = if (saved != null && (saved.durationMs == 0L || saved.positionMs < saved.durationMs - 15000L)) {
-            saved.positionMs
-        } else 0L
-
-        currentPodcastName = preset.name
-        currentEpisodeTitle = episode.title
-        currentEpisodeUrl = episode.audioUrl
-        currentPodcastAccent = preset.accentHex
-
-        activeId = "P:${preset.name}"
-        channelTitle = preset.name
-        frequencyTag = "PODCAST"
-        val art = CarArtGenerator.getCoverBytes("P_${preset.topLine}", preset.topLine, preset.botLine, preset.accentHex)
-        backupStreams.clear()
-        startStream(preset.name, episode.audioUrl, episode.title, art, resumeMs)
-    }
-
-    fun resumeSavedPodcast(saved: SavedProgress) {
-        currentPodcastName = saved.podcastName
-        currentEpisodeTitle = saved.episodeTitle
-        currentEpisodeUrl = saved.audioUrl
-        currentPodcastAccent = saved.accentHex
-        activeId = "P:${saved.podcastName}"
-        channelTitle = saved.podcastName
-        frequencyTag = "RESUME"
-        speak("Wznawiam ${saved.podcastName}")
-        val art = CarArtGenerator.getCoverBytes("RES_${saved.podcastName}", "RSS", "PLAY", saved.accentHex)
-        backupStreams.clear()
-        startStream(saved.podcastName, saved.audioUrl, saved.episodeTitle, art, saved.positionMs)
-    }
-
-    suspend fun fetchPodcastEpisodesList(preset: PodcastPreset): List<EpisodeItem> = withContext(Dispatchers.IO) {
-        episodeCache[preset.name]?.let { if (it.isNotEmpty()) return@withContext it }
-        val list = fetchEpisodesFromNetwork(preset, maxCount = 20)
-        if (list.isNotEmpty()) {
-            episodeCache[preset.name] = list
-        }
-        list
-    }
-
-    private fun startStream(title: String, streamUrl: String, subtitle: String, artBytes: ByteArray?, startPosMs: Long) {
-        channelTitle = title
-        statusDetail = subtitle
-        notifyUi()
-
-        val metaBuilder = MediaMetadata.Builder()
-            .setTitle(title)
-            .setArtist(subtitle)
-            .setIsPlayable(true)
-            .setIsBrowsable(false)
-        if (artBytes != null) {
-            metaBuilder.setArtworkData(artBytes, MediaMetadata.PICTURE_TYPE_FRONT_COVER)
-        }
-
-        val item = MediaItem.Builder()
-            .setMediaId(activeId.ifBlank { title })
-            .setUri(streamUrl)
-            .setRequestMetadata(MediaItem.RequestMetadata.Builder().setMediaUri(Uri.parse(streamUrl)).build())
-            .setMediaMetadata(metaBuilder.build())
-            .build()
-
-        controller?.apply {
-            volume = userGain
-            if (startPosMs > 2000L) {
-                setMediaItem(item, startPosMs)
-            } else {
-                setMediaItem(item)
-            }
-            prepare()
-            play()
-        }
-    }
-
-    suspend fun resolveForAndroidAuto(item: MediaItem): MediaItem? = withContext(Dispatchers.IO) {
-        val id = item.mediaId
-        val voiceQuery = item.requestMetadata.searchQuery?.toString().orEmpty().trim()
-
-        if (id.startsWith("AutoR:")) {
-            val idx = id.substringAfter("AutoR:").toIntOrNull() ?: return@withContext null
-            val preset = Catalog.radios.getOrNull(idx) ?: return@withContext null
-            return@withContext resolveRadioToMediaItem(preset)
-        }
-        if (id.startsWith("AutoP:")) {
-            val idx = id.substringAfter("AutoP:").toIntOrNull() ?: return@withContext null
-            val preset = Catalog.podcasts.getOrNull(idx) ?: return@withContext null
-            return@withContext resolvePodcastToMediaItem(preset)
-        }
-        if (voiceQuery.isNotBlank()) {
-            val cmd = norm(voiceQuery)
-            Catalog.podcasts.firstOrNull { p -> p.keywords.any { cmd.contains(it) } }?.let {
-                return@withContext resolvePodcastToMediaItem(it)
-            }
-            Catalog.radios.firstOrNull { r -> r.keywords.any { cmd.contains(it) } }?.let {
-                return@withContext resolveRadioToMediaItem(it)
-            }
-            if (cmd.contains("podcast") || cmd.contains("odcinek")) {
-                val clean = voiceQuery.replace(Regex("(?i)(podcast|odcinek|nowy|wlacz|włącz)"), "").trim()
-                return@withContext resolvePodcastToMediaItem(
-                    PodcastPreset(clean, "POD", "RSS", "PODCAST", "#00D4FF", "#0A3A5E", "#061A2E", clean, emptyList())
-                )
-            } else {
-                val clean = voiceQuery.replace(Regex("(?i)(radio|wlacz|włącz)"), "").trim()
-                return@withContext resolveRadioToMediaItem(
-                    RadioPreset(clean, "FM", "RADIO FM", "#FF8A00", "BOX", "#1C2026", "#FF8A00", clean, emptyList(), emptyList())
-                )
-            }
-        }
-        return@withContext resolveRadioToMediaItem(Catalog.radios[0])
-    }
-
-    private fun resolveRadioToMediaItem(preset: RadioPreset): MediaItem? {
-        val urls = (preset.fallbackUrls + fetchRadioBrowserUrls(preset.searchQuery)).distinct()
-        val bestUrl = urls.firstOrNull() ?: return null
-        val art = CarArtGenerator.getCoverBytes("R_${preset.code}", preset.code, "FM LIVE", preset.subtitleHex)
-        currentPodcastName = null
-        currentEpisodeUrl = null
-        activeId = "R:${preset.name}"
-        channelTitle = preset.name
-        statusDetail = preset.subtitle
-        backupStreams.clear()
-        urls.drop(1).forEach { backupStreams.add(Triple(preset.name, it, art)) }
-        notifyUi()
-
-        return MediaItem.Builder()
-            .setMediaId("R:${preset.name}")
-            .setUri(bestUrl)
-            .setRequestMetadata(MediaItem.RequestMetadata.Builder().setMediaUri(Uri.parse(bestUrl)).build())
-            .setMediaMetadata(
-                MediaMetadata.Builder()
-                    .setTitle(preset.name)
-                    .setArtist(preset.subtitle)
-                    .setArtworkData(art, MediaMetadata.PICTURE_TYPE_FRONT_COVER)
-                    .setIsPlayable(true)
-                    .setIsBrowsable(false)
-                    .build()
-            )
-            .build()
-    }
-
-    private fun resolvePodcastToMediaItem(preset: PodcastPreset): MediaItem? {
-        val ep = fetchEpisodesFromNetwork(preset, maxCount = 1).firstOrNull() ?: return null
-        val art = CarArtGenerator.getCoverBytes("P_${preset.topLine}", preset.topLine, preset.botLine, preset.accentHex)
-        currentPodcastName = preset.name
-        currentEpisodeTitle = ep.title
-        currentEpisodeUrl = ep.audioUrl
-        currentPodcastAccent = preset.accentHex
-        activeId = "P:${preset.name}"
-        channelTitle = preset.name
-        statusDetail = ep.title
-        backupStreams.clear()
-        notifyUi()
-
-        return MediaItem.Builder()
-            .setMediaId("P:${preset.name}")
-            .setUri(ep.audioUrl)
-            .setRequestMetadata(MediaItem.RequestMetadata.Builder().setMediaUri(Uri.parse(ep.audioUrl)).build())
-            .setMediaMetadata(
-                MediaMetadata.Builder()
-                    .setTitle(preset.name)
-                    .setArtist(ep.title)
-                    .setSubtitle(ep.title)
-                    .setArtworkData(art, MediaMetadata.PICTURE_TYPE_FRONT_COVER)
-                    .setIsPlayable(true)
-                    .setIsBrowsable(false)
-                    .build()
-            )
-            .build()
-    }
-
-    fun openStreamWithRedirects(urlStr: String): InputStream {
-        var currentUrl = urlStr
-        for (step in 0 until 5) {
-            val conn = (URL(currentUrl).openConnection() as HttpURLConnection).apply {
-                instanceFollowRedirects = false
-                connectTimeout = 12000
-                readTimeout = 12000
-                setRequestProperty("User-Agent", "MajsterSpinnerK2049/4.0")
-            }
-            val code = conn.responseCode
-            if (code in listOf(301, 302, 303, 307, 308)) {
-                val loc = conn.getHeaderField("Location") ?: break
-                currentUrl = URL(URL(currentUrl), loc).toString()
-                conn.disconnect()
-            } else {
-                return conn.inputStream
-            }
-        }
-        return URL(currentUrl).openStream()
-    }
-
-    fun fetchRadioBrowserUrls(query: String): List<String> {
-        val encoded = URLEncoder.encode(query, "UTF-8")
-        val mirrors = listOf("de1.api.radio-browser.info", "nl1.api.radio-browser.info")
-        for (host in mirrors) {
-            try {
-                val url = "https://$host/json/stations/search?name=$encoded&countrycode=PL&hidebroken=true&order=clickcount&reverse=true&limit=5"
-                val jsonText = openStreamWithRedirects(url).bufferedReader().use { it.readText() }
-                val arr = JSONArray(jsonText)
-                val urls = mutableListOf<String>()
-                for (i in 0 until arr.length()) {
-                    val u = arr.getJSONObject(i).optString("url_resolved").trim()
-                    if (u.startsWith("http")) urls.add(u)
-                }
-                if (urls.isNotEmpty()) return urls
-            } catch (_: Exception) {}
-        }
-        return emptyList()
-    }
-
-    private fun fetchEpisodesFromNetwork(preset: PodcastPreset, maxCount: Int): List<EpisodeItem> {
-        val episodes = mutableListOf<EpisodeItem>()
-        try {
-            val itunesUrl = if (preset.appleId != null) {
-                "https://itunes.apple.com/lookup?id=${preset.appleId}"
-            } else {
-                val encoded = URLEncoder.encode(preset.searchQuery, "UTF-8")
-                "https://itunes.apple.com/search?media=podcast&country=PL&limit=3&term=$encoded"
-            }
-            val json = JSONObject(openStreamWithRedirects(itunesUrl).bufferedReader().use { it.readText() })
-            val results = json.optJSONArray("results") ?: return emptyList()
-            var feedUrl = ""
-            for (i in 0 until results.length()) {
-                val candidate = results.getJSONObject(i).optString("feedUrl").trim()
-                if (candidate.startsWith("http")) {
-                    feedUrl = candidate
-                    break
-                }
-            }
-            if (feedUrl.isBlank()) return emptyList()
-
-            openStreamWithRedirects(feedUrl).use { rssStream ->
-                val parser = Xml.newPullParser()
-                parser.setFeature(XmlPullParser.FEATURE_PROCESS_NAMESPACES, false)
-                parser.setInput(rssStream, null)
-
-                var inItem = false
-                var epTitle = ""
-                var audioUrl = ""
-                var pubDate = ""
-                var duration = ""
-                var event = parser.eventType
-
-                while (event != XmlPullParser.END_DOCUMENT && episodes.size < maxCount) {
-                    val tag = parser.name.orEmpty()
-                    when (event) {
-                        XmlPullParser.START_TAG -> {
-                            if (tag.equals("item", ignoreCase = true)) {
-                                inItem = true
-                                epTitle = ""
-                                audioUrl = ""
-                                pubDate = ""
-                                duration = ""
-                            } else if (inItem && tag.equals("title", ignoreCase = true)) {
-                                epTitle = parser.nextText().trim()
-                            } else if (inItem && tag.equals("pubDate", ignoreCase = true)) {
-                                pubDate = formatRssDate(parser.nextText().trim())
-                            } else if (inItem && (tag.equals("itunes:duration", ignoreCase = true) || tag.equals("duration", ignoreCase = true))) {
-                                duration = formatRssDuration(parser.nextText().trim())
-                            } else if (inItem && tag.equals("enclosure", ignoreCase = true)) {
-                                val u = parser.getAttributeValue(null, "url").orEmpty().trim()
-                                if (u.startsWith("http")) audioUrl = u
-                            }
-                        }
-                        XmlPullParser.END_TAG -> {
-                            if (inItem && tag.equals("item", ignoreCase = true)) {
-                                if (audioUrl.isNotBlank()) {
-                                    episodes.add(
-                                        EpisodeItem(
-                                            title = epTitle.ifBlank { "Odcinek #${episodes.size + 1}" },
-                                            audioUrl = audioUrl,
-                                            pubDate = pubDate.ifBlank { "ARCHIWUM RSS" },
-                                            durationLabel = duration
-                                        )
-                                    )
-                                }
-                                inItem = false
-                            }
-                        }
-                    }
-                    event = parser.next()
-                }
-            }
-        } catch (_: Exception) {}
-        return episodes
-    }
-
-    private fun formatRssDate(raw: String): String {
-        val cleaned = raw.substringAfter(",", raw).trim()
-        val parts = cleaned.split(" ").filter { it.isNotBlank() }
-        return if (parts.size >= 3) "${parts[0]} ${parts[1].uppercase()} ${parts[2]}" else raw.take(16)
-    }
-
-    private fun formatRssDuration(raw: String): String {
-        val secs = raw.toLongOrNull()
-        if (secs != null && secs > 0) {
-            val m = secs / 60
-            return "${m} MIN"
-        }
-        return if (raw.contains(":")) raw else ""
-    }
-}
-
-@OptIn(UnstableApi::class)
-class PlaybackService : MediaLibraryService() {
-    private var mediaLibrarySession: MediaLibrarySession? = null
-    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
-
-    private val libraryCallback = object : MediaLibrarySession.Callback {
-        override fun onGetLibraryRoot(
-            session: MediaLibrarySession,
-            browser: MediaSession.ControllerInfo,
-            params: LibraryParams?
-        ): ListenableFuture<LibraryResult<MediaItem>> {
-            val rootExtras = Bundle().apply {
-                putBoolean("android.media.browse.CONTENT_STYLE_SUPPORTED", true)
-                putBoolean("android.media.browse.SEARCH_SUPPORTED", true)
-                putInt("android.media.browse.CONTENT_STYLE_BROWSABLE_HINT", 1)
-                putInt("android.media.browse.CONTENT_STYLE_PLAYABLE_HINT", 2)
-            }
-            val rootParams = LibraryParams.Builder().setExtras(rootExtras).build()
-            val rootItem = MediaItem.Builder()
-                .setMediaId("ROOT")
-                .setMediaMetadata(
-                    MediaMetadata.Builder()
-                        .setTitle("K-2049 // Audio Spinner")
-                        .setIsBrowsable(true)
-                        .setIsPlayable(false)
-                        .build()
-                )
-                .build()
-            return Futures.immediateFuture(LibraryResult.ofItem(rootItem, rootParams))
-        }
-
-        override fun onGetChildren(
-            session: MediaLibrarySession,
-            browser: MediaSession.ControllerInfo,
-            parentId: String,
-            page: Int,
-            pageSize: Int,
-            params: LibraryParams?
-        ): ListenableFuture<LibraryResult<ImmutableList<MediaItem>>> {
-            val children: List<MediaItem> = when (parentId) {
-                "ROOT" -> listOf(
-                    buildCategoryTab("TAB_RADIOS", "Stacje FM", "Polskie stacje na żywo", 2, "FM", "#FF8A00"),
-                    buildCategoryTab("TAB_PODCASTS", "Podcasty", "Kanały RSS i nauka", 1, "RSS", "#00D4FF")
-                )
-                "TAB_RADIOS" -> Catalog.radios.mapIndexed { i, r -> CarArtGenerator.buildRadioBrowseItem(i, r) }
-                "TAB_PODCASTS" -> Catalog.podcasts.mapIndexed { i, p -> CarArtGenerator.buildPodcastBrowseItem(i, p) }
-                else -> emptyList()
-            }
-            return Futures.immediateFuture(LibraryResult.ofItemList(ImmutableList.copyOf(children), params))
-        }
-
-        override fun onSearch(
-            session: MediaLibrarySession,
-            browser: MediaSession.ControllerInfo,
-            query: String,
-            params: LibraryParams?
-        ): ListenableFuture<LibraryResult<Void>> {
-            val found = searchCatalog(query)
-            session.notifySearchResultChanged(browser, query, found.size, params)
-            return Futures.immediateFuture(LibraryResult.ofVoid())
-        }
-
-        override fun onGetSearchResult(
-            session: MediaLibrarySession,
-            browser: MediaSession.ControllerInfo,
-            query: String,
-            page: Int,
-            pageSize: Int,
-            params: LibraryParams?
-        ): ListenableFuture<LibraryResult<ImmutableList<MediaItem>>> {
-            val found = searchCatalog(query)
-            return Futures.immediateFuture(LibraryResult.ofItemList(ImmutableList.copyOf(found), params))
-        }
-
-        override fun onAddMediaItems(
-            mediaSession: MediaSession,
-            controller: MediaSession.ControllerInfo,
-            mediaItems: MutableList<MediaItem>
-        ): ListenableFuture<MutableList<MediaItem>> {
-            val future = SettableFuture.create<MutableList<MediaItem>>()
-            serviceScope.launch {
-                val resolved = mutableListOf<MediaItem>()
-                for (item in mediaItems) {
-                    val directUri = item.localConfiguration?.uri ?: item.requestMetadata.mediaUri
-                    if (directUri != null) {
-                        resolved.add(item.buildUpon().setUri(directUri).build())
-                    } else {
-                        val autoItem = RadioCommander.resolveForAndroidAuto(item)
-                        if (autoItem != null) resolved.add(autoItem)
-                    }
-                }
-                future.set(resolved)
-            }
-            return future
-        }
-    }
-
-    private fun buildCategoryTab(id: String, title: String, subtitle: String, style: Int, badge: String, accent: String): MediaItem {
-        val extras = Bundle().apply { putInt("android.media.browse.CONTENT_STYLE_PLAYABLE_HINT", style) }
-        val art = CarArtGenerator.getCoverBytes("TAB_$id", badge, "K-2049", accent)
-        return MediaItem.Builder()
-            .setMediaId(id)
-            .setMediaMetadata(
-                MediaMetadata.Builder()
-                    .setTitle(title)
-                    .setSubtitle(subtitle)
-                    .setArtworkData(art, MediaMetadata.PICTURE_TYPE_FRONT_COVER)
-                    .setExtras(extras)
-                    .setIsBrowsable(true)
-                    .setIsPlayable(false)
-                    .build()
-            )
-            .build()
-    }
-
-    private fun searchCatalog(rawQuery: String): List<MediaItem> {
-        val q = RadioCommander.norm(rawQuery)
-        val out = mutableListOf<MediaItem>()
-        Catalog.radios.forEachIndexed { idx, r ->
-            if (RadioCommander.norm(r.name).contains(q) || r.keywords.any { q.contains(it) || it.contains(q) }) {
-                out.add(CarArtGenerator.buildRadioBrowseItem(idx, r))
-            }
-        }
-        Catalog.podcasts.forEachIndexed { idx, p ->
-            if (RadioCommander.norm(p.name).contains(q) || p.keywords.any { q.contains(it) || it.contains(q) }) {
-                out.add(CarArtGenerator.buildPodcastBrowseItem(idx, p))
-            }
-        }
-        return out
-    }
-
-    override fun onCreate() {
-        super.onCreate()
-        RadioCommander.init(this)
         val httpFactory = DefaultHttpDataSource.Factory()
+            .setUserAgent("Mozilla/5.0 (Linux; Android 14) MajsterRadio/2.2")
             .setAllowCrossProtocolRedirects(true)
-            .setUserAgent("MajsterSpinnerK2049/4.0")
             .setConnectTimeoutMs(12000)
-            .setReadTimeoutMs(12000)
+            .setReadTimeoutMs(15000)
 
         val audioAttrs = AudioAttributes.Builder()
             .setUsage(C.USAGE_MEDIA)
             .setContentType(C.AUDIO_CONTENT_TYPE_MUSIC)
             .build()
 
-        val player = ExoPlayer.Builder(this)
-            .setMediaSourceFactory(DefaultMediaSourceFactory(httpFactory))
-            .setAudioAttributes(audioAttrs, true)
+        val exo = ExoPlayer.Builder(context.applicationContext)
+            .setMediaSourceFactory(DefaultMediaSourceFactory(context.applicationContext).setDataSourceFactory(httpFactory))
+            .setAudioAttributes(audioAttrs, false)
             .setHandleAudioBecomingNoisy(true)
             .build()
 
-        val openAppIntent = PendingIntent.getActivity(
-            this, 0, Intent(this, MainActivity::class.java),
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        exo.volume = userGain
+        exo.addListener(object : Player.Listener {
+            override fun onIsPlayingChanged(playing: Boolean) {
+                isPlaying = playing
+                if (!playing) saveSnapshotNow()
+                onStateChanged?.invoke()
+            }
+
+            override fun onMediaMetadataChanged(mediaMetadata: MediaMetadata) {
+                if (currentPodcastPreset == null) {
+                    val liveTrack = mediaMetadata.title?.toString()?.trim().orEmpty()
+                    if (liveTrack.length > 2 && !liveTrack.equals(channelTitle, ignoreCase = true)) {
+                        statusDetail = "NA ŻYWO: $liveTrack"
+                        onStateChanged?.invoke()
+                    }
+                }
+            }
+
+            override fun onPlayerError(error: PlaybackException) {
+                if (currentStreamIndex + 1 < currentStreamQueue.size) {
+                    currentStreamIndex++
+                    statusDetail = "Przełączanie na zapasowy nadajnik (#${currentStreamIndex + 1})..."
+                    onStateChanged?.invoke()
+                    playUrlInternal(
+                        url = currentStreamQueue[currentStreamIndex],
+                        title = channelTitle,
+                        sub = frequencyTag,
+                        artBytes = null,
+                        seekMs = 0L
+                    )
+                } else {
+                    isPlaying = false
+                    statusDetail = "Błąd strumienia — wybierz inną stację lub sprawdź zasięg."
+                    onStateChanged?.invoke()
+                }
+            }
+        })
+
+        player = exo
+        return exo
+    }
+
+    private fun saveSnapshotNow() {
+        val ctx = appContext ?: return
+        val p = player ?: return
+        val pod = currentPodcastPreset ?: return
+        val ep = currentEpisodeItem ?: return
+        val pos = p.currentPosition
+        if (pos > 4000L) {
+            PodcastHistoryStore.save(
+                ctx,
+                SavedProgress(
+                    audioUrl = ep.audioUrl,
+                    podcastName = pod.name,
+                    episodeTitle = ep.title,
+                    positionMs = pos,
+                    durationMs = p.duration.coerceAtLeast(0L),
+                    accentHex = pod.accentHex,
+                    updatedAt = System.currentTimeMillis()
+                )
+            )
+        }
+    }
+
+    private fun ensurePlaybackServiceRunning() {
+        val ctx = appContext ?: return
+        try {
+            ctx.startService(Intent(ctx, PlaybackService::class.java))
+        } catch (_: Exception) {}
+    }
+
+    fun setGain(gain: Float) {
+        userGain = gain.coerceIn(0.05f, 1.0f)
+        if (!isDucked) {
+            mainHandler.post { player?.volume = userGain }
+        }
+        notifyUiState()
+    }
+
+    fun adjustVolumePercent(targetPct: Int) {
+        val clamped = targetPct.coerceIn(5, 100)
+        setGain(clamped / 100f)
+        val ctx = appContext ?: return
+        runCatching {
+            val am = ctx.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+            val maxVol = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
+            val newVol = ((clamped / 100f) * maxVol).roundToInt().coerceIn(1, maxVol)
+            am.setStreamVolume(AudioManager.STREAM_MUSIC, newVol, 0)
+        }
+    }
+
+    fun setAudioDucked(ducked: Boolean) {
+        isDucked = ducked
+        mainHandler.post {
+            player?.volume = if (ducked) (userGain * 0.16f).coerceAtLeast(0.04f) else userGain
+        }
+    }
+
+    fun isCurrentPodcastPlaying(): Boolean = currentPodcastPreset != null && player != null
+
+    fun seekRelativeMs(deltaMs: Long) {
+        val p = player ?: return
+        if (currentPodcastPreset == null) return
+        val dur = p.duration.takeIf { it > 0 } ?: Long.MAX_VALUE
+        val target = (p.currentPosition + deltaMs).coerceIn(0L, dur)
+        p.seekTo(target)
+        saveSnapshotNow()
+        onProgressTick?.invoke(target, p.duration.coerceAtLeast(0L))
+    }
+
+    fun seekToFraction(fraction: Float) {
+        val p = player ?: return
+        val dur = p.duration
+        if (currentPodcastPreset == null || dur <= 0L) return
+        val target = (dur * fraction.coerceIn(0f, 1f)).toLong()
+        p.seekTo(target)
+        saveSnapshotNow()
+        onProgressTick?.invoke(target, dur)
+    }
+
+    fun speak(text: String) {
+        if (!ttsMuted && text.isNotBlank()) {
+            JoiAssistant.speak(text, withChime = false)
+        }
+    }
+
+    fun updateStatus(title: String, detail: String) {
+        channelTitle = title
+        statusDetail = detail
+        notifyUiState()
+    }
+
+    private fun playUrlInternal(url: String, title: String, sub: String, artBytes: ByteArray?, seekMs: Long) {
+        val ctx = appContext ?: return
+        ensurePlaybackServiceRunning()
+        val exo = ensurePlayer(ctx)
+
+        val metaBuilder = MediaMetadata.Builder()
+            .setTitle(title)
+            .setArtist(sub)
+            .setDisplayTitle(title)
+            .setSubtitle(sub)
+
+        if (artBytes != null) {
+            metaBuilder.setArtworkData(artBytes, MediaMetadata.PICTURE_TYPE_FRONT_COVER)
+        }
+
+        val item = MediaItem.Builder()
+            .setMediaId(url)
+            .setUri(Uri.parse(url))
+            .setMediaMetadata(metaBuilder.build())
+            .build()
+
+        exo.setMediaItem(item)
+        exo.prepare()
+        exo.volume = if (isDucked) (userGain * 0.16f).coerceAtLeast(0.04f) else userGain
+        if (seekMs > 3000L) exo.seekTo(seekMs)
+        exo.play()
+    }
+
+    fun togglePlayPause() {
+        val ctx = appContext ?: return
+        val exo = ensurePlayer(ctx)
+        if (exo.isPlaying) {
+            saveSnapshotNow()
+            exo.pause()
+            statusDetail = "Wstrzymano transmisję (pozycja zapisana)"
+        } else {
+            if (exo.currentMediaItem != null) {
+                exo.play()
+                statusDetail = "Wznowiono odbiór"
+            } else {
+                playRadioPreset(Catalog.radios[0])
+            }
+        }
+        onStateChanged?.invoke()
+    }
+
+    fun playRadioPreset(preset: RadioPreset, speakConfirm: Boolean = true) {
+        saveSnapshotNow()
+        currentPodcastPreset = null
+        currentEpisodeItem = null
+        activeId = "R:${preset.name}"
+        frequencyTag = "FM • ${preset.code.uppercase(Locale.ROOT)}"
+        updateStatus(preset.name, "Łączenie z nadajnikiem ${preset.name}...")
+        if (speakConfirm) speak("Włączam ${preset.name}")
+
+        val art = CarArtGenerator.getPngBytes(
+            "R_${preset.name}", preset.code, "FM", preset.badgeBgHex, "#10141D", preset.subtitleHex
         )
 
-        mediaLibrarySession = MediaLibrarySession.Builder(this, player, libraryCallback)
+        scope.launch {
+            val dynamic = withContext(Dispatchers.IO) { fetchRadioBrowserUrls(preset.searchQuery) }
+            val allUrls = (preset.directUrls + dynamic).distinct()
+            currentStreamQueue = allUrls
+            currentStreamIndex = 0
+            statusDetail = "${preset.subtitle} • TRANSMISJA LIVE"
+            onStateChanged?.invoke()
+            playUrlInternal(allUrls.first(), preset.name, preset.subtitle, art, 0L)
+        }
+    }
+
+    fun playOnlineRadioByName(query: String, speakConfirm: Boolean = false) {
+        val norm = JoiAssistant.normalizePl(query)
+        val matchedPreset = Catalog.radios.firstOrNull { r ->
+            JoiAssistant.normalizePl(r.name).contains(norm) || r.keywords.any { norm.contains(it) }
+        }
+        if (matchedPreset != null) {
+            playRadioPreset(matchedPreset, speakConfirm = speakConfirm)
+            return
+        }
+
+        saveSnapshotNow()
+        currentPodcastPreset = null
+        currentEpisodeItem = null
+        activeId = ""
+        frequencyTag = "ONLINE • SCAN"
+        updateStatus(query.uppercase(Locale("pl", "PL")), "Wyszukiwanie stacji $query...")
+
+        scope.launch {
+            val urls = withContext(Dispatchers.IO) { fetchRadioBrowserUrls(query) }
+            if (urls.isNotEmpty()) {
+                currentStreamQueue = urls
+                currentStreamIndex = 0
+                statusDetail = "STACJA ONLINE • NA ŻYWO"
+                onStateChanged?.invoke()
+                playUrlInternal(urls.first(), query.uppercase(Locale("pl", "PL")), "Polskie Radio Online", null, 0L)
+            } else {
+                updateStatus("BRAK SYGNAŁU", "Nie znaleziono stacji: $query")
+            }
+        }
+    }
+
+    fun nextRadioPreset(speakConfirm: Boolean = false) {
+        val curIdx = Catalog.radios.indexOfFirst { "R:${it.name}" == activeId }
+        val next = Catalog.radios[(curIdx + 1) % Catalog.radios.size]
+        playRadioPreset(next, speakConfirm = speakConfirm)
+    }
+
+    fun prevRadioPreset(speakConfirm: Boolean = false) {
+        val curIdx = Catalog.radios.indexOfFirst { "R:${it.name}" == activeId }.let { if (it < 0) 0 else it }
+        val prev = Catalog.radios[(curIdx - 1 + Catalog.radios.size) % Catalog.radios.size]
+        playRadioPreset(prev, speakConfirm = speakConfirm)
+    }
+
+    suspend fun fetchPodcastEpisodesList(preset: PodcastPreset): List<EpisodeItem> {
+        episodesMemoryCache[preset.name]?.takeIf { it.isNotEmpty() }?.let { return it }
+        val list = withContext(Dispatchers.IO) {
+            val feeds = mutableListOf<String>()
+            feeds.addAll(preset.rssUrls)
+            findFeedViaItunes(preset.itunesQuery)?.let { if (!feeds.contains(it)) feeds.add(0, it) }
+            for (feed in feeds) {
+                val parsed = parseAllEpisodesFromRss(feed, maxCount = 28)
+                if (parsed.isNotEmpty()) return@withContext parsed
+            }
+            emptyList()
+        }
+        if (list.isNotEmpty()) episodesMemoryCache[preset.name] = list
+        return list
+    }
+
+    fun playPodcastEpisode(preset: PodcastPreset, ep: EpisodeItem, autoResume: Boolean = true, speakConfirm: Boolean = true) {
+        saveSnapshotNow()
+        val ctx = appContext ?: return
+        currentPodcastPreset = preset
+        currentEpisodeItem = ep
+        activeId = "P:${preset.name}"
+        frequencyTag = "PODCAST • RSS"
+
+        val saved = if (autoResume) PodcastHistoryStore.getForUrl(ctx, ep.audioUrl) else null
+        val resumeMs = if (saved != null && (saved.durationMs == 0L || saved.positionMs < saved.durationMs - 15000L)) {
+            saved.positionMs
+        } else 0L
+
+        currentStreamQueue = listOf(ep.audioUrl)
+        currentStreamIndex = 0
+
+        val art = CarArtGenerator.getPngBytes(
+            "P_${preset.name}", preset.topLine, preset.botLine, preset.badgeBgStart, preset.badgeBgEnd, preset.accentHex
+        )
+
+        val resumeTag = if (resumeMs > 10000L) " (od ${resumeMs / 60000L} min)" else ""
+        updateStatus(preset.name, "ODCINEK$resumeTag: ${ep.title}")
+        if (speakConfirm) speak("Odtwarzam ${preset.name}")
+        playUrlInternal(ep.audioUrl, ep.title, preset.name, art, resumeMs)
+    }
+
+    fun resumeSavedPodcast(saved: SavedProgress) {
+        val preset = Catalog.podcasts.firstOrNull { it.name == saved.podcastName }
+            ?: PodcastPreset(
+                saved.podcastName,
+                saved.podcastName.take(6).uppercase(Locale.ROOT),
+                "PODCAST",
+                "#1B1F2B", "#0B0E14", saved.accentHex,
+                "KONTYNUACJA", emptyList(), saved.podcastName, emptyList()
+            )
+        val ep = EpisodeItem(title = saved.episodeTitle, audioUrl = saved.audioUrl)
+        playPodcastEpisode(preset, ep, autoResume = true)
+    }
+
+    fun playPodcastLatest(preset: PodcastPreset, speakConfirm: Boolean = true) {
+        activeId = "P:${preset.name}"
+        frequencyTag = "PODCAST • RSS"
+        updateStatus(preset.name, "Pobieranie katalogu odcinków ${preset.name}...")
+        if (speakConfirm) speak("Szukam najnowszego odcinka ${preset.name}")
+
+        scope.launch {
+            val eps = fetchPodcastEpisodesList(preset)
+            if (eps.isNotEmpty()) {
+                playPodcastEpisode(preset, eps.first(), autoResume = true, speakConfirm = false)
+            } else {
+                updateStatus(preset.name, "Nie udało się pobrać kanału RSS (${preset.name}).")
+            }
+        }
+    }
+
+    fun nextPodcastPreset() {
+        val curName = currentPodcastPreset?.name
+        val idx = Catalog.podcasts.indexOfFirst { it.name == curName }
+        val next = Catalog.podcasts[(idx + 1) % Catalog.podcasts.size]
+        playPodcastLatest(next, speakConfirm = false)
+    }
+
+    fun applyJoiDecision(d: JoiAssistant.JoiDecision) {
+        val normTarget = JoiAssistant.normalizePl(d.target)
+        mainHandler.post {
+            when (d.action) {
+                "play_station" -> {
+                    if (d.target.isBlank()) playRadioPreset(Catalog.radios.first(), speakConfirm = false)
+                    else playOnlineRadioByName(d.target, speakConfirm = false)
+                }
+                "next_station" -> nextRadioPreset(speakConfirm = false)
+                "prev_station" -> prevRadioPreset(speakConfirm = false)
+                "play_podcast" -> {
+                    val pod = Catalog.podcasts.firstOrNull { p ->
+                        JoiAssistant.normalizePl(p.name).contains(normTarget) ||
+                            p.keywords.any { normTarget.contains(it) }
+                    } ?: PodcastPreset(
+                        d.target.ifBlank { "Astrofaza" },
+                        d.target.take(6).uppercase(Locale.ROOT),
+                        "PODCAST",
+                        "#1B1F2B", "#0B0E14", "#FF8A00",
+                        "WYSZUKIWANIE GŁOSOWE", emptyList(), d.target.ifBlank { "Astrofaza" }, emptyList()
+                    )
+                    playPodcastLatest(pod, speakConfirm = false)
+                }
+                "next_podcast" -> nextPodcastPreset()
+                "pause" -> {
+                    saveSnapshotNow()
+                    player?.pause()
+                    onStateChanged?.invoke()
+                }
+                "resume" -> {
+                    val ctx = appContext ?: return@post
+                    val exo = ensurePlayer(ctx)
+                    if (exo.currentMediaItem != null) exo.play() else playRadioPreset(Catalog.radios.first(), false)
+                    onStateChanged?.invoke()
+                }
+                "seek_forward" -> seekRelativeMs(60_000L)
+                "seek_backward" -> seekRelativeMs(-30_000L)
+                "volume_up" -> adjustVolumePercent((userGain * 100f).roundToInt() + 20)
+                "volume_down" -> adjustVolumePercent((userGain * 100f).roundToInt() - 20)
+                "volume_set" -> if (d.volume in 5..100) adjustVolumePercent(d.volume)
+            }
+        }
+    }
+
+    fun processVoiceCommand(rawText: String) {
+        val norm = JoiAssistant.normalizePl(rawText)
+        if (norm.isBlank()) return
+
+        if (norm.contains("glosniej") || norm.contains("podglos")) {
+            val nextPct = ((userGain * 100f).roundToInt() + 20).coerceAtMost(100)
+            adjustVolumePercent(nextPct)
+            speak("Podnoszę głośność do $nextPct procent")
+            return
+        }
+        if (norm.contains("ciszej") || norm.contains("scisz")) {
+            val nextPct = ((userGain * 100f).roundToInt() - 20).coerceAtLeast(10)
+            adjustVolumePercent(nextPct)
+            speak("Ściszam do $nextPct procent")
+            return
+        }
+        Regex("(\\d{1,3})\\s*(procent|%)").find(rawText.lowercase(Locale.ROOT))?.let { m ->
+            val pct = m.groupValues[1].toIntOrNull()
+            if (pct != null && pct in 5..100) {
+                adjustVolumePercent(pct)
+                speak("Ustawiam głośność na $pct procent")
+                return
+            }
+        }
+
+        if (norm.contains("stop") || norm.contains("pauza") || norm.contains("zatrzymaj")) {
+            saveSnapshotNow()
+            player?.pause()
+            updateStatus(channelTitle, "Zatrzymano głosowo")
+            speak("Zatrzymuję")
+            return
+        }
+        if (norm == "graj" || norm == "wznow" || norm == "start") {
+            player?.play()
+            speak("Wznawiam")
+            return
+        }
+        if (norm.contains("przewin") || norm.contains("dalej")) {
+            seekRelativeMs(60000L)
+            speak("Przewijam o minutę do przodu")
+            return
+        }
+        if (norm.contains("cofnij")) {
+            seekRelativeMs(-30000L)
+            speak("Cofam o trzydzieści sekund")
+            return
+        }
+
+        for (pod in Catalog.podcasts) {
+            if (pod.keywords.any { norm.contains(it) }) {
+                playPodcastLatest(pod)
+                return
+            }
+        }
+        for (rad in Catalog.radios) {
+            if (rad.keywords.any { norm.contains(it) }) {
+                playRadioPreset(rad)
+                return
+            }
+        }
+
+        val cleaned = norm
+            .replace("majster", "").replace("joi", "").replace("wlacz", "")
+            .replace("pusc", "").replace("odtworz", "").replace("nastaw", "").trim()
+
+        if (cleaned.contains("podcast")) {
+            val q = cleaned.replace("podcast", "").trim().ifBlank { "Astrofaza" }
+            playPodcastLatest(
+                PodcastPreset(q, q.take(6).uppercase(Locale.ROOT), "PODCAST", "#1B1F2B", "#0B0E14", "#FF8A00", "WYSZUKIWANIE GŁOSOWE", emptyList(), q, emptyList())
+            )
+            return
+        }
+        if (cleaned.length >= 3) {
+            playOnlineRadioByName(cleaned, speakConfirm = true)
+        }
+    }
+
+    private fun fetchRadioBrowserUrls(query: String): List<String> {
+        val mirrors = listOf("de1.api.radio-browser.info", "fi1.api.radio-browser.info", "at1.api.radio-browser.info")
+        val enc = URLEncoder.encode(query, "UTF-8")
+        val found = mutableListOf<String>()
+        for (host in mirrors) {
+            try {
+                val url = "https://$host/json/stations/search?name=$enc&countrycode=PL&hidebroken=true&order=clickcount&reverse=true&limit=5"
+                val req = Request.Builder().url(url).header("User-Agent", "MajsterRadio/2.2").build()
+                httpClient.newCall(req).execute().use { resp ->
+                    if (resp.isSuccessful) {
+                        val arr = JSONArray(resp.body?.string().orEmpty())
+                        for (i in 0 until arr.length()) {
+                            val u = arr.getJSONObject(i).optString("url_resolved").trim()
+                            if (u.startsWith("http")) found.add(u)
+                        }
+                        if (found.isNotEmpty()) return found
+                    }
+                }
+            } catch (_: Exception) {}
+        }
+        return found
+    }
+
+    private fun findFeedViaItunes(query: String): String? {
+        return try {
+            val enc = URLEncoder.encode(query, "UTF-8")
+            val url = "https://itunes.apple.com/search?term=$enc&media=podcast&country=PL&limit=5"
+            val req = Request.Builder().url(url).header("User-Agent", "MajsterRadio/2.2").build()
+            httpClient.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return null
+                val results = JSONObject(resp.body?.string().orEmpty()).optJSONArray("results") ?: return null
+                for (i in 0 until results.length()) {
+                    val feed = results.getJSONObject(i).optString("feedUrl").trim()
+                    if (feed.startsWith("http")) return feed
+                }
+                null
+            }
+        } catch (_: Exception) { null }
+    }
+
+    private fun parseAllEpisodesFromRss(rssUrl: String, maxCount: Int = 25): List<EpisodeItem> {
+        val list = mutableListOf<EpisodeItem>()
+        try {
+            val req = Request.Builder()
+                .url(rssUrl)
+                .header("User-Agent", "Mozilla/5.0 MajsterRadio/2.2")
+                .build()
+            val xml = httpClient.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return emptyList()
+                resp.body?.string().orEmpty()
+            }
+            if (xml.isBlank()) return emptyList()
+
+            val parser = Xml.newPullParser()
+            parser.setFeature(XmlPullParser.FEATURE_PROCESS_NAMESPACES, false)
+            parser.setInput(StringReader(xml))
+
+            var inItem = false
+            var epTitle = ""
+            var epAudio = ""
+            var epDate = ""
+            var epDur = ""
+            var event = parser.eventType
+
+            while (event != XmlPullParser.END_DOCUMENT) {
+                when (event) {
+                    XmlPullParser.START_TAG -> {
+                        val tag = parser.name.lowercase(Locale.ROOT)
+                        if (tag == "item" || tag == "entry") {
+                            inItem = true
+                            epTitle = ""; epAudio = ""; epDate = ""; epDur = ""
+                        } else if (inItem && tag == "title" && epTitle.isBlank()) {
+                            epTitle = parser.nextText().trim()
+                        } else if (inItem && tag == "pubdate" && epDate.isBlank()) {
+                            epDate = parser.nextText().trim().take(16)
+                        } else if (inItem && (tag == "itunes:duration" || tag == "duration") && epDur.isBlank()) {
+                            epDur = parser.nextText().trim()
+                        } else if (inItem && tag == "enclosure" && epAudio.isBlank()) {
+                            val candidate = parser.getAttributeValue(null, "url")?.trim().orEmpty()
+                            if (candidate.startsWith("http")) epAudio = candidate
+                        }
+                    }
+                    XmlPullParser.END_TAG -> {
+                        val tag = parser.name.lowercase(Locale.ROOT)
+                        if (inItem && (tag == "item" || tag == "entry")) {
+                            if (epAudio.isNotBlank()) {
+                                list.add(
+                                    EpisodeItem(
+                                        title = epTitle.ifBlank { "Odcinek #${list.size + 1}" },
+                                        audioUrl = epAudio,
+                                        pubDate = epDate,
+                                        durationLabel = formatDurationLabel(epDur)
+                                    )
+                                )
+                                if (list.size >= maxCount) return list
+                            }
+                            inItem = false
+                        }
+                    }
+                }
+                event = parser.next()
+            }
+        } catch (_: Exception) {}
+        return list
+    }
+
+    private fun formatDurationLabel(raw: String): String {
+        if (raw.isBlank()) return ""
+        val asSec = raw.toLongOrNull()
+        return if (asSec != null && asSec > 0) "${(asSec / 60L).coerceAtLeast(1L)} min" else raw
+    }
+}
+
+@OptIn(UnstableApi::class)
+class PlaybackService : MediaLibraryService() {
+    private var mediaLibrarySession: MediaLibraryService.MediaLibrarySession? = null
+
+    companion object {
+        private const val ROOT_ID = "root_k2049"
+        private const val TAB_RADIOS = "tab_radios"
+        private const val TAB_PODCASTS = "tab_podcasts"
+        private const val TAB_HISTORY = "tab_history"
+    }
+
+    override fun onCreate() {
+        super.onCreate()
+        val player = RadioCommander.ensurePlayer(this)
+
+        val openAppIntent = PendingIntent.getActivity(
+            this, 0, Intent(this, MainActivity::class.java),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+
+        val callback = object : MediaLibraryService.MediaLibrarySession.Callback {
+            override fun onGetLibraryRoot(
+                session: MediaLibraryService.MediaLibrarySession,
+                browser: MediaSession.ControllerInfo,
+                params: LibraryParams?
+            ): ListenableFuture<LibraryResult<MediaItem>> {
+                val rootExtras = Bundle().apply {
+                    putInt("android.media.browse.CONTENT_STYLE_BROWSABLE_HINT", 1)
+                    putInt("android.media.browse.CONTENT_STYLE_PLAYABLE_HINT", 2)
+                }
+                val rootItem = MediaItem.Builder()
+                    .setMediaId(ROOT_ID)
+                    .setMediaMetadata(
+                        MediaMetadata.Builder()
+                            .setTitle("MajsterRadio K-2049")
+                            .setIsBrowsable(true)
+                            .setIsPlayable(false)
+                            .setExtras(rootExtras)
+                            .build()
+                    )
+                    .build()
+                return Futures.immediateFuture(LibraryResult.ofItem(rootItem, LibraryParams.Builder().setExtras(rootExtras).build()))
+            }
+
+            override fun onGetChildren(
+                session: MediaLibraryService.MediaLibrarySession,
+                browser: MediaSession.ControllerInfo,
+                parentId: String,
+                page: Int,
+                pageSize: Int,
+                params: LibraryParams?
+            ): ListenableFuture<LibraryResult<ImmutableList<MediaItem>>> {
+                val items = mutableListOf<MediaItem>()
+                when (parentId) {
+                    ROOT_ID -> {
+                        items.add(browsableFolder(TAB_RADIOS, "Stacje Radiowe FM", "Polskie stacje na żywo", MediaMetadata.MEDIA_TYPE_FOLDER_RADIO_STATIONS))
+                        items.add(browsableFolder(TAB_PODCASTS, "Kanały Podcastowe", "Wybierz kanał i odcinek", MediaMetadata.MEDIA_TYPE_FOLDER_PODCASTS))
+                        items.add(browsableFolder(TAB_HISTORY, "Ostatnio Słuchane", "Wznów przerwany odcinek", MediaMetadata.MEDIA_TYPE_FOLDER_MIXED))
+                    }
+                    TAB_RADIOS -> {
+                        Catalog.radios.forEach { r ->
+                            val art = CarArtGenerator.getPngBytes("R_${r.name}", r.code, "FM", r.badgeBgHex, "#10141D", r.subtitleHex)
+                            items.add(
+                                MediaItem.Builder()
+                                    .setMediaId("radio:${r.name}")
+                                    .setMediaMetadata(
+                                        MediaMetadata.Builder()
+                                            .setTitle(r.name)
+                                            .setSubtitle(r.subtitle)
+                                            .setArtworkData(art, MediaMetadata.PICTURE_TYPE_FRONT_COVER)
+                                            .setIsBrowsable(false)
+                                            .setIsPlayable(true)
+                                            .build()
+                                    )
+                                    .build()
+                            )
+                        }
+                    }
+                    TAB_PODCASTS -> {
+                        Catalog.podcasts.forEach { p ->
+                            val art = CarArtGenerator.getPngBytes("P_${p.name}", p.topLine, p.botLine, p.badgeBgStart, p.badgeBgEnd, p.accentHex)
+                            items.add(
+                                MediaItem.Builder()
+                                    .setMediaId("pod_latest:${p.name}")
+                                    .setMediaMetadata(
+                                        MediaMetadata.Builder()
+                                            .setTitle(p.name)
+                                            .setSubtitle("Odtwórz najnowszy • ${p.subtitle}")
+                                            .setArtworkData(art, MediaMetadata.PICTURE_TYPE_FRONT_COVER)
+                                            .setIsBrowsable(false)
+                                            .setIsPlayable(true)
+                                            .build()
+                                    )
+                                    .build()
+                            )
+                        }
+                    }
+                    TAB_HISTORY -> {
+                        PodcastHistoryStore.getAll(this@PlaybackService).take(12).forEachIndexed { idx, s ->
+                            val min = (s.positionMs / 60000L).coerceAtLeast(1L)
+                            items.add(
+                                MediaItem.Builder()
+                                    .setMediaId("saved:$idx")
+                                    .setMediaMetadata(
+                                        MediaMetadata.Builder()
+                                            .setTitle(s.episodeTitle)
+                                            .setSubtitle("${s.podcastName} • od ${min} min")
+                                            .setIsBrowsable(false)
+                                            .setIsPlayable(true)
+                                            .build()
+                                    )
+                                    .build()
+                            )
+                        }
+                    }
+                }
+                return Futures.immediateFuture(LibraryResult.ofItemList(items, params))
+            }
+
+            override fun onAddMediaItems(
+                mediaSession: MediaSession,
+                controller: MediaSession.ControllerInfo,
+                mediaItems: MutableList<MediaItem>
+            ): ListenableFuture<MutableList<MediaItem>> {
+                val req = mediaItems.firstOrNull()
+                val id = req?.mediaId.orEmpty()
+                val searchQuery = req?.requestMetadata?.searchQuery
+
+                Handler(Looper.getMainLooper()).post {
+                    when {
+                        !searchQuery.isNullOrBlank() -> {
+                            if (JoiAssistant.hasApiKey(this@PlaybackService)) {
+                                JoiAssistant.handleTypedCommand(this@PlaybackService, searchQuery)
+                            } else {
+                                RadioCommander.processVoiceCommand(searchQuery)
+                            }
+                        }
+                        id.startsWith("radio:") -> {
+                            val name = id.removePrefix("radio:")
+                            Catalog.radios.firstOrNull { it.name == name }?.let {
+                                RadioCommander.playRadioPreset(it, speakConfirm = false)
+                            }
+                        }
+                        id.startsWith("pod_latest:") -> {
+                            val name = id.removePrefix("pod_latest:")
+                            Catalog.podcasts.firstOrNull { it.name == name }?.let {
+                                RadioCommander.playPodcastLatest(it, speakConfirm = false)
+                            }
+                        }
+                        id.startsWith("saved:") -> {
+                            val idx = id.removePrefix("saved:").toIntOrNull() ?: 0
+                            PodcastHistoryStore.getAll(this@PlaybackService).getOrNull(idx)?.let {
+                                RadioCommander.resumeSavedPodcast(it)
+                            }
+                        }
+                    }
+                }
+                return Futures.immediateFuture(mutableListOf())
+            }
+
+            override fun onSearch(
+                session: MediaLibraryService.MediaLibrarySession,
+                browser: MediaSession.ControllerInfo,
+                query: String,
+                params: LibraryParams?
+            ): ListenableFuture<LibraryResult<Void>> {
+                Handler(Looper.getMainLooper()).post {
+                    if (JoiAssistant.hasApiKey(this@PlaybackService)) {
+                        JoiAssistant.handleTypedCommand(this@PlaybackService, query)
+                    } else {
+                        RadioCommander.processVoiceCommand(query)
+                    }
+                }
+                return Futures.immediateFuture(LibraryResult.ofVoid())
+            }
+        }
+
+        mediaLibrarySession = MediaLibraryService.MediaLibrarySession.Builder(this, player, callback)
             .setSessionActivity(openAppIntent)
             .build()
     }
 
+    private fun browsableFolder(id: String, title: String, sub: String, mediaType: Int): MediaItem =
+        MediaItem.Builder()
+            .setMediaId(id)
+            .setMediaMetadata(
+                MediaMetadata.Builder()
+                    .setTitle(title)
+                    .setSubtitle(sub)
+                    .setMediaType(mediaType)
+                    .setIsBrowsable(true)
+                    .setIsPlayable(false)
+                    .build()
+            )
+            .build()
+
     override fun onGetSession(controllerInfo: MediaSession.ControllerInfo): MediaLibrarySession? = mediaLibrarySession
 
-    override fun onTaskRemoved(rootIntent: Intent?) {
-        val player = mediaLibrarySession?.player
-        if (player == null || !player.playWhenReady || player.mediaItemCount == 0) stopSelf()
-    }
-
     override fun onDestroy() {
-        serviceScope.cancel()
         mediaLibrarySession?.run {
-            player.release()
             release()
             mediaLibrarySession = null
         }
@@ -1143,253 +1224,163 @@ class PlaybackService : MediaLibraryService() {
 }
 
 class VoiceGuardService : Service() {
-    @Volatile
-    private var running = false
-    private var workerThread: Thread? = null
     private var wakeLock: PowerManager.WakeLock? = null
-
-    override fun onBind(intent: Intent?): IBinder? = null
+    private var workerThread: Thread? = null
+    @Volatile private var running = false
+    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     override fun onCreate() {
         super.onCreate()
         RadioCommander.init(this)
-    }
-
-    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent?.action == "STOP_GUARD") {
-            stopSelf()
-            return START_NOT_STICKY
+        val chId = "k2049_guard_channel"
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val nm = getSystemService(NotificationManager::class.java)
+            nm.createNotificationChannel(
+                NotificationChannel(chId, "Czuwanie Głosowe Joi K-2049", NotificationManager.IMPORTANCE_LOW)
+            )
         }
-        if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
-            RadioCommander.updateGuardState(false, "BRAK MIKROFONU")
-            stopSelf()
-            return START_NOT_STICKY
-        }
-
-        val notif = buildGuardNotification("Czuwanie głosowe aktywne • Hasło: MAJSTER")
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            startForeground(2002, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
-        } else {
-            startForeground(2002, notif)
-        }
-
-        if (!running) {
-            running = true
-            val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
-            wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "MajsterRadio::K2049VoiceLock").apply {
-                setReferenceCounted(false)
-                acquire(8 * 60 * 60 * 1000L)
-            }
-            startVoskThread()
-        }
-        return START_STICKY
-    }
-
-    private fun buildGuardNotification(contentText: String): Notification {
-        val channelId = "k2049_voice_guard"
-        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        nm.createNotificationChannel(NotificationChannel(channelId, "K-2049 Tryb Budowa", NotificationManager.IMPORTANCE_LOW))
-        val openIntent = PendingIntent.getActivity(
-            this, 0, Intent(this, MainActivity::class.java),
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        val pi = PendingIntent.getActivity(
+            this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE
         )
-        return NotificationCompat.Builder(this, channelId)
+        val notif: Notification = NotificationCompat.Builder(this, chId)
+            .setContentTitle("K-2049 • Joi czuwa na zgaszonym ekranie")
+            .setContentText("Zawołaj z daleka: „Hej Joi, włącz Eska” lub „Joi, głośniej”")
             .setSmallIcon(android.R.drawable.ic_btn_speak_now)
-            .setContentTitle("K-2049 // Tryb Budowa")
-            .setContentText(contentText)
+            .setContentIntent(pi)
             .setOngoing(true)
-            .setContentIntent(openIntent)
             .build()
+
+        startForeground(2049, notif)
+
+        val pm = getSystemService(PowerManager::class.java)
+        wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "MajsterRadio::JoiGuardLock").apply {
+            acquire(10 * 60 * 60 * 1000L)
+        }
+
+        running = true
+        RadioCommander.guardEnabled = true
+        updateGuardUi("AKTYWNY • POWIEDZ „JOI”")
+        startStandbyLoop()
     }
 
-    @SuppressLint("MissingPermission")
-    private fun startVoskThread() {
-        workerThread = Thread({
-            System.setProperty("jna.encoding", "UTF-8")
-            var model: Model? = null
-            var recognizer: Recognizer? = null
-            var recorder: AudioRecord? = null
+    private fun updateGuardUi(txt: String) {
+        Handler(Looper.getMainLooper()).post {
+            RadioCommander.guardStatusText = txt
+            RadioCommander.onStateChanged?.invoke()
+        }
+    }
+
+    private fun startStandbyLoop() {
+        workerThread = Thread {
+            val sr = 16000
+            val minBuf = AudioRecord.getMinBufferSize(
+                sr, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT
+            ).coerceAtLeast(3200)
+
+            val rec = try {
+                AudioRecord(
+                    MediaRecorder.AudioSource.VOICE_COMMUNICATION,
+                    sr,
+                    AudioFormat.CHANNEL_IN_MONO,
+                    AudioFormat.ENCODING_PCM_16BIT,
+                    minBuf * 2
+                )
+            } catch (_: SecurityException) {
+                updateGuardUi("BRAK UPRAWNIEŃ MIKROFONU")
+                return@Thread
+            }
+
+            if (rec.state != AudioRecord.STATE_INITIALIZED) {
+                rec.release()
+                updateGuardUi("MIKROFON ZAJĘTY")
+                return@Thread
+            }
+
+            val aec = runCatching {
+                if (AcousticEchoCanceler.isAvailable()) AcousticEchoCanceler.create(rec.audioSessionId)?.apply { enabled = true } else null
+            }.getOrNull()
+            val ns = runCatching {
+                if (NoiseSuppressor.isAvailable()) NoiseSuppressor.create(rec.audioSessionId)?.apply { enabled = true } else null
+            }.getOrNull()
+
+            val frame = ShortArray(1024)
+            val preRoll = ArrayDeque<ShortArray>(8)
+            val burstSamples = ArrayList<Short>(sr * 5)
+            var rollingFloor = 0.012f
+            var inBurst = false
+            var quietFrames = 0
+            var lastTriggerMs = 0L
 
             try {
-                val modelRoot = File(filesDir, "vosk_pl_model")
-                var validDir = findValidModelDir(modelRoot)
-                if (validDir == null) {
-                    RadioCommander.updateGuardState(true, "POBIERANIE AI 0%")
-                    RadioCommander.speak("Pobieram polski pakiet głosowy.")
-                    downloadAndExtractModel(modelRoot)
-                    validDir = findValidModelDir(modelRoot)
-                }
-                if (validDir == null) {
-                    RadioCommander.updateGuardState(false, "BŁĄD MODELU AI")
-                    running = false
-                    stopSelf()
-                    return@Thread
-                }
-
-                RadioCommander.updateGuardState(true, "KALIBRACJA...")
-                model = Model(validDir.absolutePath)
-                recognizer = Recognizer(model, 16000.0f)
-
-                val minBuf = AudioRecord.getMinBufferSize(16000, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
-                recorder = AudioRecord(
-                    MediaRecorder.AudioSource.VOICE_RECOGNITION, 16000,
-                    AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, maxOf(minBuf * 2, 8192)
-                )
-                try {
-                    if (AcousticEchoCanceler.isAvailable()) AcousticEchoCanceler.create(recorder.audioSessionId)?.enabled = true
-                    if (NoiseSuppressor.isAvailable()) NoiseSuppressor.create(recorder.audioSessionId)?.enabled = true
-                } catch (_: Throwable) {}
-
-                recorder.startRecording()
-                RadioCommander.updateGuardState(true, "WŁ. • ZGAŚ EKRAN")
-                RadioCommander.speak("Tryb budowa gotowy.")
-
-                val buffer = ByteArray(4096)
-                var armedUntilMs = 0L
-                var partialDuckedAtMs = 0L
-                val wakeWords = listOf("majster", "majstrze", "majstra", "master", "przelacz")
-
-                while (running) {
-                    val nread = recorder.read(buffer, 0, buffer.size)
-                    if (nread <= 0) continue
-
-                    val now = System.currentTimeMillis()
-                    if (armedUntilMs in 1 until now) {
-                        armedUntilMs = 0L
-                        RadioCommander.setAudioDucked(false)
-                    }
-                    if (partialDuckedAtMs > 0L && now - partialDuckedAtMs > 5500L && armedUntilMs == 0L) {
-                        partialDuckedAtMs = 0L
-                        RadioCommander.setAudioDucked(false)
+                rec.startRecording()
+                while (running && !Thread.currentThread().isInterrupted) {
+                    if (JoiAssistant.isBusyListeningOrSpeaking) {
+                        Thread.sleep(120)
+                        continue
                     }
 
-                    if (recognizer.acceptWaveForm(buffer, nread)) {
-                        val txt = JSONObject(recognizer.result).optString("text").trim()
-                        val normTxt = RadioCommander.norm(txt)
-                        if (normTxt.isNotBlank()) {
-                            val usedWake = wakeWords.firstOrNull { normTxt.contains(it) }
-                            if (usedWake != null) {
-                                val afterWake = normTxt.substringAfter(usedWake).trim()
-                                partialDuckedAtMs = 0L
-                                if (afterWake.length >= 3) {
-                                    armedUntilMs = 0L
-                                    RadioCommander.setAudioDucked(false)
-                                    RadioCommander.processVoiceCommand(afterWake)
-                                } else {
-                                    armedUntilMs = now + 10000L
-                                    RadioCommander.setAudioDucked(true)
-                                    RadioCommander.speak("Słucham")
-                                }
-                            } else if (armedUntilMs > now) {
-                                armedUntilMs = 0L
-                                partialDuckedAtMs = 0L
-                                RadioCommander.setAudioDucked(false)
-                                RadioCommander.processVoiceCommand(txt)
-                            } else if (partialDuckedAtMs > 0L) {
-                                partialDuckedAtMs = 0L
-                                RadioCommander.setAudioDucked(false)
-                            }
-                        } else if (partialDuckedAtMs > 0L && armedUntilMs == 0L) {
-                            partialDuckedAtMs = 0L
-                            RadioCommander.setAudioDucked(false)
+                    val n = rec.read(frame, 0, frame.size)
+                    if (n <= 0) continue
+
+                    var sumSq = 0.0
+                    for (i in 0 until n) {
+                        val v = frame[i] / 32768.0
+                        sumSq += v * v
+                    }
+                    val rms = sqrt(sumSq / n).toFloat()
+
+                    if (!inBurst) {
+                        rollingFloor = (rollingFloor * 0.96f + rms * 0.04f).coerceIn(0.008f, 0.08f)
+                        if (preRoll.size >= 6) preRoll.removeFirst()
+                        preRoll.addLast(frame.copyOf(n))
+
+                        val now = System.currentTimeMillis()
+                        if (rms > (rollingFloor * 2.6f).coerceAtLeast(0.028f) && now - lastTriggerMs > 4000L) {
+                            inBurst = true
+                            quietFrames = 0
+                            burstSamples.clear()
+                            preRoll.forEach { chunk -> for (s in chunk) burstSamples.add(s) }
                         }
                     } else {
-                        val part = JSONObject(recognizer.partialResult).optString("partial")
-                        val normPart = RadioCommander.norm(part)
-                        if (partialDuckedAtMs == 0L && armedUntilMs == 0L && wakeWords.any { normPart.contains(it) }) {
-                            partialDuckedAtMs = now
-                            RadioCommander.setAudioDucked(true)
+                        for (i in 0 until n) burstSamples.add(frame[i])
+                        if (rms < (rollingFloor * 1.6f).coerceAtLeast(0.018f)) {
+                            quietFrames++
+                        } else {
+                            quietFrames = 0
+                        }
+
+                        if (quietFrames >= 10 || burstSamples.size >= sr * 4) {
+                            inBurst = false
+                            val captured = burstSamples.toShortArray()
+                            burstSamples.clear()
+                            if (captured.size in (sr / 2)..(sr * 5)) {
+                                lastTriggerMs = System.currentTimeMillis()
+                                serviceScope.launch {
+                                    JoiAssistant.handleStandbyBurstPcm(applicationContext, captured)
+                                }
+                            }
                         }
                     }
                 }
-            } catch (_: Exception) {
-                RadioCommander.updateGuardState(false, "PRZERWANO TŁO")
+            } catch (_: InterruptedException) {
             } finally {
-                RadioCommander.setAudioDucked(false)
-                try { recorder?.stop() } catch (_: Exception) {}
-                try { recorder?.release() } catch (_: Exception) {}
-                try { recognizer?.close() } catch (_: Exception) {}
-                try { model?.close() } catch (_: Exception) {}
+                runCatching { aec?.release() }
+                runCatching { ns?.release() }
+                runCatching { rec.stop(); rec.release() }
             }
-        }, "K2049VoskThread").also { it.start() }
-    }
-
-    private fun findValidModelDir(root: File): File? {
-        if (!root.exists()) return null
-        return root.walkTopDown().firstOrNull { it.isDirectory && File(it, "conf").isDirectory }
-    }
-
-    private fun downloadAndExtractModel(destDir: File) {
-        val urls = listOf(
-            "https://alphacephei.com/vosk/models/vosk-model-small-pl-0.22.zip",
-            "https://raw.githubusercontent.com/kercre123/vosk-models/main/vosk-model-small-pl-0.22.zip"
-        )
-        val tempZip = File(cacheDir, "vosk_pl_temp.zip")
-        var downloaded = false
-        for (u in urls) {
-            try {
-                val conn = (URL(u).openConnection() as HttpURLConnection).apply {
-                    connectTimeout = 15000
-                    readTimeout = 30000
-                    instanceFollowRedirects = true
-                }
-                val total = conn.contentLength.coerceAtLeast(50_000_000)
-                var current = 0L
-                var lastPct = -1
-                BufferedInputStream(conn.inputStream).use { input ->
-                    FileOutputStream(tempZip).use { output ->
-                        val buf = ByteArray(16384)
-                        var read = input.read(buf)
-                        while (read != -1 && running) {
-                            output.write(buf, 0, read)
-                            current += read
-                            val pct = ((current * 100L) / total).toInt().coerceIn(0, 99)
-                            if (pct != lastPct && pct % 5 == 0) {
-                                lastPct = pct
-                                RadioCommander.updateGuardState(true, "POBIERANIE $pct%")
-                            }
-                            read = input.read(buf)
-                        }
-                    }
-                }
-                if (tempZip.length() > 10_000_000L) {
-                    downloaded = true
-                    break
-                }
-            } catch (_: Exception) {}
-        }
-        if (!downloaded || !running) return
-        RadioCommander.updateGuardState(true, "ROZPAKOWYWANIE...")
-        destDir.mkdirs()
-        ZipInputStream(BufferedInputStream(tempZip.inputStream())).use { zis ->
-            var entry = zis.nextEntry
-            val buffer = ByteArray(16384)
-            while (entry != null) {
-                val outFile = File(destDir, entry.name)
-                if (outFile.canonicalPath.startsWith(destDir.canonicalPath)) {
-                    if (entry.isDirectory) outFile.mkdirs() else {
-                        outFile.parentFile?.mkdirs()
-                        FileOutputStream(outFile).use { fos ->
-                            var len = zis.read(buffer)
-                            while (len > 0) {
-                                fos.write(buffer, 0, len)
-                                len = zis.read(buffer)
-                            }
-                        }
-                    }
-                }
-                zis.closeEntry()
-                entry = zis.nextEntry
-            }
-        }
-        tempZip.delete()
+        }.apply { start() }
     }
 
     override fun onDestroy() {
         running = false
-        try { if (wakeLock?.isHeld == true) wakeLock?.release() } catch (_: Exception) {}
+        workerThread?.interrupt()
+        RadioCommander.guardEnabled = false
+        RadioCommander.guardStatusText = "WYŁ. • ZGAŚ EKRAN"
         RadioCommander.setAudioDucked(false)
-        RadioCommander.updateGuardState(false, "WYŁ. • NASŁUCH TŁA")
+        RadioCommander.onStateChanged?.invoke()
+        runCatching { if (wakeLock?.isHeld == true) wakeLock?.release() }
         super.onDestroy()
     }
+
+    override fun onBind(intent: Intent?): IBinder? = null
 }
