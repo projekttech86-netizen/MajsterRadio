@@ -2,7 +2,9 @@ name: Zbuduj APK MajsterRadio
 
 on:
   push:
-    branches: [ main, master ]
+    branches:
+      - main
+      - master
   workflow_dispatch:
 
 jobs:
@@ -18,12 +20,6 @@ jobs:
         with:
           distribution: 'temurin'
           java-version: '17'
-
-      - name: Pobierz biblioteke Sherpa-ONNX AAR (z espeak-ng dla PL)
-        run: |
-          mkdir -p app/libs
-          curl -fL --retry 3 -o app/libs/sherpa-onnx-1.12.29.aar \
-            https://huggingface.co/csukuangfj2/sherpa-onnx-libs/resolve/7eab24a4b6d2f0e29abeca4074f1d6a68cda32ef/android/aar/sherpa-onnx-1.12.29.aar
 
       - name: Zoptymalizuj pamiec Gradle
         run: echo "org.gradle.jvmargs=-Xmx4g -Dfile.encoding=UTF-8" >> gradle.properties
