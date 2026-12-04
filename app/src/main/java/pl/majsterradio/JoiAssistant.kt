@@ -732,9 +732,9 @@ object JoiAssistant {
         return JoiDecision("chat", "", -1, bladeRunnerReplies[Random.nextInt(bladeRunnerReplies.size)])
     }
 
-    private fun extractPolishVolumePercent(rawText: String, normCmd: String): Int? {
+   private fun extractPolishVolumePercent(rawText: String, normCmd: String): Int? {
         Regex("(\\d{1,3})\\s*(procent|%)?").find(rawText.lowercase(Locale.ROOT))?.let { m ->
-            val n = m.groupValues.toIntOrNull()
+            val n = m.groupValues[1].toIntOrNull()
             if (n != null && n in 5..100 && (normCmd.contains("glosn") || normCmd.contains("wzmocn") || normCmd.contains("procent") || rawText.contains("%") || normCmd.startsWith("na ") || normCmd.startsWith("daj "))) {
                 return n
             }
