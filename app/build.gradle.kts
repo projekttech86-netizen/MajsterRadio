@@ -3,8 +3,6 @@ plugins {
     id("org.jetbrains.kotlin.android")
 }
 
-val groqKey = (System.getenv("GROQ_API_KEY") ?: "").replace("\"", "\\\"")
-
 android {
     namespace = "pl.majsterradio"
     compileSdk = 35
@@ -13,18 +11,12 @@ android {
         applicationId = "pl.majsterradio"
         minSdk = 26
         targetSdk = 35
-        versionCode = 22
-        versionName = "2.2-JOI"
-
-        buildConfigField("String", "GROQ_API_KEY", "\"$groqKey\"")
+        versionCode = 23
+        versionName = "2.3-JOI-OFFLINE"
 
         ndk {
             abiFilters += listOf("arm64-v8a", "armeabi-v7a")
         }
-    }
-
-    buildFeatures {
-        buildConfig = true
     }
 
     buildTypes {
