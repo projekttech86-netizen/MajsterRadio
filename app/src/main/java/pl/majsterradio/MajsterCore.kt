@@ -523,11 +523,11 @@ object RadioCommander {
         }
     }
 
-    private fun ensurePlaybackServiceRunning() {
+   private fun ensurePlaybackServiceRunning() {
         val ctx = appContext ?: return
         try {
-            ctx.startService(Intent(ctx, PlaybackService::class.java))
-        } catch (_: Exception) {}
+            androidx.core.content.ContextCompat.startForegroundService(ctx, Intent(ctx, PlaybackService::class.java))
+        } catch (_: Throwable) {}
     }
 
     fun setGain(gain: Float) {
