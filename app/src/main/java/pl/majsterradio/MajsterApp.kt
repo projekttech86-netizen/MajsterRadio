@@ -112,8 +112,6 @@ import java.util.zip.ZipInputStream
 import kotlin.math.roundToInt
 import kotlin.math.sin
 
-// ==================== MODELS & CATALOG ====================
-
 data class RadioPreset(
     val name: String,
     val code: String,
@@ -261,8 +259,6 @@ object Catalog {
     )
 }
 
-// ==================== PERSISTENT PODCAST RESUME STORE ====================
-
 object PodcastHistoryStore {
     private const val PREF_NAME = "k2049_podcast_history"
     private const val KEY_ITEMS = "saved_episodes_json"
@@ -271,7 +267,6 @@ object PodcastHistoryStore {
         if (item.audioUrl.isBlank() || item.positionMs < 3000L) return
         val current = getAll(ctx).toMutableList()
         current.removeAll { it.audioUrl == item.audioUrl }
-        // If user reached >= 97% of episode, mark nearly finished or keep updated
         current.add(0, item)
         val trimmed = current.take(25)
         val arr = JSONArray()
@@ -319,8 +314,6 @@ object PodcastHistoryStore {
     fun getForUrl(ctx: Context, audioUrl: String): SavedProgress? =
         getAll(ctx).firstOrNull { it.audioUrl == audioUrl }
 }
-
-// ==================== ANDROID AUTO ARTWORK GENERATOR ====================
 
 object CarArtGenerator {
     private val cache = ConcurrentHashMap<String, ByteArray>()
@@ -410,8 +403,6 @@ object CarArtGenerator {
     }
 }
 
-// ==================== CORE AUDIO & RSS COMMANDER ====================
-
 object RadioCommander : TextToSpeech.OnInitListener {
     private var appCtx: Context? = null
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
@@ -434,7 +425,6 @@ object RadioCommander : TextToSpeech.OnInitListener {
     var guardEnabled: Boolean = false
     var guardStatusText: String = "WYŁ. • NASŁUCH TŁA"
 
-    // Current podcast tracking for resume progress
     private var currentPodcastName: String? = null
     private var currentEpisodeTitle: String? = null
     private var currentEpisodeUrl: String? = null
@@ -1004,8 +994,6 @@ object RadioCommander : TextToSpeech.OnInitListener {
     }
 }
 
-// ==================== ANDROID AUTO MEDIA LIBRARY SERVICE ====================
-
 @OptIn(UnstableApi::class)
 class PlaybackService : MediaLibraryService() {
     private var mediaLibrarySession: MediaLibrarySession? = null
@@ -1184,8 +1172,6 @@ class PlaybackService : MediaLibraryService() {
         super.onDestroy()
     }
 }
-
-// ==================== SCREEN-OFF BACKGROUND VOICE SERVICE ====================
 
 class VoiceGuardService : Service() {
     @Volatile
@@ -1439,9 +1425,6 @@ class VoiceGuardService : Service() {
     }
 }
 
-// ==================== CUSTOM K-2049 UI VIEWS (EXACT SCREENSHOT AESTHETIC) ====================
-
-// 1. Atmospheric Teal/Amber Diagonal Rain Backdrop
 class K2049BackdropView(context: Context) : View(context) {
     private var tick = 0f
     private val bgPaint = Paint()
@@ -1493,7 +1476,6 @@ class K2049BackdropView(context: Context) : View(context) {
         )
         canvas.drawRect(0f, 0f, w, h, bgPaint)
 
-        // Subtle warm top-left haze & bottom-right teal haze like screenshot
         glowPaint.shader = RadialGradient(
             w * 0.2f, h * 0.16f, w * 0.75f,
             intArrayOf(Color.argb(38, 255, 115, 0), Color.TRANSPARENT),
@@ -1525,7 +1507,6 @@ class K2049BackdropView(context: Context) : View(context) {
     }
 }
 
-// 2. Voight-Kampff Dual-Wave Oscilloscope Grid View (Exact match to screenshot)
 class VoightKampffWaveView(context: Context) : View(context) {
     private var phase = 0f
     var activeAudio = false
@@ -1598,7 +1579,6 @@ class VoightKampffWaveView(context: Context) : View(context) {
         rect.set(2f, 2f, w - 2f, h - 2f)
         canvas.drawRoundRect(rect, 18f, 18f, boxFill)
 
-        // Oscilloscope grid (8 vertical, 3 horizontal lines)
         val cols = 9
         for (i in 1 until cols) {
             val gx = w * i / cols
@@ -1623,7 +1603,6 @@ class VoightKampffWaveView(context: Context) : View(context) {
         for (s in 0..steps) {
             val t = s.toFloat() / steps
             val x = 6f + t * (w - 12f)
-            // Envelope tapers nicely at left & right edges just like Voight-Kampff monitor
             val envelope = sin(t * Math.PI).toFloat()
 
             val yCyan = midY + amp * envelope * (
@@ -1653,7 +1632,6 @@ class VoightKampffWaveView(context: Context) : View(context) {
     }
 }
 
-// 3. Vector Station & Podcast Brand Icon View (Recreates Eska, ZET, VOX, Melo, Astrofaza, Nauka2049, DZ etc.)
 class BrandBadgeView(
     context: Context,
     private val style: String,
@@ -1689,7 +1667,6 @@ class BrandBadgeView(
 
         when (style) {
             "ESKA" -> {
-                // White capsule with subtle grey rim + vertical RADIO & orange/blue eska
                 innerRect.set(pad, h * 0.14f, w - pad, h * 0.86f)
                 bgPaint.shader = null
                 bgPaint.color = Color.parseColor("#F2F5F8")
@@ -1761,7 +1738,6 @@ class BrandBadgeView(
                 canvas.drawLine(w * 0.22f, h * 0.65f, w * 0.78f, h * 0.65f, subPaint)
             }
             else -> {
-                // Futuristic K-2049 Neon Rounded Square (Astrofaza, Radio Naukowe, Dział Zagraniczny & others)
                 val accent = Color.parseColor(fgHex)
                 bgPaint.shader = LinearGradient(
                     0f, 0f, w, h,
@@ -1792,7 +1768,6 @@ class BrandBadgeView(
     }
 }
 
-// 4. Tactile Glowing Amber GAIN Fader (Exact match to screenshot bottom bar)
 class GainSliderView(context: Context) : View(context) {
     var progress: Float = 0.78f
         set(value) {
@@ -1864,7 +1839,6 @@ class GainSliderView(context: Context) : View(context) {
     }
 }
 
-// 5. Mechanical Noir Toggle Switch (Top-right module)
 class NoirSwitchPillView(context: Context) : View(context) {
     var checked: Boolean = false
         set(value) {
@@ -1907,14 +1881,11 @@ class NoirSwitchPillView(context: Context) : View(context) {
     }
 }
 
-// ==================== MAIN ACTIVITY: K-2049 // AUDIO SPINNER ====================
-
 class MainActivity : AppCompatActivity() {
 
     private var speechRecognizer: SpeechRecognizer? = null
     private val uiScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
 
-    // Modes: 0 = HUB (Terminal + Stations + Podcasts), 1 = STACJE FM, 2 = PODCASTY
     private var activeBottomTab = 1
     private var isListeningQuick = false
     private var openChannelPodcast: PodcastPreset? = null
@@ -1946,7 +1917,6 @@ class MainActivity : AppCompatActivity() {
     private lateinit var navBtnRadios: TextView
     private lateinit var navBtnPodcasts: TextView
 
-    // Active Podcast Channel Overlay references
     private var overlayScrubProgress: View? = null
     private var overlayTimeLabel: TextView? = null
 
@@ -2017,7 +1987,6 @@ class MainActivity : AppCompatActivity() {
             setBackgroundColor(Color.parseColor("#08090C"))
         }
 
-        // Background animated atmospheric rain + scanlines
         rootFrame.addView(
             K2049BackdropView(this),
             FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT)
@@ -2031,7 +2000,6 @@ class MainActivity : AppCompatActivity() {
             )
         }
 
-        // ---------- 1. TOP COCKPIT HEADER (K-2049 // AUDIO SPINNER) ----------
         val topBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -2047,7 +2015,6 @@ class MainActivity : AppCompatActivity() {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
-        // Glowing orange LED pill
         val ledDot = View(this).apply {
             background = roundedPanel("#FF9E00", "#FF6D00", "#FFB74D", radiusDp = 8)
             layoutParams = LinearLayout.LayoutParams(dp(7), dp(13)).apply { setMargins(0, 0, dp(8), 0) }
@@ -2095,7 +2062,6 @@ class MainActivity : AppCompatActivity() {
         leftBrandCol.addView(headerFreqText)
         topBar.addView(leftBrandCol)
 
-        // Speaker TTS toggle icon button (middle-right just like screenshot)
         speakerMuteBtn = TextView(this).apply {
             text = "🔊"
             gravity = Gravity.CENTER
@@ -2109,7 +2075,6 @@ class MainActivity : AppCompatActivity() {
         }
         topBar.addView(speakerMuteBtn)
 
-        // Right-hand TRYB NOIR / BUDOWA switch module
         val noirBox = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -2146,13 +2111,11 @@ class MainActivity : AppCompatActivity() {
 
         screenVertical.addView(topBar)
 
-        // Thin divider line under header
         screenVertical.addView(View(this).apply {
             setBackgroundColor(Color.parseColor("#1D242E"))
             layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(1))
         })
 
-        // ---------- 2. MIDDLE WORKSPACE (SCROLLABLE DECK + CHANNEL OVERLAY) ----------
         val middleFrame = FrameLayout(this).apply {
             layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f)
         }
@@ -2165,28 +2128,23 @@ class MainActivity : AppCompatActivity() {
             setPadding(dp(14), dp(14), dp(14), dp(22))
         }
 
-        // 2A. VOIGHT-KAMPFF // ANALIZATOR GŁOSU CARD
         terminalSectionWrap = buildVoightKampffCard()
         mainDeckContainer.addView(terminalSectionWrap)
 
-        // 2B. CONTINUE LISTENING (RECENT PODCASTS WITH PROGRESS BAR)
         continueSectionWrap = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
         }
         mainDeckContainer.addView(continueSectionWrap)
 
-        // 2C. RADIO STATIONS 2-COLUMN GRID
         radiosSectionWrap = buildRadiosGridSection()
         mainDeckContainer.addView(radiosSectionWrap)
 
-        // 2D. PODCAST CHANNELS 2-COLUMN GRID
         podcastsSectionWrap = buildPodcastsGridSection()
         mainDeckContainer.addView(podcastsSectionWrap)
 
         mainContentScroll.addView(mainDeckContainer)
         middleFrame.addView(mainContentScroll)
 
-        // Animated Channel Drill-Down Overlay Host (for Astrofaza & all podcasts!)
         channelOverlayHost = FrameLayout(this).apply {
             visibility = View.GONE
             layoutParams = FrameLayout.LayoutParams(
@@ -2197,8 +2155,6 @@ class MainActivity : AppCompatActivity() {
         middleFrame.addView(channelOverlayHost)
 
         screenVertical.addView(middleFrame)
-
-        // ---------- 3. STICKY BOTTOM CONTROL CONSOLE + 3 MODE TABS ----------
         screenVertical.addView(buildBottomDock())
 
         rootFrame.addView(screenVertical)
@@ -2433,7 +2389,6 @@ class MainActivity : AppCompatActivity() {
                 setPadding(0, dp(4), 0, dp(8))
             })
 
-            // Glowing progress bar
             val barTrack = FrameLayout(this).apply {
                 background = roundedPanel("#202733", "#1A202B", "#00000000", radiusDp = 6)
                 layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(6))
@@ -2527,14 +2482,11 @@ class MainActivity : AppCompatActivity() {
         setOnClickListener { onClick(this) }
     }
 
-    // ---------- ANIMATED PODCAST CHANNEL DRILL-DOWN (E.G. ASTROFAZA) ----------
-
     private fun openPodcastChannelAnimated(preset: PodcastPreset) {
         openChannelPodcast = preset
         channelOverlayHost.removeAllViews()
         channelOverlayHost.visibility = View.VISIBLE
 
-        // Dim & zoom-back main deck for cinematic depth
         mainContentScroll.animate()
             .scaleX(0.93f)
             .scaleY(0.93f)
@@ -2559,7 +2511,6 @@ class MainActivity : AppCompatActivity() {
             scaleY = 0.96f
         }
 
-        // Top bar inside channel view
         val topNav = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -2587,7 +2538,6 @@ class MainActivity : AppCompatActivity() {
         })
         sheet.addView(topNav)
 
-        // Hero Channel Header
         val heroRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -2630,7 +2580,6 @@ class MainActivity : AppCompatActivity() {
         heroRow.addView(heroMeta)
         sheet.addView(heroRow)
 
-        // Podcast Transport Scrubber (-30s / Progress / +30s)
         val scrubBox = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(12), dp(10), dp(12), dp(10))
@@ -2699,7 +2648,6 @@ class MainActivity : AppCompatActivity() {
         scrubBox.addView(scrubTrack)
         sheet.addView(scrubBox)
 
-        // Episodes Scroll List
         val epScroll = ScrollView(this).apply {
             layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f)
         }
@@ -2719,7 +2667,6 @@ class MainActivity : AppCompatActivity() {
 
         channelOverlayHost.addView(sheet)
 
-        // Animate channel portal entry
         sheet.animate()
             .translationY(0f)
             .alpha(1f)
@@ -2729,7 +2676,6 @@ class MainActivity : AppCompatActivity() {
             .setInterpolator(DecelerateInterpolator())
             .start()
 
-        // Load episodes & cascade-animate each episode row
         uiScope.launch {
             val episodes = RadioCommander.fetchPodcastEpisodesList(preset)
             if (openChannelPodcast != preset) return@launch
@@ -2881,14 +2827,11 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    // ---------- STICKY BOTTOM PLAYER BAR + 3 MODE TABS (EXACT SCREENSHOT MATCH) ----------
-
     private fun buildBottomDock(): LinearLayout = LinearLayout(this).apply {
         orientation = LinearLayout.VERTICAL
         setPadding(dp(14), dp(8), dp(14), dp(14))
         setBackgroundColor(Color.parseColor("#0A0C10"))
 
-        // Upper Control Console: [ ► PLAY ]   GAIN ——|—— 78%   [ ⌂ HUB ]
         val playerConsole = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -2955,7 +2898,6 @@ class MainActivity : AppCompatActivity() {
         playerConsole.addView(hubBtn)
         addView(playerConsole)
 
-        // Lower 3-Pill Mode Navigation: [ TERMINAL AI ]  [ STACJE FM ]  [ PODCASTY ]
         val navRow = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             weightSum = 3f
@@ -3115,7 +3057,6 @@ class MainActivity : AppCompatActivity() {
         terminalPromptText.text = "${RadioCommander.channelTitle} — ${RadioCommander.statusDetail}"
         playBarBtn.text = if (RadioCommander.isPlaying) "⏸  PAUZA" else "▶  PLAY"
 
-        // Highlight currently active station / podcast card
         cardMap.forEach { (id, card) ->
             val selected = id == RadioCommander.activeId
             card.background = if (selected) {
@@ -3128,8 +3069,6 @@ class MainActivity : AppCompatActivity() {
         rebuildContinueListeningSection()
         refreshBottomNavPills()
     }
-
-    // ---------- VOICE PERMISSIONS & COMMAND TRIGGERS ----------
 
     private fun toggleBackgroundGuard() {
         if (RadioCommander.guardEnabled) {
@@ -3223,3 +3162,4 @@ class MainActivity : AppCompatActivity() {
         super.onDestroy()
     }
 }
+// END OF K-2049
