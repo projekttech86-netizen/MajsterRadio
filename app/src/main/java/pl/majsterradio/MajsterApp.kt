@@ -2944,28 +2944,18 @@ class MainActivity : AppCompatActivity() {
             .translationY(dp(16).toFloat())
             .setDuration(130)
             .withEndAction {
-                if (showAllHub) {
+                if (showAllHub || tabIndex == 0) {
                     terminalSectionWrap.visibility = View.VISIBLE
                     radiosSectionWrap.visibility = View.VISIBLE
                     podcastsSectionWrap.visibility = View.VISIBLE
+                } else if (tabIndex == 1) {
+                    terminalSectionWrap.visibility = View.VISIBLE
+                    radiosSectionWrap.visibility = View.VISIBLE
+                    podcastsSectionWrap.visibility = View.GONE
                 } else {
-                    when (tabIndex) {
-                        0 -> {
-                            terminalSectionWrap.visibility = View.VISIBLE
-                            radiosSectionWrap.visibility = View.VISIBLE
-                            podcastsSectionWrap.visibility = View.VISIBLE
-                        }
-                        1 -> {
-                            terminalSectionWrap.visibility = View.VISIBLE
-                            radiosSectionWrap.visibility = View.VISIBLE
-                            podcastsSectionWrap.visibility = View.GONE
-                        }
-                        2 -> {
-                            terminalSectionWrap.visibility = View.VISIBLE
-                            radiosSectionWrap.visibility = View.GONE
-                            podcastsSectionWrap.visibility = View.VISIBLE
-                        }
-                    }
+                    terminalSectionWrap.visibility = View.VISIBLE
+                    radiosSectionWrap.visibility = View.GONE
+                    podcastsSectionWrap.visibility = View.VISIBLE
                 }
                 rebuildContinueListeningSection()
                 refreshBottomNavPills()
@@ -3162,4 +3152,4 @@ class MainActivity : AppCompatActivity() {
         super.onDestroy()
     }
 }
-// END OF K-2049
+// END OF K-2049 FIXED
