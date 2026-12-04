@@ -1,36 +1,42 @@
 name: Zbuduj APK MajsterRadio
 
 on:
-  workflow_dispatch:
   push:
-    branches: [ "main", "master" ]
+    branches: [ main, master ]
+  workflow_dispatch:
 
 jobs:
   build:
     runs-on: ubuntu-latest
+
     steps:
-      - name: Pobierz kod z repozytorium
+      - name: Pobierz kod
         uses: actions/checkout@v4
 
-      - name: Skonfiguruj Java 17
+      - name: Ustaw Java 17
         uses: actions/setup-java@v4
         with:
           distribution: 'temurin'
           java-version: '17'
 
-      - name: Zaakceptuj licencje Android SDK
-        run: yes | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager --licenses || true
+      - name: Pobierz biblioteke Sherpa-ONNX AAR (z espeak-ng dla PL)
+        run: |
+          mkdir -p app/libs
+          curl -fL --retry 3 -o app/libs/sherpa-onnx-1.12.29.aar \
+            https://huggingface.co/csukuangfj2/sherpa-onnx-libs/resolve/7eab24a4b6d2f0e29abeca4074f1d6a68cda32ef/android/aar/sherpa-onnx-1.12.29.aar
 
-      - name: Skonfiguruj Gradle 8.7
-        uses: gradle/actions/setup-gradle@v4
+      - name: Zoptymalizuj pamiec Gradle
+        run: echo "org.gradle.jvmargs=-Xmx4g -Dfile.encoding=UTF-8" >> gradle.properties
+
+      - name: Zbuduj plik APK (bez demona)
+        env:
+          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+        uses: gradle/actions/setup-gradle@v3
         with:
-          gradle-version: '8.7'
+          arguments: assembleDebug --no-daemon --stacktrace
 
-      - name: Zbuduj instalator APK
-        run: gradle assembleDebug
-
-      - name: Udostępnij plik MajsterRadio-APK do pobrania
+      - name: Zapisz gotowy plik APK do pobrania
         uses: actions/upload-artifact@v4
         with:
-          name: MajsterRadio-APK
+          name: MajsterRadio-Joi-APK
           path: app/build/outputs/apk/debug/app-debug.apk
