@@ -25,6 +25,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.apache.commons.compress.archivers.tar.TarArchiveInputStream
@@ -57,6 +59,7 @@ object JoiAssistant {
         "https://huggingface.co/newbeeforever/whisper-tiny-sherpa-onnx/resolve/main"
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val nativeMutex = Mutex()
 
     private val httpClient = OkHttpClient.Builder()
         .connectTimeout(15, TimeUnit.SECONDS)
@@ -82,7 +85,6 @@ object JoiAssistant {
         val reply: String
     )
 
-    // Zawsze aktywne 100% offline — zachowane dla kompatybilnosci z PlaybackService w MajsterCore.kt
     fun hasApiKey(ctx: Context): Boolean = true
 
     fun init(context: Context) {
@@ -90,11 +92,15 @@ object JoiAssistant {
         val ctx = context.applicationContext
         appCtx = ctx
 
-        fallbackTts = TextToSpeech(ctx) { status ->
-            if (status == TextToSpeech.SUCCESS) {
-                fallbackTts?.language = Locale("pl", "PL")
-                fallbackTts?.setSpeechRate(0.95f)
-                fallbackReady = true
+        runCatching {
+            fallbackTts = TextToSpeech(ctx) { status ->
+                if (status == TextToSpeech.SUCCESS) {
+                    runCatching {
+                        fallbackTts?.language = Locale("pl", "PL")
+                        fallbackTts?.setSpeechRate(0.95f)
+                        fallbackReady = true
+                    }
+                }
             }
         }
 
@@ -111,21 +117,24 @@ object JoiAssistant {
         RadioCommander.notifyUiState()
     }
 
-    private fun ensureOfflineModelsReady(ctx: Context) {
-        if ((sherpaTts != null && sherpaStt != null) || isInitializingModels) return
-        isInitializingModels = true
-        try {
-            if (sherpaTts == null) initLocalVoice(ctx)
-            if (sherpaStt == null) initLocalWhisper(ctx)
+    private suspend fun ensureOfflineModelsReady(ctx: Context) {
+        if (isInitializingModels) return
+        nativeMutex.withLock {
+            if (sherpaTts != null && sherpaStt != null) return
+            isInitializingModels = true
+            try {
+                if (sherpaTts == null) initLocalVoice(ctx)
+                if (sherpaStt == null) initLocalWhisper(ctx)
 
-            if (sherpaTts != null && sherpaStt != null) {
-                RadioCommander.updateStatus(
-                    RadioCommander.channelTitle,
-                    "Hologram Joi 100% Offline gotowy. Kliknij 🎙️ MÓW."
-                )
+                if (sherpaTts != null && sherpaStt != null) {
+                    RadioCommander.updateStatus(
+                        RadioCommander.channelTitle,
+                        "Hologram Joi 100% Offline gotowy. Kliknij 🎙️ MÓW."
+                    )
+                }
+            } finally {
+                isInitializingModels = false
             }
-        } finally {
-            isInitializingModels = false
         }
     }
 
@@ -341,26 +350,28 @@ object JoiAssistant {
         }
     }
 
-    private fun transcribeOfflineWhisper(pcm: ShortArray): String {
+    private suspend fun transcribeOfflineWhisper(pcm: ShortArray): String {
         val recognizer = sherpaStt ?: return ""
         val samples = FloatArray(pcm.size) { i -> (pcm[i] / 32768.0f).coerceIn(-1f, 1f) }
-        val stream = recognizer.createStream()
-        return try {
-            stream.acceptWaveform(samples, 16000)
-            recognizer.decode(stream)
-            recognizer.getResult(stream).text.trim()
-        } catch (e: Throwable) {
-            Log.e(TAG, "Offline Whisper decode error: ${e.message}")
-            ""
-        } finally {
-            runCatching { stream.release() }
+        return nativeMutex.withLock {
+            val stream = runCatching { recognizer.createStream() }.getOrNull() ?: return@withLock ""
+            try {
+                stream.acceptWaveform(samples, 16000)
+                recognizer.decode(stream)
+                recognizer.getResult(stream).text.trim()
+            } catch (e: Throwable) {
+                Log.e(TAG, "Offline Whisper decode error: ${e.message}")
+                ""
+            } finally {
+                runCatching { stream.release() }
+            }
         }
     }
 
     fun speak(text: String, withChime: Boolean = true) {
         if (RadioCommander.ttsMuted || text.isBlank()) return
         scope.launch {
-            speakBlocking(text, withChime)
+            runCatching { speakBlocking(text, withChime) }
         }
     }
 
@@ -371,10 +382,9 @@ object JoiAssistant {
 
         val engine = sherpaTts
         if (engine == null) {
-            appCtx?.let { scope.launch { ensureOfflineModelsReady(it) } }
             if (fallbackReady) {
                 RadioCommander.setAudioDucked(true)
-                fallbackTts?.speak(clean, TextToSpeech.QUEUE_FLUSH, null, "joi_fb")
+                runCatching { fallbackTts?.speak(clean, TextToSpeech.QUEUE_FLUSH, null, "joi_fb") }
                 delay((clean.length * 65L).coerceIn(900L, 4000L))
                 RadioCommander.setAudioDucked(false)
             }
@@ -384,8 +394,10 @@ object JoiAssistant {
         setBusyState(true)
         RadioCommander.setAudioDucked(true)
         try {
-            val generated = engine.generate(text = clean, sid = 0, speed = 0.94f)
-            if (generated.samples.isNotEmpty()) {
+            val generated = nativeMutex.withLock {
+                runCatching { engine.generate(text = clean, sid = 0, speed = 0.94f) }.getOrNull()
+            }
+            if (generated != null && generated.samples.isNotEmpty() && generated.sampleRate > 0) {
                 playHolographicPcm(generated.samples, generated.sampleRate, withChime)
             }
         } catch (e: Throwable) {
@@ -397,30 +409,33 @@ object JoiAssistant {
     }
 
     private fun playHolographicPcm(samples: FloatArray, sampleRate: Int, withChime: Boolean) {
-        val processed = applyBladeRunnerDsp(samples, sampleRate, withChime)
+        val sr = sampleRate.coerceIn(8000, 48000)
+        val processed = applyBladeRunnerDsp(samples, sr, withChime)
         val minBuf = AudioTrack.getMinBufferSize(
-            sampleRate,
+            sr,
             AudioFormat.CHANNEL_OUT_MONO,
             AudioFormat.ENCODING_PCM_16BIT
         ).coerceAtLeast(4096)
 
-        val track = AudioTrack.Builder()
-            .setAudioAttributes(
-                AudioAttributes.Builder()
-                    .setUsage(AudioAttributes.USAGE_MEDIA)
-                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-                    .build()
-            )
-            .setAudioFormat(
-                AudioFormat.Builder()
-                    .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-                    .setSampleRate(sampleRate)
-                    .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
-                    .build()
-            )
-            .setBufferSizeInBytes(minBuf)
-            .setTransferMode(AudioTrack.MODE_STREAM)
-            .build()
+        val track = runCatching {
+            AudioTrack.Builder()
+                .setAudioAttributes(
+                    AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_MEDIA)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                        .build()
+                )
+                .setAudioFormat(
+                    AudioFormat.Builder()
+                        .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                        .setSampleRate(sr)
+                        .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                        .build()
+                )
+                .setBufferSizeInBytes(minBuf)
+                .setTransferMode(AudioTrack.MODE_STREAM)
+                .build()
+        }.getOrNull() ?: return
 
         val reverb = runCatching {
             PresetReverb(0, track.audioSessionId).apply {
@@ -438,7 +453,9 @@ object JoiAssistant {
                 track.write(processed, idx, end - idx)
                 idx = end
             }
-            track.stop()
+            runCatching { track.stop() }
+        } catch (e: Throwable) {
+            Log.w(TAG, "AudioTrack play error: ${e.message}")
         } finally {
             runCatching { reverb?.release() }
             runCatching { track.release() }
@@ -472,9 +489,10 @@ object JoiAssistant {
             val x = raw[i].coerceIn(-1f, 1f)
             val hp = alphaHp * (prevHp + x - prevIn)
             prevIn = x
+            val diff = hp - prevHp
             prevHp = hp
 
-            val air = hp + (hp - prevHp) * 0.34f
+            val air = hp + diff * 0.34f
             val echoed = air + delayBuf[dIdx] * 0.14f
             delayBuf[dIdx] = air
             dIdx = (dIdx + 1) % delayLen
@@ -505,6 +523,8 @@ object JoiAssistant {
                 }
                 RadioCommander.updateStatus("JOI ANALIZUJE", "Przetwarzanie lokalne K-2049...")
                 processCapturedPcmOffline(pcm, requireWakeWord = false, onTranscript = onTranscript)
+            } catch (e: Throwable) {
+                Log.e(TAG, "Listen error: ${e.message}")
             } finally {
                 RadioCommander.setAudioDucked(false)
                 setBusyState(false)
@@ -519,6 +539,8 @@ object JoiAssistant {
             setBusyState(true)
             try {
                 executeLocalNlu(clean)
+            } catch (e: Throwable) {
+                Log.e(TAG, "Typed command error: ${e.message}")
             } finally {
                 setBusyState(false)
             }
@@ -530,6 +552,7 @@ object JoiAssistant {
         setBusyState(true)
         try {
             processCapturedPcmOffline(pcm, requireWakeWord = true, onTranscript = null)
+        } catch (_: Throwable) {
         } finally {
             RadioCommander.setAudioDucked(false)
             setBusyState(false)
@@ -584,7 +607,6 @@ object JoiAssistant {
         }
     }
 
-    // Lokalny mozg K-2049: rozumie polskie stacje, podcasty tematyczne, glosnosc slowna i dialogi Blade Runner
     private fun analyzePolishIntentOffline(rawText: String): JoiDecision {
         val rawNorm = normalizePl(rawText)
         val cmd = listOf("hej joi", "halo joi", "joi", "dzoj", "joy", "majster", "majstrze", "prosze")
@@ -592,7 +614,6 @@ object JoiAssistant {
             .replace(Regex("\\s+"), " ")
             .trim()
 
-        // 1. Konkretny poziom glosnosci (cyfry lub polskie liczebniki slowne)
         extractPolishVolumePercent(rawText, cmd)?.let { pct ->
             return JoiDecision(
                 action = "volume_set",
@@ -602,7 +623,6 @@ object JoiAssistant {
             )
         }
 
-        // 2. Glosniej / Ciszej
         if (cmd.contains("glosniej") || cmd.contains("podglos") || cmd.contains("mocniej") || cmd.contains("daj czadu")) {
             val targetPct = ((RadioCommander.userGain * 100f).roundToInt() + 20).coerceAtMost(100)
             return JoiDecision("volume_up", "", targetPct, "Podnoszę moc sygnału do ${numberToPolishWords(targetPct)} procent.")
@@ -612,7 +632,6 @@ object JoiAssistant {
             return JoiDecision("volume_down", "", targetPct, "Ściszam kanał do ${numberToPolishWords(targetPct)} procent.")
         }
 
-        // 3. Pauza / Wznowienie / Przewijanie
         if (cmd.contains("pauza") || cmd.contains("zatrzymaj") || cmd == "stop" || cmd.contains("wylacz granie") || cmd.contains("cisza")) {
             return JoiDecision("pause", "", -1, "Wstrzymuję transmisję. Czekam na Twój znak.")
         }
@@ -626,7 +645,6 @@ object JoiAssistant {
             return JoiDecision("seek_backward", "", -1, "Cofam nagranie o trzydzieści sekund.")
         }
 
-        // 4. Przelaczanie nastepny / poprzedni
         if ((cmd.contains("nastepn") || cmd.contains("kolejn") || cmd.contains("inny")) && cmd.contains("podcast")) {
             return JoiDecision("next_podcast", "", -1, "Przełączam na kolejny kanał w archiwum Wallace.")
         }
@@ -637,12 +655,11 @@ object JoiAssistant {
             return JoiDecision("prev_station", "", -1, "Wracam na poprzednią częstotliwość.")
         }
 
-        // 5. Dopasowanie podcastow z pulpitu (po nazwie lub temacie!)
         val topicPodcastMap = listOf(
             listOf("astro", "kosmos", "gwiazd", "wszechswiat", "czarn") to "Astrofaza",
             listOf("radio naukowe", "glowack") to "Radio Naukowe",
             listOf("rozek", "to lubie") to "Nauka. To Lubię",
-            listOf("zagraniczn", "okraszewsk", " ze swiata") to "Dział Zagraniczny",
+            listOf("zagraniczn", "okraszewsk", "ze swiata") to "Dział Zagraniczny",
             listOf("gorczyk", "przemek") to "Przemek Górczyk",
             listOf("szewko", "wschod", "geopolityk") to "Szewko • Na Wschód",
             listOf("cejrowsk", "dziki zachod") to "Wojciech Cejrowski",
@@ -658,7 +675,6 @@ object JoiAssistant {
             return JoiDecision("play_podcast", pod.name, -1, "Pobieram najnowszy odcinek kanału ${pod.name}.")
         }
 
-        // 6. Dopasowanie stacji FM z pulpitu oraz popularnych polskich stacji online
         Catalog.radios.firstOrNull { r -> r.keywords.any { cmd.contains(it) } }?.let { rad ->
             return JoiDecision("play_station", rad.name, -1, "Dostrajam odbiornik do stacji ${rad.name}.")
         }
@@ -684,7 +700,6 @@ object JoiAssistant {
             }
         }
 
-        // 7. Otwarte wyszukiwanie "wlacz podcast X" lub "wlacz radio X"
         if (cmd.contains("podcast")) {
             val q = cmd.replace("wlacz", "").replace("pusc", "").replace("odtworz", "")
                 .replace("podcast", "").trim()
@@ -699,7 +714,6 @@ object JoiAssistant {
             }
         }
 
-        // 8. Pytania konwersacyjne i klimat Blade Runner 2049
         if (cmd.contains("godzin") || cmd.contains("ktora jest") || cmd.contains("jaki czas")) {
             val cal = Calendar.getInstance()
             val h = cal.get(Calendar.HOUR_OF_DAY)
@@ -732,7 +746,7 @@ object JoiAssistant {
         return JoiDecision("chat", "", -1, bladeRunnerReplies[Random.nextInt(bladeRunnerReplies.size)])
     }
 
-   private fun extractPolishVolumePercent(rawText: String, normCmd: String): Int? {
+    private fun extractPolishVolumePercent(rawText: String, normCmd: String): Int? {
         Regex("(\\d{1,3})\\s*(procent|%)?").find(rawText.lowercase(Locale.ROOT))?.let { m ->
             val n = m.groupValues[1].toIntOrNull()
             if (n != null && n in 5..100 && (normCmd.contains("glosn") || normCmd.contains("wzmocn") || normCmd.contains("procent") || rawText.contains("%") || normCmd.startsWith("na ") || normCmd.startsWith("daj "))) {
@@ -783,12 +797,12 @@ object JoiAssistant {
                 AudioFormat.ENCODING_PCM_16BIT,
                 minBuf * 2
             )
-        } catch (_: SecurityException) {
+        } catch (_: Throwable) {
             return null
         }
 
         if (rec.state != AudioRecord.STATE_INITIALIZED) {
-            rec.release()
+            runCatching { rec.release() }
             return null
         }
 
@@ -827,7 +841,8 @@ object JoiAssistant {
                     if (quietFrames >= 11) break
                 }
             }
-            rec.stop()
+            runCatching { rec.stop() }
+        } catch (_: Throwable) {
         } finally {
             runCatching { ns?.release() }
             runCatching { aec?.release() }
