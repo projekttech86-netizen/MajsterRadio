@@ -5,18 +5,14 @@ plugins {
 
 android {
     namespace = "pl.majsterradio"
-    compileSdk = 35
+    compileSdk = 34
 
     defaultConfig {
         applicationId = "pl.majsterradio"
         minSdk = 26
         targetSdk = 34
-        versionCode = 23
-        versionName = "2.3-JOI-OFFLINE"
-
-        ndk {
-            abiFilters += listOf("arm64-v8a", "armeabi-v7a")
-        }
+        versionCode = 24
+        versionName = "2.4-JOI-NATIVE"
     }
 
     buildTypes {
@@ -45,8 +41,6 @@ android {
 }
 
 dependencies {
-    implementation(fileTree(mapOf("dir" to "libs", "include" to listOf("*.aar"))))
-
     implementation("androidx.core:core-ktx:1.13.1")
     implementation("androidx.appcompat:appcompat:1.7.0")
     implementation("com.google.android.material:material:1.12.0")
@@ -58,5 +52,4 @@ dependencies {
 
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
-    implementation("org.apache.commons:commons-compress:1.27.1")
 }
