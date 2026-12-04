@@ -32,7 +32,7 @@ jobs:
         uses: gradle/actions/setup-gradle@v3
         with:
           gradle-version: '8.9'
-          arguments: assembleDebug --no-daemon --stacktrace
+          arguments: assembleDebug --no-daemon
 
       - name: Zapisz gotowy plik APK do pobrania
         uses: actions/upload-artifact@v4
