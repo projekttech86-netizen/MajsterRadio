@@ -9,6 +9,7 @@ import android.media.MediaRecorder
 import android.media.audiofx.AcousticEchoCanceler
 import android.media.audiofx.NoiseSuppressor
 import android.media.audiofx.PresetReverb
+import android.os.Bundle
 import android.speech.tts.TextToSpeech
 import android.util.Log
 import com.k2fsa.sherpa.onnx.FeatureConfig
@@ -50,6 +51,8 @@ object JoiAssistant {
 
     private const val VOICE_URL_PRIMARY =
         "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/vits-piper-pl_PL-justyna_wg_glos-medium.tar.bz2"
+    private const val VOICE_URL_MIRROR =
+        "https://huggingface.co/4-alokk/piper-voices/resolve/main/pl/vits-piper-pl_PL-justyna_wg_glos-medium.tar.bz2"
     private const val VOICE_URL_FALLBACK =
         "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/vits-piper-pl_PL-gosia-medium.tar.bz2"
 
@@ -63,7 +66,7 @@ object JoiAssistant {
 
     private val httpClient = OkHttpClient.Builder()
         .connectTimeout(15, TimeUnit.SECONDS)
-        .readTimeout(45, TimeUnit.SECONDS)
+        .readTimeout(60, TimeUnit.SECONDS)
         .followRedirects(true)
         .build()
 
@@ -71,12 +74,13 @@ object JoiAssistant {
     @Volatile private var sherpaTts: OfflineTts? = null
     @Volatile private var sherpaStt: OfflineRecognizer? = null
     @Volatile private var isInitializingModels = false
+    @Volatile private var greetedOnce = false
 
     @Volatile var isBusyListeningOrSpeaking: Boolean = false
         private set
 
     private var fallbackTts: TextToSpeech? = null
-    private var fallbackReady = false
+    @Volatile private var fallbackReady = false
 
     data class JoiDecision(
         val action: String,
@@ -96,9 +100,11 @@ object JoiAssistant {
             fallbackTts = TextToSpeech(ctx) { status ->
                 if (status == TextToSpeech.SUCCESS) {
                     runCatching {
-                        fallbackTts?.language = Locale("pl", "PL")
-                        fallbackTts?.setSpeechRate(0.95f)
-                        fallbackReady = true
+                        val res = fallbackTts?.setLanguage(Locale("pl", "PL"))
+                        if (res != TextToSpeech.LANG_MISSING_DATA && res != TextToSpeech.LANG_NOT_SUPPORTED) {
+                            fallbackTts?.setSpeechRate(0.95f)
+                            fallbackReady = true
+                        }
                     }
                 }
             }
@@ -108,6 +114,7 @@ object JoiAssistant {
             runCatching { File(ctx.filesDir, "vosk_pl_model").deleteRecursively() }
             runCatching { File(ctx.filesDir, "vosk_pl_022").deleteRecursively() }
             runCatching { File(ctx.cacheDir, "vosk_pl_temp.zip").delete() }
+            runCatching { File(ctx.filesDir, "joi_piper_pl").deleteRecursively() }
             ensureOfflineModelsReady(ctx)
         }
     }
@@ -117,50 +124,99 @@ object JoiAssistant {
         RadioCommander.notifyUiState()
     }
 
+    private fun isNativeHandleValid(instance: Any): Boolean {
+        return try {
+            val field = instance.javaClass.getDeclaredField("ptr")
+            field.isAccessible = true
+            field.getLong(instance) != 0L
+        } catch (t: Throwable) {
+            Log.e(TAG, "Ptr check failed: ${t.message}")
+            false
+        }
+    }
+
     private suspend fun ensureOfflineModelsReady(ctx: Context) {
         if (isInitializingModels) return
+        var shouldGreetNow = false
+
         nativeMutex.withLock {
             if (sherpaTts != null && sherpaStt != null) return
             isInitializingModels = true
             try {
-                if (sherpaTts == null) initLocalVoice(ctx)
-                if (sherpaStt == null) initLocalWhisper(ctx)
+                if (sherpaTts == null) {
+                    initLocalVoice(ctx)
+                    if (sherpaTts != null && !greetedOnce) {
+                        greetedOnce = true
+                        shouldGreetNow = true
+                    }
+                }
+                if (sherpaStt == null) {
+                    initLocalWhisper(ctx)
+                }
 
-                if (sherpaTts != null && sherpaStt != null) {
-                    RadioCommander.updateStatus(
-                        RadioCommander.channelTitle,
-                        "Hologram Joi 100% Offline gotowy. Kliknij 🎙️ MÓW."
-                    )
+                when {
+                    sherpaTts != null && sherpaStt != null -> {
+                        RadioCommander.updateStatus(
+                            RadioCommander.channelTitle,
+                            "Hologram Joi K-2049 aktywny. Kliknij 🎙️ MÓW."
+                        )
+                    }
+                    sherpaTts != null -> {
+                        RadioCommander.updateStatus(
+                            RadioCommander.channelTitle,
+                            "Głos Joi aktywny (sprawdź Wi-Fi, by dokończyć słuch Whisper)."
+                        )
+                    }
+                    else -> {
+                        RadioCommander.updateStatus(
+                            RadioCommander.channelTitle,
+                            "Tryb zapasowy audio — sprawdź połączenie z internetem."
+                        )
+                    }
                 }
             } finally {
                 isInitializingModels = false
             }
         }
+
+        if (shouldGreetNow) {
+            runCatching { speakBlocking("Systemy pokładowe Joi aktywne.", withChime = true) }
+        }
     }
 
     private fun initLocalVoice(ctx: Context) {
+        val voiceRoot = File(ctx.filesDir, "joi_piper_pl_v2")
         try {
-            val voiceRoot = File(ctx.filesDir, "joi_piper_pl")
-            var onnxFile = findModelOnnx(voiceRoot)
+            var onnxFile = findValidVoiceOnnx(voiceRoot)
             if (onnxFile == null) {
-                RadioCommander.updateStatus("INSTALACJA JOI (1/2)", "Pobieranie głosu Justyna: 0%...")
+                RadioCommander.updateStatus("INSTALACJA JOI (1/2)", "Pobieranie pełnego głosu Justyna (64 MB): 0%...")
                 val ok = downloadAndExtractTarBz2(VOICE_URL_PRIMARY, voiceRoot) ||
+                    downloadAndExtractTarBz2(VOICE_URL_MIRROR, voiceRoot) ||
                     downloadAndExtractTarBz2(VOICE_URL_FALLBACK, voiceRoot)
                 if (!ok) return
-                onnxFile = findModelOnnx(voiceRoot)
+                onnxFile = findValidVoiceOnnx(voiceRoot)
             }
 
-            val modelFile = onnxFile ?: return
+            val modelFile = onnxFile ?: run {
+                voiceRoot.deleteRecursively()
+                return
+            }
             val parent = modelFile.parentFile ?: voiceRoot
             val tokensFile = File(parent, "tokens.txt")
             val espeakDir = File(parent, "espeak-ng-data")
-            if (!tokensFile.exists() || !espeakDir.exists()) return
+            val phontabFile = File(espeakDir, "phontab")
+
+            if (!tokensFile.exists() || tokensFile.length() < 100L || !phontabFile.exists()) {
+                Log.e(TAG, "Incomplete voice package, cleaning up")
+                voiceRoot.deleteRecursively()
+                return
+            }
 
             val vitsCfg = OfflineTtsVitsModelConfig().apply {
                 model = modelFile.absolutePath
                 tokens = tokensFile.absolutePath
                 dataDir = espeakDir.absolutePath
-                lengthScale = 1.07f
+                lengthScale = 1.06f
             }
             val modelCfg = OfflineTtsModelConfig().apply {
                 vits = vitsCfg
@@ -170,46 +226,62 @@ object JoiAssistant {
             }
             val ttsCfg = OfflineTtsConfig().apply {
                 model = modelCfg
+                maxNumSentences = 1
             }
-            sherpaTts = OfflineTts(assetManager = null, config = ttsCfg)
+
+            val candidate = OfflineTts(assetManager = null, config = ttsCfg)
+            if (isNativeHandleValid(candidate) && candidate.sampleRate() > 0) {
+                sherpaTts = candidate
+            } else {
+                Log.e(TAG, "OfflineTts returned null native ptr (0L), deleting corrupted model")
+                voiceRoot.deleteRecursively()
+            }
         } catch (e: Throwable) {
             Log.e(TAG, "Voice init error: ${e.message}", e)
+            runCatching { voiceRoot.deleteRecursively() }
+        }
+    }
+
+    private fun findValidVoiceOnnx(dir: File): File? {
+        if (!dir.exists()) return null
+        return dir.walkTopDown().firstOrNull {
+            it.isFile && it.extension == "onnx" && it.length() > 20_000_000L
         }
     }
 
     private fun initLocalWhisper(ctx: Context) {
+        val sttDir = File(ctx.filesDir, "joi_whisper_pl").apply { mkdirs() }
         try {
-            val sttDir = File(ctx.filesDir, "joi_whisper_pl").apply { mkdirs() }
             val encFile = File(sttDir, "tiny-encoder.int8.onnx")
             val decFile = File(sttDir, "tiny-decoder.int8.onnx")
             val tokFile = File(sttDir, "tiny-tokens.txt")
 
-            if (!encFile.exists() || encFile.length() < 5_000_000L) {
+            if (!encFile.exists() || encFile.length() < 8_000_000L) {
                 val ok = downloadSingleFileAtomic(
                     "$WHISPER_BASE_PRIMARY/tiny-encoder.int8.onnx",
                     "$WHISPER_BASE_MIRROR/tiny-encoder.int8.onnx",
                     encFile,
-                    "Pobieranie słuchu Whisper (enkoder)"
+                    "Słuch Whisper (enkoder)"
                 )
                 if (!ok) return
             }
 
-            if (!decFile.exists() || decFile.length() < 40_000_000L) {
+            if (!decFile.exists() || decFile.length() < 60_000_000L) {
                 val ok = downloadSingleFileAtomic(
                     "$WHISPER_BASE_PRIMARY/tiny-decoder.int8.onnx",
                     "$WHISPER_BASE_MIRROR/tiny-decoder.int8.onnx",
                     decFile,
-                    "Pobieranie słuchu Whisper (dekoder PL)"
+                    "Słuch Whisper (dekoder PL)"
                 )
                 if (!ok) return
             }
 
-            if (!tokFile.exists() || tokFile.length() < 100_000L) {
+            if (!tokFile.exists() || tokFile.length() < 200_000L) {
                 val ok = downloadSingleFileAtomic(
                     "$WHISPER_BASE_PRIMARY/tiny-tokens.txt",
                     "$WHISPER_BASE_MIRROR/tiny-tokens.txt",
                     tokFile,
-                    "Pobieranie słownika Whisper"
+                    "Słownik Whisper"
                 )
                 if (!ok) return
             }
@@ -227,6 +299,7 @@ object JoiAssistant {
                 numThreads = 2
                 debug = false
                 provider = "cpu"
+                modelType = "whisper"
             }
             val featCfg = FeatureConfig().apply {
                 sampleRate = 16000
@@ -237,7 +310,14 @@ object JoiAssistant {
                 modelConfig = modelCfg
                 decodingMethod = "greedy_search"
             }
-            sherpaStt = OfflineRecognizer(assetManager = null, config = recCfg)
+
+            val candidate = OfflineRecognizer(assetManager = null, config = recCfg)
+            if (isNativeHandleValid(candidate)) {
+                sherpaStt = candidate
+            } else {
+                Log.e(TAG, "OfflineRecognizer returned null native ptr (0L), resetting files")
+                sttDir.deleteRecursively()
+            }
         } catch (e: Throwable) {
             Log.e(TAG, "Whisper init error: ${e.message}", e)
         }
@@ -276,7 +356,7 @@ object JoiAssistant {
                             }
                         }
                     }
-                    if (partFile.length() > 10_000L) {
+                    if (partFile.length() > 100_000L) {
                         destFile.delete()
                         if (partFile.renameTo(destFile)) return true
                     }
@@ -287,11 +367,6 @@ object JoiAssistant {
             }
         }
         return false
-    }
-
-    private fun findModelOnnx(dir: File): File? {
-        if (!dir.exists()) return null
-        return dir.walkTopDown().firstOrNull { it.isFile && it.extension == "onnx" }
     }
 
     private fun downloadAndExtractTarBz2(url: String, targetDir: File): Boolean {
@@ -306,14 +381,14 @@ object JoiAssistant {
                 var readTotal = 0L
                 var lastStep = -1
 
-                val progressIn = object : BufferedInputStream(body.byteStream(), 32 * 1024) {
+                val progressIn = object : BufferedInputStream(body.byteStream(), 64 * 1024) {
                     override fun read(b: ByteArray, off: Int, len: Int): Int {
                         val n = super.read(b, off, len)
                         if (n > 0) {
                             readTotal += n
                             val pct = ((readTotal * 100L) / total).toInt().coerceIn(0, 99)
-                            if (pct / 5 != lastStep) {
-                                lastStep = pct / 5
+                            if (pct / 4 != lastStep) {
+                                lastStep = pct / 4
                                 RadioCommander.updateStatus("INSTALACJA JOI (1/2)", "Pobieranie głosu Justyna: $pct%")
                             }
                         }
@@ -321,20 +396,22 @@ object JoiAssistant {
                     }
                 }
 
-                BZip2CompressorInputStream(progressIn).use { bzIn ->
+                BZip2CompressorInputStream(progressIn, true).use { bzIn ->
                     TarArchiveInputStream(bzIn).use { tarIn ->
                         var entry = tarIn.nextEntry
-                        val buf = ByteArray(16 * 1024)
+                        val buf = ByteArray(32 * 1024)
                         while (entry != null) {
-                            val outFile = File(targetDir, entry.name)
-                            if (entry.isDirectory) {
-                                outFile.mkdirs()
-                            } else {
-                                outFile.parentFile?.mkdirs()
-                                FileOutputStream(outFile).use { fos ->
-                                    var r: Int
-                                    while (tarIn.read(buf).also { r = it } != -1) {
-                                        fos.write(buf, 0, r)
+                            if (!entry.isSymbolicLink) {
+                                val outFile = File(targetDir, entry.name)
+                                if (entry.isDirectory) {
+                                    outFile.mkdirs()
+                                } else {
+                                    outFile.parentFile?.mkdirs()
+                                    FileOutputStream(outFile).use { fos ->
+                                        var r: Int
+                                        while (tarIn.read(buf).also { r = it } != -1) {
+                                            fos.write(buf, 0, r)
+                                        }
                                     }
                                 }
                             }
@@ -343,19 +420,22 @@ object JoiAssistant {
                     }
                 }
             }
-            true
+            findValidVoiceOnnx(targetDir) != null
         } catch (e: Exception) {
-            Log.e(TAG, "Voice download failed: ${e.message}")
+            Log.e(TAG, "Voice download failed ($url): ${e.message}")
+            targetDir.deleteRecursively()
             false
         }
     }
 
     private suspend fun transcribeOfflineWhisper(pcm: ShortArray): String {
         val recognizer = sherpaStt ?: return ""
+        if (!isNativeHandleValid(recognizer)) return ""
         val samples = FloatArray(pcm.size) { i -> (pcm[i] / 32768.0f).coerceIn(-1f, 1f) }
         return nativeMutex.withLock {
             val stream = runCatching { recognizer.createStream() }.getOrNull() ?: return@withLock ""
             try {
+                if (!isNativeHandleValid(stream)) return@withLock ""
                 stream.acceptWaveform(samples, 16000)
                 recognizer.decode(stream)
                 recognizer.getResult(stream).text.trim()
@@ -381,10 +461,11 @@ object JoiAssistant {
         if (clean.isBlank()) return
 
         val engine = sherpaTts
-        if (engine == null) {
+        if (engine == null || !isNativeHandleValid(engine)) {
             if (fallbackReady) {
                 RadioCommander.setAudioDucked(true)
-                runCatching { fallbackTts?.speak(clean, TextToSpeech.QUEUE_FLUSH, null, "joi_fb") }
+                val params = Bundle().apply { putFloat(TextToSpeech.Engine.KEY_PARAM_VOLUME, 1.0f) }
+                runCatching { fallbackTts?.speak(clean, TextToSpeech.QUEUE_FLUSH, params, "joi_fb") }
                 delay((clean.length * 65L).coerceIn(900L, 4000L))
                 RadioCommander.setAudioDucked(false)
             }
@@ -471,7 +552,7 @@ object JoiAssistant {
                 val t = i.toDouble() / sr
                 val env = exp(-t * 28.0)
                 val freq = if (i < chimeLen / 2) 880.0 else 1318.5
-                val sig = sin(2.0 * PI * freq * t) * env * 0.20
+                val sig = sin(2.0 * PI * freq * t) * env * 0.22
                 out[i] = (sig * 32767.0).toInt().coerceIn(-32768, 32767).toShort()
             }
         }
@@ -497,7 +578,7 @@ object JoiAssistant {
             delayBuf[dIdx] = air
             dIdx = (dIdx + 1) % delayLen
 
-            out[chimeLen + i] = ((echoed * 1.12f).coerceIn(-1f, 1f) * 32767f).toInt().toShort()
+            out[chimeLen + i] = ((echoed * 1.15f).coerceIn(-1f, 1f) * 32767f).toInt().toShort()
         }
         return out
     }
@@ -507,7 +588,7 @@ object JoiAssistant {
         val appContext = ctx.applicationContext
         scope.launch {
             if (sherpaStt == null) {
-                RadioCommander.updateStatus("INICJALIZACJA JOI", "Kończę przygotowanie modelu offline — poczekaj chwilę...")
+                RadioCommander.updateStatus("INICJALIZACJA JOI", "Pobieranie modeli offline w toku — poczekaj na 100%...")
                 ensureOfflineModelsReady(appContext)
                 if (sherpaStt == null) return@launch
             }
@@ -602,7 +683,7 @@ object JoiAssistant {
         val decision = analyzePolishIntentOffline(userText)
         RadioCommander.applyJoiDecision(decision)
         if (decision.reply.isNotBlank()) {
-            RadioCommander.updateStatus(RadioCommander.channelTitle, "Joi: „${decision.reply}”")
+            RadioCommander.updateStatus(RadioCommander.channelTitle, "Joi: ${decision.reply}")
             speakBlocking(decision.reply, withChime = true)
         }
     }
@@ -730,7 +811,7 @@ object JoiAssistant {
         if (cmd.contains("kim jestes") || cmd.contains("przedstaw sie")) {
             return JoiDecision(
                 "chat", "", -1,
-                "Jestem Joi, Twoją lokalną holograficzną asystentką pokładową. Działam w stu procentach bezpiecznie w pamięci telefonu."
+                "Jestem Joi, Twoją lokalną holograficzną asystentką pokładową. Działam bezpiecznie w pamięci telefonu."
             )
         }
 
@@ -748,7 +829,7 @@ object JoiAssistant {
 
     private fun extractPolishVolumePercent(rawText: String, normCmd: String): Int? {
         Regex("(\\d{1,3})\\s*(procent|%)?").find(rawText.lowercase(Locale.ROOT))?.let { m ->
-            val n = m.groupValues[1].toIntOrNull()
+            val n = m.groupValues.toIntOrNull()
             if (n != null && n in 5..100 && (normCmd.contains("glosn") || normCmd.contains("wzmocn") || normCmd.contains("procent") || rawText.contains("%") || normCmd.startsWith("na ") || normCmd.startsWith("daj "))) {
                 return n
             }
@@ -868,7 +949,9 @@ object JoiAssistant {
             .replace("357", "trzysta pięćdziesiąt siedem")
             .replace("K-2049", "ka dwa tysiące czterdzieści dziewięć", ignoreCase = true)
             .replace("%", " procent")
-            .replace(Regex("[*_#`~<>]"), "")
+            .replace("•", " ")
+            .replace(Regex("[^a-zA-ZąćęłńóśźżĄĆĘŁŃÓŚŹŻ0-9 .,?!-]"), " ")
+            .replace(Regex("\\s+"), " ")
             .trim()
     }
 }
