@@ -4,6 +4,7 @@ import android.content.Context
 import android.content.Intent
 import android.media.AudioAttributes
 import android.media.AudioFormat
+import android.media.AudioManager
 import android.media.AudioTrack
 import android.media.audiofx.PresetReverb
 import android.os.Bundle
@@ -50,6 +51,8 @@ object JoiAssistant {
     private var ttsEngine: TextToSpeech? = null
     @Volatile private var ttsReady = false
     private var activeRecognizer: SpeechRecognizer? = null
+    @Volatile private var activeTrack: AudioTrack? = null
+    @Volatile private var abortSpeechFlag = false
 
     @Volatile var isBusyListeningOrSpeaking: Boolean = false
         private set
@@ -63,12 +66,41 @@ object JoiAssistant {
 
     fun hasApiKey(ctx: Context): Boolean = true
 
+    // Sprawdza zarowno wyciszenie w aplikacji (🔇), jak i wyciszenie dzwieku w ustawieniach telefonu!
+    fun canMakeSound(ctx: Context? = appCtx): Boolean {
+        if (RadioCommander.ttsMuted) return false
+        val c = ctx ?: return false
+        return try {
+            val am = c.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return false
+            if (am.ringerMode == AudioManager.RINGER_MODE_SILENT) return false
+            if (am.isStreamMute(AudioManager.STREAM_MUSIC)) return false
+            val musicVol = am.getStreamVolume(AudioManager.STREAM_MUSIC)
+            musicVol > 0
+        } catch (_: Throwable) {
+            !RadioCommander.ttsMuted
+        }
+    }
+
+    // Natychmiast ucina mowe Joi, gdy uzytkownik kliknie wyciszenie
+    fun stopSpeakingNow() {
+        abortSpeechFlag = true
+        runCatching { ttsEngine?.stop() }
+        runCatching {
+            activeTrack?.pause()
+            activeTrack?.flush()
+            activeTrack?.stop()
+        }
+        pendingUtterances.values.forEach { it.complete(false) }
+        pendingUtterances.clear()
+        RadioCommander.setAudioDucked(false)
+        setBusyState(false)
+    }
+
     fun init(context: Context) {
         if (appCtx != null) return
         val ctx = context.applicationContext
         appCtx = ctx
 
-        // Automatycznie czyscimy wszystkie stare foldery modeli z pamieci telefonu (~220 MB wolnego miejsca!)
         scope.launch {
             listOf("vosk_pl_model", "vosk_pl_022", "joi_piper_pl", "joi_piper_pl_v2", "joi_whisper_pl").forEach { dirName ->
                 runCatching { File(ctx.filesDir, dirName).deleteRecursively() }
@@ -80,8 +112,6 @@ object JoiAssistant {
             ttsEngine = TextToSpeech(ctx) { status ->
                 if (status == TextToSpeech.SUCCESS) {
                     configureBestPolishFemaleVoice()
-                } else {
-                    RadioCommander.updateStatus(RadioCommander.channelTitle, "Brak systemowego syntezatora mowy.")
                 }
             }
         }
@@ -90,9 +120,15 @@ object JoiAssistant {
     private fun configureBestPolishFemaleVoice() {
         val tts = ttsEngine ?: return
         runCatching {
+            // Wymuszamy strumien MEDIA, aby TTS nigdy nie omijal wyciszenia glosnosci w ustawieniach systemu!
+            tts.setAudioAttributes(
+                AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_MEDIA)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                    .build()
+            )
             tts.setLanguage(Locale("pl", "PL"))
 
-            // Wybieramy najlepszy kobiecy polski glos neuronowy w telefonie
             val plVoices = tts.voices?.filter { v ->
                 v.locale.language.equals("pl", ignoreCase = true)
             }.orEmpty()
@@ -133,7 +169,7 @@ object JoiAssistant {
             ttsReady = true
             RadioCommander.updateStatus(
                 RadioCommander.channelTitle,
-                "Hologram Joi K-2049 gotowy. Kliknij 🎙️ MÓW."
+                "Terminal K-2049 gotowy. Wydaj polecenie głosowe np. „Włącz Radio 357”."
             )
         }
     }
@@ -144,21 +180,23 @@ object JoiAssistant {
     }
 
     fun speak(text: String, withChime: Boolean = true) {
-        if (RadioCommander.ttsMuted || text.isBlank()) return
+        if (!canMakeSound() || text.isBlank()) return
         scope.launch {
             runCatching { speakBlocking(text, withChime) }
         }
     }
 
     suspend fun speakBlocking(rawText: String, withChime: Boolean = true) {
-        if (RadioCommander.ttsMuted) return
+        val ctx = appCtx ?: return
+        if (!canMakeSound(ctx)) return
         val clean = sanitizeForPolishSpeech(rawText)
         if (clean.isBlank()) return
-        val ctx = appCtx ?: return
         val tts = ttsEngine ?: return
         if (!ttsReady) return
 
         speechMutex.withLock {
+            if (!canMakeSound(ctx)) return@withLock
+            abortSpeechFlag = false
             setBusyState(true)
             RadioCommander.setAudioDucked(true)
             val wavFile = File(ctx.cacheDir, "joi_holo_tts.wav")
@@ -176,17 +214,20 @@ object JoiAssistant {
                     false
                 }
 
+                if (abortSpeechFlag || !canMakeSound(ctx)) return@withLock
+
                 val parsedWav = if (ok && wavFile.exists() && wavFile.length() > 100L) {
                     readWavFileToFloatMono(wavFile)
                 } else null
 
                 if (parsedWav != null && parsedWav.first.isNotEmpty()) {
                     playHolographicPcm(parsedWav.first, parsedWav.second, withChime)
-                } else {
+                } else if (!abortSpeechFlag && canMakeSound(ctx)) {
                     val fallbackId = "joi_direct_${uttCounter.getAndIncrement()}"
                     val fbDef = CompletableDeferred<Boolean>()
                     pendingUtterances.put(fallbackId, fbDef)
-                    val params = Bundle().apply { putFloat(TextToSpeech.Engine.KEY_PARAM_VOLUME, 1.0f) }
+                    val vol = RadioCommander.userGain.coerceIn(0.1f, 1.0f)
+                    val params = Bundle().apply { putFloat(TextToSpeech.Engine.KEY_PARAM_VOLUME, vol) }
                     if (tts.speak(clean, TextToSpeech.QUEUE_FLUSH, params, fallbackId) == TextToSpeech.SUCCESS) {
                         withTimeoutOrNull(5000L) { fbDef.await() }
                     } else {
@@ -203,7 +244,6 @@ object JoiAssistant {
         }
     }
 
-    // Odczytuje naglowek RIFF/WAVE wygenerowany przez synthesizeToFile i zamienia probki 16-bit PCM na FloatArray
     private fun readWavFileToFloatMono(file: File): Pair<FloatArray, Int>? {
         return try {
             val bytes = file.readBytes()
@@ -263,6 +303,7 @@ object JoiAssistant {
     }
 
     private fun playHolographicPcm(samples: FloatArray, sampleRate: Int, withChime: Boolean) {
+        if (!canMakeSound()) return
         val sr = sampleRate.coerceIn(8000, 48000)
         val processed = applyBladeRunnerDsp(samples, sr, withChime)
         val minBuf = AudioTrack.getMinBufferSize(
@@ -291,6 +332,9 @@ object JoiAssistant {
                 .build()
         }.getOrNull() ?: return
 
+        activeTrack = track
+        runCatching { track.setVolume(RadioCommander.userGain.coerceIn(0.08f, 1.0f)) }
+
         val reverb = runCatching {
             PresetReverb(0, track.audioSessionId).apply {
                 preset = PresetReverb.PRESET_SMALLROOM
@@ -301,8 +345,8 @@ object JoiAssistant {
         try {
             track.play()
             var idx = 0
-            val chunk = 2048
-            while (idx < processed.size) {
+            val chunk = 1024
+            while (idx < processed.size && !abortSpeechFlag && canMakeSound()) {
                 val end = (idx + chunk).coerceAtMost(processed.size)
                 track.write(processed, idx, end - idx)
                 idx = end
@@ -311,18 +355,19 @@ object JoiAssistant {
         } catch (e: Throwable) {
             Log.w(TAG, "AudioTrack play error: ${e.message}")
         } finally {
+            activeTrack = null
             runCatching { reverb?.release() }
             runCatching { track.release() }
         }
     }
 
     fun playWakeChimeOnly() {
+        if (!canMakeSound()) return
         val sr = 22050
         val empty = FloatArray(100)
         playHolographicPcm(empty, sr, withChime = true)
     }
 
-    // Procesor dzwieku K-2049: dwutonowy impuls emitera Joi + filtr 170 Hz + krystaliczna projekcja + krotkie odbicie 24 ms
     private fun applyBladeRunnerDsp(raw: FloatArray, sr: Int, withChime: Boolean): ShortArray {
         val chimeLen = if (withChime) (sr * 0.09f).toInt() else 0
         val out = ShortArray(chimeLen + raw.size)
@@ -378,7 +423,7 @@ object JoiAssistant {
                     return@launch
                 }
                 onTranscript?.invoke(spoken)
-                executeLocalNlu(spoken)
+                executeLocalNlu(spoken, allowVoiceReply = true)
             } catch (e: Throwable) {
                 Log.e(TAG, "Interactive listen error: ${e.message}")
             } finally {
@@ -401,7 +446,7 @@ object JoiAssistant {
                 val norm = normalizePl(spoken)
                 val wakes = listOf("joi", "dzoj", "joy", "majster", "majstrze", "wlacz", "pusc", "glosn", "ciszej", "pauza", "stop", "nastepn")
                 if (wakes.any { norm.contains(it) } || Catalog.radios.any { r -> r.keywords.any { norm.contains(it) } } || Catalog.podcasts.any { p -> p.keywords.any { norm.contains(it) } }) {
-                    executeLocalNlu(spoken)
+                    executeLocalNlu(spoken, allowVoiceReply = true)
                 }
             }
         } catch (_: Throwable) {
@@ -411,7 +456,6 @@ object JoiAssistant {
         }
     }
 
-    // Zachowane dla zgodnosci sygnatur
     suspend fun handleStandbyBurstPcm(ctx: Context, pcm: ShortArray) {
         triggerStandbyWakeSession(ctx)
     }
@@ -464,250 +508,4 @@ object JoiAssistant {
                     override fun onEvent(eventType: Int, params: Bundle?) {}
                 })
 
-                val recIntent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
-                    putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-                    putExtra(RecognizerIntent.EXTRA_LANGUAGE, "pl-PL")
-                    putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
-                    putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 3)
-                }
-                sr.startListening(recIntent)
-            }.onFailure {
-                if (!resultDef.isCompleted) resultDef.complete("")
-            }
-        }
-
-        val recognized = withTimeoutOrNull(6500L) { resultDef.await() }.orEmpty()
-
-        withContext(Dispatchers.Main) {
-            runCatching {
-                activeRecognizer?.cancel()
-                activeRecognizer?.destroy()
-                activeRecognizer = null
-            }
-        }
-        return recognized
-    }
-
-    fun handleTypedCommand(ctx: Context, text: String) {
-        val clean = text.trim()
-        if (clean.isBlank() || isBusyListeningOrSpeaking) return
-        scope.launch {
-            setBusyState(true)
-            try {
-                executeLocalNlu(clean)
-            } catch (e: Throwable) {
-                Log.e(TAG, "Typed command error: ${e.message}")
-            } finally {
-                setBusyState(false)
-            }
-        }
-    }
-
-    private suspend fun executeLocalNlu(userText: String) {
-        val decision = analyzePolishIntentOffline(userText)
-        RadioCommander.applyJoiDecision(decision)
-        if (decision.reply.isNotBlank()) {
-            RadioCommander.updateStatus(RadioCommander.channelTitle, "Joi: ${decision.reply}")
-            delay(150L)
-            speakBlocking(decision.reply, withChime = true)
-        }
-    }
-
-    private fun analyzePolishIntentOffline(rawText: String): JoiDecision {
-        val rawNorm = normalizePl(rawText)
-        val cmd = listOf("hej joi", "halo joi", "joi", "dzoj", "joy", "majster", "majstrze", "prosze")
-            .fold(rawNorm) { acc, w -> acc.replace(w, " ") }
-            .replace(Regex("\\s+"), " ")
-            .trim()
-
-        extractPolishVolumePercent(rawText, cmd)?.let { pct ->
-            return JoiDecision(
-                action = "volume_set",
-                target = "",
-                volume = pct,
-                reply = "Ustawiam wzmocnienie Spinnera na ${numberToPolishWords(pct)} procent."
-            )
-        }
-
-        if (cmd.contains("glosniej") || cmd.contains("podglos") || cmd.contains("mocniej") || cmd.contains("daj czadu")) {
-            val targetPct = ((RadioCommander.userGain * 100f).roundToInt() + 20).coerceAtMost(100)
-            return JoiDecision("volume_up", "", targetPct, "Podnoszę moc sygnału do ${numberToPolishWords(targetPct)} procent.")
-        }
-        if (cmd.contains("ciszej") || cmd.contains("scisz") || cmd.contains("przycisz") || cmd.contains("delikatniej")) {
-            val targetPct = ((RadioCommander.userGain * 100f).roundToInt() - 20).coerceAtLeast(10)
-            return JoiDecision("volume_down", "", targetPct, "Ściszam kanał do ${numberToPolishWords(targetPct)} procent.")
-        }
-
-        if (cmd.contains("pauza") || cmd.contains("zatrzymaj") || cmd == "stop" || cmd.contains("wylacz granie") || cmd.contains("cisza")) {
-            return JoiDecision("pause", "", -1, "Wstrzymuję transmisję. Czekam na Twój znak.")
-        }
-        if (cmd == "graj" || cmd.contains("wznow") || cmd == "start" || cmd.contains("kontynuuj") || cmd.contains("jedziemy")) {
-            return JoiDecision("resume", "", -1, "Wznawiam odbiór na częstotliwości Spinnera.")
-        }
-        if (cmd.contains("przewin") || cmd.contains("do przodu") || cmd.contains("pomin")) {
-            return JoiDecision("seek_forward", "", -1, "Przeskakuję o minutę do przodu.")
-        }
-        if (cmd.contains("cofnij") || cmd.contains("do tylu") || cmd.contains("powtorz")) {
-            return JoiDecision("seek_backward", "", -1, "Cofam nagranie o trzydzieści sekund.")
-        }
-
-        if ((cmd.contains("nastepn") || cmd.contains("kolejn") || cmd.contains("inny")) && cmd.contains("podcast")) {
-            return JoiDecision("next_podcast", "", -1, "Przełączam na kolejny kanał w archiwum Wallace.")
-        }
-        if (cmd.contains("nastepn") || cmd.contains("kolejn") || cmd.contains("zmien stacje") || cmd.contains("zmien kanal")) {
-            return JoiDecision("next_station", "", -1, "Przeszukuję pasmo na następną stację.")
-        }
-        if (cmd.contains("poprzedn") || cmd.contains("wroc do stacji")) {
-            return JoiDecision("prev_station", "", -1, "Wracam na poprzednią częstotliwość.")
-        }
-
-        val topicPodcastMap = listOf(
-            listOf("astro", "kosmos", "gwiazd", "wszechswiat", "czarn") to "Astrofaza",
-            listOf("radio naukowe", "glowack") to "Radio Naukowe",
-            listOf("rozek", "to lubie") to "Nauka. To Lubię",
-            listOf("zagraniczn", "okraszewsk", "ze swiata") to "Dział Zagraniczny",
-            listOf("gorczyk", "przemek") to "Przemek Górczyk",
-            listOf("szewko", "wschod", "geopolityk") to "Szewko • Na Wschód",
-            listOf("cejrowsk", "dziki zachod") to "Wojciech Cejrowski",
-            listOf("wozniak", "sce", "energi") to "SCE TV • Woźniak",
-            listOf("majcher", "cyprian") to "Cyprian Majcher"
-        )
-        for ((keys, podName) in topicPodcastMap) {
-            if (keys.any { cmd.contains(it) }) {
-                return JoiDecision("play_podcast", podName, -1, "Łączę z terminalem Wallace. Uruchamiam $podName.")
-            }
-        }
-        Catalog.podcasts.firstOrNull { p -> p.keywords.any { cmd.contains(it) } }?.let { pod ->
-            return JoiDecision("play_podcast", pod.name, -1, "Pobieram najnowszy odcinek kanału ${pod.name}.")
-        }
-
-        Catalog.radios.firstOrNull { r -> r.keywords.any { cmd.contains(it) } }?.let { rad ->
-            return JoiDecision("play_station", rad.name, -1, "Dostrajam odbiornik do stacji ${rad.name}.")
-        }
-        val extraPolishRadios = listOf(
-            "rmf maxx" to "RMF MAXX",
-            "rmf classic" to "RMF Classic",
-            "rmf" to "RMF FM",
-            "antyradio" to "Antyradio",
-            "anty radio" to "Antyradio",
-            "357" to "Radio 357",
-            "trzysta piecdziesiat" to "Radio 357",
-            "nowy swiat" to "Radio Nowy Świat",
-            "tok fm" to "TOK FM",
-            "jedynk" to "Polskie Radio Jedynka",
-            "trojk" to "Polskie Radio Trójka",
-            "rock radio" to "Rock Radio",
-            "chilli" to "Chillizet",
-            "kampus" to "Radio Kampus"
-        )
-        for ((kw, stationName) in extraPolishRadios) {
-            if (cmd.contains(kw)) {
-                return JoiDecision("play_station", stationName, -1, "Szukam w eterze nadajnika $stationName.")
-            }
-        }
-
-        if (cmd.contains("podcast")) {
-            val q = cmd.replace("wlacz", "").replace("pusc", "").replace("odtworz", "")
-                .replace("podcast", "").trim()
-            if (q.length >= 3) {
-                return JoiDecision("play_podcast", q, -1, "Przeszukuję katalog podcastów dla hasła $q.")
-            }
-        }
-        if (cmd.startsWith("wlacz ") || cmd.startsWith("pusc ") || cmd.startsWith("nastaw ")) {
-            val q = cmd.replaceFirst(Regex("^(wlacz|pusc|nastaw)\\s+(radio|stacje)?\\s*"), "").trim()
-            if (q.length >= 3) {
-                return JoiDecision("play_station", q, -1, "Skanuję częstotliwości online dla stacji $q.")
-            }
-        }
-
-        if (cmd.contains("godzin") || cmd.contains("ktora jest") || cmd.contains("jaki czas")) {
-            val cal = Calendar.getInstance()
-            val h = cal.get(Calendar.HOUR_OF_DAY)
-            val m = cal.get(Calendar.MINUTE)
-            val mood = if (h >= 21 || h < 5) "Nocna zmiana trwa spokojnie." else "Wszystkie systemy pokładowe w normie."
-            val minWords = if (m == 0) "równo" else numberToPolishWords(m)
-            return JoiDecision("chat", "", -1, "Jest godzina ${numberToPolishWords(h)} $minWords. $mood")
-        }
-
-        if (cmd.contains("co gra") || cmd.contains("co teraz") || cmd.contains("jaka stacja") || cmd.contains("czego slucham")) {
-            return JoiDecision("chat", "", -1, "Aktualnie odbieramy kanał ${RadioCommander.channelTitle}.")
-        }
-
-        if (cmd.contains("kim jestes") || cmd.contains("przedstaw sie")) {
-            return JoiDecision(
-                "chat", "", -1,
-                "Jestem Joi, Twoją holograficzną asystentką pokładową. Wszystkie systemy działają stabilnie."
-            )
-        }
-
-        if (cmd.contains("dziek") || cmd.contains("super") || cmd.contains("brawo")) {
-            return JoiDecision("chat", "", -1, "Cała przyjemność po mojej stronie. Zawsze jestem na nasłuchu.")
-        }
-
-        val bladeRunnerReplies = listOf(
-            "Słyszę Cię wyraźnie. Powiedz nazwę stacji, podcastu albo poziom głośności.",
-            "Systemy Spinnera czekają na rozkaz. Co mam dla Ciebie włączyć?",
-            "Jestem tuż obok. Możesz poprosić o zmianę stacji, podcast o kosmosie albo ściszenie muzyki."
-        )
-        return JoiDecision("chat", "", -1, bladeRunnerReplies.get(Random.nextInt(bladeRunnerReplies.size)))
-    }
-
-    private fun extractPolishVolumePercent(rawText: String, normCmd: String): Int? {
-        Regex("(\\d{1,3})\\s*(procent|%)?").find(rawText.lowercase(Locale.ROOT))?.let { m ->
-            val n = m.groupValues.elementAtOrNull(1)?.toIntOrNull()
-            if (n != null && n in 5..100 && (normCmd.contains("glosn") || normCmd.contains("wzmocn") || normCmd.contains("procent") || rawText.contains("%") || normCmd.startsWith("na ") || normCmd.startsWith("daj "))) {
-                return n
-            }
-        }
-        if (normCmd.contains("maks") || normCmd.contains("pelna moc") || normCmd.contains("sto procent")) return 100
-        if (normCmd.contains("polow") || normCmd.contains("piecdziesiat")) return 50
-        if (normCmd.contains("dziesiec procent") || normCmd.contains("minimum")) return 10
-        if (normCmd.contains("dwadziescia")) return 20
-        if (normCmd.contains("trzydziesci")) return 30
-        if (normCmd.contains("czterdziesci")) return 40
-        if (normCmd.contains("szescdziesiat")) return 60
-        if (normCmd.contains("siedemdziesiat")) return 70
-        if (normCmd.contains("osiemdziesiat")) return 80
-        if (normCmd.contains("dziewiecdziesiat")) return 90
-        return null
-    }
-
-    private fun numberToPolishWords(n: Int): String {
-        val units = listOf("zero", "jeden", "dwa", "trzy", "cztery", "pięć", "sześć", "siedem", "osiem", "dziewięć")
-        val teens = listOf("dziesięć", "jedenaście", "dwanaście", "trzynaście", "czternaście", "piętnaście", "szesnaście", "siedemnaście", "osiemnaście", "dziewiętnaście")
-        val tens = listOf("", "dziesięć", "dwadzieścia", "trzydzieści", "czterdzieści", "pięćdziesiąt", "sześćdziesiąt", "siedemdziesiąt", "osiemdziesiąt", "dziewięćdziesiąt")
-        return when {
-            n == 100 -> "sto"
-            n in 0..9 -> units.get(n)
-            n in 10..19 -> teens.get(n - 10)
-            n in 20..99 -> {
-                val t = tens.get(n / 10)
-                val u = n % 10
-                if (u == 0) t else "$t ${units.get(u)}"
-            }
-            else -> n.toString()
-        }
-    }
-
-    fun normalizePl(text: String): String = text.lowercase(Locale("pl", "PL"))
-        .replace('ą', 'a').replace('ć', 'c').replace('ę', 'e')
-        .replace('ł', 'l').replace('ń', 'n').replace('ó', 'o')
-        .replace('ś', 's').replace('ź', 'z').replace('ż', 'z')
-        .replace(Regex("[^a-z0-9 ]"), " ")
-        .replace(Regex("\\s+"), " ")
-        .trim()
-
-    private fun sanitizeForPolishSpeech(text: String): String {
-        return text
-            .replace("RMF FM", "er em ef ef em", ignoreCase = true)
-            .replace("RMF", "er em ef", ignoreCase = true)
-            .replace("VOX FM", "woks ef em", ignoreCase = true)
-            .replace("Radio ZET", "radio zet", ignoreCase = true)
-            .replace("357", "trzysta pięćdziesiąt siedem")
-            .replace("K-2049", "ka dwa tysiące czterdzieści dziewięć", ignoreCase = true)
-            .replace("%", " procent")
-            .replace("•", " ")
-            .replace(Regex("\\s+"), " ")
-            .trim()
-    }
-}
+                val recIntent = Intent(Recogniz
