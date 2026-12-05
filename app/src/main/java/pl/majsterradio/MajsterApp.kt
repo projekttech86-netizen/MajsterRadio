@@ -7,7 +7,12 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.res.ColorStateList
+import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.LinearGradient
+import android.graphics.Paint
+import android.graphics.RadialGradient
+import android.graphics.Shader
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.RippleDrawable
@@ -29,6 +34,7 @@ import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
+import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
@@ -42,6 +48,200 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import java.util.Locale
 import kotlin.math.roundToInt
+import kotlin.random.Random
+
+// Warstwa 0: Animowany padajacy deszcz Blade Runner 2049 + krople bokeh na szybie Spinnera
+class BladeRunnerRainBackdropView(context: Context) : View(context) {
+    private val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val rainPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeCap = Paint.Cap.ROUND
+    }
+    private val bokehPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+    }
+
+    private val dropCount = 58
+    private val dropX = FloatArray(dropCount)
+    private val dropY = FloatArray(dropCount)
+    private val dropSpeed = FloatArray(dropCount)
+    private val dropLen = FloatArray(dropCount)
+    private val dropAlpha = IntArray(dropCount)
+    private val dropAmber = BooleanArray(dropCount)
+
+    private val bokehCount = 16
+    private val bokehX = FloatArray(bokehCount)
+    private val bokehY = FloatArray(bokehCount)
+    private val bokehR = FloatArray(bokehCount)
+    private val bokehSpeed = FloatArray(bokehCount)
+    private val bokehAmber = BooleanArray(bokehCount)
+
+    private var initialized = false
+    private var lastW = 0
+    private var lastH = 0
+    private var bgShader: Shader? = null
+    private var topGlowShader: Shader? = null
+
+    private fun initParticles(w: Int, h: Int) {
+        val rnd = Random(2049)
+        val d = resources.displayMetrics.density
+        for (i in 0 until dropCount) {
+            dropX[i] = rnd.nextFloat() * (w + 120f * d)
+            dropY[i] = rnd.nextFloat() * h
+            dropSpeed[i] = (7.5f + rnd.nextFloat() * 11.5f) * d
+            dropLen[i] = (20f + rnd.nextFloat() * 48f) * d
+            dropAlpha[i] = 45 + rnd.nextInt(95)
+            dropAmber[i] = i % 6 == 0
+        }
+        for (i in 0 until bokehCount) {
+            bokehX[i] = rnd.nextFloat() * w
+            bokehY[i] = rnd.nextFloat() * h
+            bokehR[i] = (4f + rnd.nextFloat() * 11f) * d
+            bokehSpeed[i] = (0.25f + rnd.nextFloat() * 0.65f) * d
+            bokehAmber[i] = i % 2 == 0
+        }
+        initialized = true
+    }
+
+    override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+        super.onSizeChanged(w, h, oldw, oldh)
+        if (w > 0 && h > 0 && (w != lastW || h != lastH)) {
+            lastW = w
+            lastH = h
+            bgShader = LinearGradient(
+                0f, 0f, 0f, h.toFloat(),
+                intArrayOf(
+                    Color.parseColor("#160E07"),
+                    Color.parseColor("#080B10"),
+                    Color.parseColor("#061E26"),
+                    Color.parseColor("#07313B")
+                ),
+                floatArrayOf(0f, 0.36f, 0.74f, 1f),
+                Shader.TileMode.CLAMP
+            )
+            topGlowShader = RadialGradient(
+                w * 0.22f, h * 0.14f, w * 0.75f,
+                Color.argb(52, 255, 125, 0),
+                Color.TRANSPARENT,
+                Shader.TileMode.CLAMP
+            )
+            initParticles(w, h)
+        }
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        val w = width
+        val h = height
+        if (w <= 0 || h <= 0) return
+        if (!initialized) initParticles(w, h)
+
+        bgPaint.shader = bgShader
+        canvas.drawRect(0f, 0f, w.toFloat(), h.toFloat(), bgPaint)
+
+        bgPaint.shader = topGlowShader
+        canvas.drawRect(0f, 0f, w.toFloat(), h.toFloat(), bgPaint)
+        bgPaint.shader = null
+
+        val d = resources.displayMetrics.density
+
+        // Rozmyte krople swiatla neonow na szybie (bokeh)
+        for (i in 0 until bokehCount) {
+            bokehPaint.color = if (bokehAmber[i]) {
+                Color.argb(38, 255, 138, 0)
+            } else {
+                Color.argb(34, 0, 220, 235)
+            }
+            canvas.drawCircle(bokehX[i], bokehY[i], bokehR[i], bokehPaint)
+            bokehY[i] += bokehSpeed[i]
+            if (bokehY[i] - bokehR[i] > h) {
+                bokehY[i] = -bokehR[i]
+                bokehX[i] = (bokehX[i] + w * 0.37f) % w
+            }
+        }
+
+        // Ukosne strugi padajacego deszczu
+        for (i in 0 until dropCount) {
+            val x = dropX[i]
+            val y = dropY[i]
+            val len = dropLen[i]
+            val dx = -len * 0.21f
+            rainPaint.strokeWidth = if (i % 4 == 0) 1.6f * d else 1.0f * d
+            rainPaint.color = if (dropAmber[i]) {
+                Color.argb(dropAlpha[i], 255, 148, 20)
+            } else {
+                Color.argb(dropAlpha[i], 0, 220, 235)
+            }
+            canvas.drawLine(x, y, x + dx, y + len, rainPaint)
+
+            dropY[i] = y + dropSpeed[i]
+            dropX[i] = x - dropSpeed[i] * 0.21f
+            if (dropY[i] > h + len || dropX[i] < -60f * d) {
+                dropY[i] = -len - (i * 7 % 90)
+                dropX[i] = ((x + w * 0.63f + 160f * d) % (w + 140f * d))
+            }
+        }
+
+        postInvalidateOnAnimation()
+    }
+}
+
+// Warstwa NA SAMYM WIERZCHU: Poziome linie kineskopowe CRT ze starych monitorow Blade Runnera!
+// Nie przechwytuje dotyku — rysuje prazki CRT na kartach, kafelkach stacji, fali i suwaku GAIN.
+class BladeRunnerCrtOverlayView(context: Context) : View(context) {
+    private val linePaint = Paint()
+    private val beamPaint = Paint()
+    private val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+    }
+    private var scanBeamY = 0f
+
+    init {
+        isClickable = false
+        isFocusable = false
+        importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        val w = width.toFloat()
+        val h = height.toFloat()
+        if (w <= 0f || h <= 0f) return
+
+        val d = resources.displayMetrics.density
+        val step = (3.0f * d).coerceAtLeast(5f)
+        val darkThickness = (1.15f * d).coerceAtLeast(1.5f)
+
+        // Poziome linie kineskopowe CRT na calej wysokosci ekranu
+        linePaint.color = Color.argb(58, 0, 0, 0)
+        var y = 0f
+        while (y < h) {
+            canvas.drawRect(0f, y, w, y + darkThickness, linePaint)
+            y += step
+        }
+
+        // Subtelny, powoli przesuwajacy sie pasek odswiezania monitora CRT Spinnera
+        val beamHeight = 36f * d
+        beamPaint.shader = LinearGradient(
+            0f, scanBeamY - beamHeight, 0f, scanBeamY,
+            intArrayOf(Color.TRANSPARENT, Color.argb(14, 0, 220, 235), Color.TRANSPARENT),
+            floatArrayOf(0f, 0.5f, 1f),
+            Shader.TileMode.CLAMP
+        )
+        canvas.drawRect(0f, scanBeamY - beamHeight, w, scanBeamY, beamPaint)
+        beamPaint.shader = null
+
+        scanBeamY += 1.4f * d
+        if (scanBeamY - beamHeight > h) {
+            scanBeamY = 0f
+        }
+
+        // Delikatna winieta krawedzi kineskopu
+        borderPaint.strokeWidth = 3f * d
+        borderPaint.color = Color.argb(42, 255, 138, 0)
+        canvas.drawRect(1.5f * d, 1.5f * d, w - 1.5f * d, h - 1.5f * d, borderPaint)
+
+        postInvalidateOnAnimation()
+    }
+}
 
 @SuppressLint("ClickableViewAccessibility")
 class MainActivity : AppCompatActivity() {
@@ -88,7 +288,7 @@ class MainActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window.statusBarColor = Color.parseColor("#08090C")
-        window.navigationBarColor = Color.parseColor("#0A0C10")
+        window.navigationBarColor = Color.parseColor("#080A0E")
 
         RadioCommander.init(this)
         buildSpinner2049Screen()
@@ -104,7 +304,6 @@ class MainActivity : AppCompatActivity() {
             }
         })
 
-        // Zawsze bezpieczne odswiezanie na watku UI!
         RadioCommander.onStateChanged = { runOnUiThread { refreshSpinnerUi() } }
         RadioCommander.onProgressTick = { posMs, durMs -> runOnUiThread { updateLiveProgressUi(posMs, durMs) } }
 
@@ -149,8 +348,10 @@ class MainActivity : AppCompatActivity() {
 
     private fun buildSpinner2049Screen() {
         val rootFrame = FrameLayout(this).apply { setBackgroundColor(Color.parseColor("#08090C")) }
+
+        // 1. Tlo z animowanym padajacym deszczem i poswiata Los Angeles 2049
         rootFrame.addView(
-            K2049BackdropView(this),
+            BladeRunnerRainBackdropView(this),
             FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT)
         )
 
@@ -159,10 +360,12 @@ class MainActivity : AppCompatActivity() {
             layoutParams = FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT)
         }
 
+        // Naglowek identyczny jak na wizualizacji: K-2049 // AUDIO + SPINNER
         topBarContainer = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             setPadding(dp(14), dp(12), dp(14), dp(10))
+            setBackgroundColor(Color.parseColor("#88090C10"))
         }
 
         val leftBrandCol = LinearLayout(this).apply {
@@ -170,34 +373,67 @@ class MainActivity : AppCompatActivity() {
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
         }
 
-        val titleLine = LinearLayout(this).apply {
+        val brandRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
-        titleLine.addView(View(this).apply {
+        brandRow.addView(View(this).apply {
             background = roundedPanel("#FF9E00", "#FF6D00", "#FFB74D", radiusDp = 8)
-            layoutParams = LinearLayout.LayoutParams(dp(6), dp(14)).apply { setMargins(0, 0, dp(7), 0) }
+            layoutParams = LinearLayout.LayoutParams(dp(6), dp(26)).apply { setMargins(0, 0, dp(8), 0) }
         })
-        titleLine.addView(TextView(this).apply {
-            text = "K-2049 // SPINNER"
+
+        val brandTitlesCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+        val titleLine1 = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        titleLine1.addView(TextView(this).apply {
+            text = "K-2049 "
             setTextColor(Color.WHITE)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 16.5f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15.5f)
             typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
             isSingleLine = true
-            ellipsize = TextUtils.TruncateAt.END
             letterSpacing = 0.04f
         })
-        leftBrandCol.addView(titleLine)
+        titleLine1.addView(TextView(this).apply {
+            text = "// "
+            setTextColor(Color.parseColor("#FF7A00"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15.5f)
+            typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+            isSingleLine = true
+        })
+        titleLine1.addView(TextView(this).apply {
+            text = "AUDIO"
+            setTextColor(Color.WHITE)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15.5f)
+            typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+            isSingleLine = true
+            letterSpacing = 0.04f
+        })
+        brandTitlesCol.addView(titleLine1)
+
+        brandTitlesCol.addView(TextView(this).apply {
+            text = "SPINNER"
+            setTextColor(Color.WHITE)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+            typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+            isSingleLine = true
+            letterSpacing = 0.08f
+        })
+        brandRow.addView(brandTitlesCol)
+        leftBrandCol.addView(brandRow)
 
         headerFreqText = TextView(this).apply {
-            text = "JOI OFFLINE • 98.4 MHZ"
+            text = "OFF-WORLD LINK // LIVE  •  98.4 MHZ"
             setTextColor(Color.parseColor("#00DCEB"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.5f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 9f)
             typeface = Typeface.MONOSPACE
             isSingleLine = true
             ellipsize = TextUtils.TruncateAt.END
             letterSpacing = 0.08f
-            setPadding(dp(2), dp(3), dp(4), 0)
+            setPadding(dp(2), dp(4), dp(4), 0)
         }
         leftBrandCol.addView(headerFreqText)
         topBarContainer.addView(leftBrandCol)
@@ -206,10 +442,16 @@ class MainActivity : AppCompatActivity() {
             text = "🔊"
             gravity = Gravity.CENTER
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
-            background = ripplePanel("#151920", "#0E1117", "#66FF8A00", radiusDp = 14)
-            layoutParams = LinearLayout.LayoutParams(dp(38), dp(42)).apply { setMargins(dp(4), 0, dp(8), 0) }
+            background = ripplePanel("#CC151920", "#CC0E1117", "#77FF8A00", radiusDp = 14)
+            layoutParams = LinearLayout.LayoutParams(dp(38), dp(44)).apply { setMargins(dp(4), 0, dp(8), 0) }
             setOnClickListener {
-                RadioCommander.ttsMuted = !RadioCommander.ttsMuted
+                val nextMuted = !RadioCommander.ttsMuted
+                RadioCommander.setVoiceMuted(nextMuted)
+                Toast.makeText(
+                    this@MainActivity,
+                    if (nextMuted) "Głos Joi wyciszony (🔇)" else "Głos Joi aktywny (🔊)",
+                    Toast.LENGTH_SHORT
+                ).show()
                 refreshSpinnerUi()
             }
         }
@@ -219,7 +461,7 @@ class MainActivity : AppCompatActivity() {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             setPadding(dp(10), dp(7), dp(9), dp(7))
-            background = ripplePanel("#15181F", "#0D1015", "#77B85D00", radiusDp = 14)
+            background = ripplePanel("#CC15181F", "#CC0D1015", "#77B85D00", radiusDp = 14)
             setOnClickListener { toggleBackgroundGuard() }
         }
         val noirTextCol = LinearLayout(this).apply {
@@ -227,1019 +469,13 @@ class MainActivity : AppCompatActivity() {
             setPadding(0, 0, dp(7), 0)
         }
         noirTextCol.addView(TextView(this).apply {
-            text = "TRYB BUDOWA\n/ JOI TŁO"
+            text = "TRYB NOIR\n/ JOI TŁO"
             setTextColor(Color.WHITE)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 9f)
             typeface = Typeface.create("sans-serif-black", Typeface.BOLD)
             letterSpacing = 0.04f
         })
         noirStatusSub = TextView(this).apply {
-            text = "WYŁ. • ZGAŚ EKRAN"
-            setTextColor(Color.parseColor("#8A99AD"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 8f)
-            typeface = Typeface.MONOSPACE
-            setPadding(0, dp(2), 0, 0)
-        }
-        noirTextCol.addView(noirStatusSub)
-        noirBox.addView(noirTextCol)
-
-        noirSwitchView = NoirSwitchPillView(this).apply {
-            layoutParams = LinearLayout.LayoutParams(dp(36), dp(22))
-        }
-        noirBox.addView(noirSwitchView)
-        topBarContainer.addView(noirBox)
-
-        screenVertical.addView(topBarContainer)
-        screenVertical.addView(View(this).apply {
-            setBackgroundColor(Color.parseColor("#1D242E"))
-            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(1))
-        })
-
-        val middleFrame = FrameLayout(this).apply {
-            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f)
-        }
-
-        mainContentScroll = ScrollView(this).apply { isFillViewport = true }
-        mainDeckContainer = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(14), dp(14), dp(14), dp(20))
-        }
-
-        terminalSectionWrap = buildVoightKampffCard()
-        mainDeckContainer.addView(terminalSectionWrap)
-
-        continueSectionWrap = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        mainDeckContainer.addView(continueSectionWrap)
-
-        radiosSectionWrap = buildRadiosGridSection()
-        mainDeckContainer.addView(radiosSectionWrap)
-
-        podcastsSectionWrap = buildPodcastsGridSection()
-        mainDeckContainer.addView(podcastsSectionWrap)
-
-        mainContentScroll.addView(mainDeckContainer)
-        middleFrame.addView(mainContentScroll)
-
-        channelOverlayHost = FrameLayout(this).apply {
-            visibility = View.GONE
-            layoutParams = FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT)
-        }
-        middleFrame.addView(channelOverlayHost)
-
-        screenVertical.addView(middleFrame)
-
-        bottomDockContainer = buildBottomDock()
-        screenVertical.addView(bottomDockContainer)
-
-        rootFrame.addView(screenVertical)
-
-        // Odsuniecie od paska stanu u gory i systemowych przyciskow Androida na dole!
-        ViewCompat.setOnApplyWindowInsetsListener(rootFrame) { _, insets ->
-            val sysBars = insets.getInsets(WindowInsetsCompat.Type.systemBars())
-            topBarContainer.setPadding(dp(14), sysBars.top + dp(10), dp(14), dp(10))
-            bottomDockContainer.setPadding(dp(14), dp(8), dp(14), sysBars.bottom + dp(12))
-            insets
-        }
-
-        setContentView(rootFrame)
-    }
-
-    private fun buildVoightKampffCard(): LinearLayout = LinearLayout(this).apply {
-        orientation = LinearLayout.VERTICAL
-        setPadding(dp(16), dp(15), dp(16), dp(16))
-        background = roundedPanel("#14171E", "#0D1016", "#55B85D00", radiusDp = 18, strokeDp = 1.2f)
-        layoutParams = LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT,
-            LinearLayout.LayoutParams.WRAP_CONTENT
-        ).apply { setMargins(0, 0, 0, dp(16)) }
-
-        val topHeader = LinearLayout(context).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-        }
-        topHeader.addView(TextView(context).apply {
-            text = "VOIGHT-KAMPFF // JOI 100% OFFLINE"
-            setTextColor(Color.parseColor("#FF8A00"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
-            typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
-            letterSpacing = 0.08f
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-        })
-        vkStateLabel = TextView(context).apply {
-            text = "STANDBY"
-            setTextColor(Color.parseColor("#788596"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
-            typeface = Typeface.MONOSPACE
-            letterSpacing = 0.08f
-        }
-        topHeader.addView(vkStateLabel)
-        addView(topHeader)
-
-        waveView = VoightKampffWaveView(context).apply {
-            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(88)).apply {
-                setMargins(0, dp(12), 0, dp(12))
-            }
-            setOnClickListener { startQuickVoiceCommand() }
-        }
-        addView(waveView)
-
-        terminalPromptText = TextView(context).apply {
-            text = "Joi Offline gotowa. Powiedz np. „Włącz Radio Eska”, „Coś o kosmosie” lub „Głośność na osiemdziesiąt procent”."
-            setTextColor(Color.parseColor("#E2E8F0"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
-            setLineSpacing(0f, 1.18f)
-            maxLines = 2
-            ellipsize = TextUtils.TruncateAt.END
-            setPadding(0, 0, 0, dp(14))
-        }
-        addView(terminalPromptText)
-
-        val inputRow = LinearLayout(context).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-        }
-
-        val mowBtn = TextView(context).apply {
-            text = "🎙️ MÓW"
-            gravity = Gravity.CENTER
-            setTextColor(Color.parseColor("#FF8A00"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
-            typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
-            letterSpacing = 0.08f
-            setPadding(dp(16), dp(12), dp(16), dp(12))
-            background = ripplePanel("#29180B", "#1A1008", "#CCFF8A00", radiusDp = 12, strokeDp = 1.3f)
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { setMargins(0, 0, dp(10), 0) }
-            setOnClickListener { startQuickVoiceCommand() }
-        }
-        inputRow.addView(mowBtn)
-
-        commandEdit = EditText(context).apply {
-            hint = "„Napisz do Joi: stacja, podcast, głośność...”"
-            setHintTextColor(Color.parseColor("#94A3B8"))
-            setTextColor(Color.WHITE)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
-            isSingleLine = true
-            imeOptions = EditorInfo.IME_ACTION_SEND
-            setPadding(dp(14), dp(11), dp(12), dp(11))
-            background = roundedPanel("#0A0D12", "#080A0E", "#77CBD5E1", radiusDp = 12, strokeDp = 1.0f)
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-            setOnEditorActionListener { v, actionId, event ->
-                if (actionId == EditorInfo.IME_ACTION_SEND || actionId == EditorInfo.IME_ACTION_DONE ||
-                    (event != null && event.keyCode == KeyEvent.KEYCODE_ENTER && event.action == KeyEvent.ACTION_DOWN)
-                ) {
-                    val typed = v.text.toString().trim()
-                    if (typed.isNotBlank()) {
-                        val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
-                        imm.hideSoftInputFromWindow(v.windowToken, 0)
-                        JoiAssistant.handleTypedCommand(this@MainActivity, typed)
-                    }
-                    true
-                } else false
-            }
-        }
-        inputRow.addView(commandEdit)
-        addView(inputRow)
-    }
-
-    private fun buildRadiosGridSection(): LinearLayout = LinearLayout(this).apply {
-        orientation = LinearLayout.VERTICAL
-        addView(makeSpinnerSectionTitle("WSZYSTKIE STACJE FM // POLSKA"))
-
-        Catalog.radios.chunked(2).forEach { pair ->
-            val row = LinearLayout(context).apply {
-                orientation = LinearLayout.HORIZONTAL
-                weightSum = 2f
-            }
-            pair.forEachIndexed { idx, radio ->
-                val id = "R:${radio.name}"
-                val card = makeMediaCard(
-                    badgeView = BrandBadgeView(
-                        context, radio.badgeStyle, radio.code, "FM",
-                        radio.badgeBgHex, radio.badgeBgHex, radio.badgeFgHex
-                    ),
-                    title = radio.name,
-                    sub = radio.subtitle,
-                    subColorHex = radio.subtitleHex,
-                    isLeft = idx == 0,
-                    fullWidth = pair.size == 1
-                ) { v ->
-                    animateCardPress(v)
-                    RadioCommander.playRadioPreset(radio)
-                }
-                cardMap[id] = card
-                row.addView(card)
-            }
-            addView(row)
-        }
-    }
-
-    private fun buildPodcastsGridSection(): LinearLayout = LinearLayout(this).apply {
-        orientation = LinearLayout.VERTICAL
-        setPadding(0, dp(8), 0, 0)
-        addView(makeSpinnerSectionTitle("PODCASTY // KOSMOS, NAUKA & ŚWIAT"))
-
-        Catalog.podcasts.chunked(2).forEach { pair ->
-            val row = LinearLayout(context).apply {
-                orientation = LinearLayout.HORIZONTAL
-                weightSum = 2f
-            }
-            pair.forEachIndexed { idx, pod ->
-                val id = "P:${pod.name}"
-                val card = makeMediaCard(
-                    badgeView = BrandBadgeView(
-                        context, "BOX", pod.topLine, pod.botLine,
-                        pod.badgeBgStart, pod.badgeBgEnd, pod.accentHex
-                    ),
-                    title = pod.name,
-                    sub = pod.subtitle,
-                    subColorHex = pod.accentHex,
-                    isLeft = idx == 0,
-                    fullWidth = pair.size == 1
-                ) { v ->
-                    animateCardPress(v)
-                    openPodcastChannelAnimated(pod)
-                }
-                cardMap[id] = card
-                row.addView(card)
-            }
-            addView(row)
-        }
-    }
-
-    private fun rebuildContinueListeningSection() {
-        continueSectionWrap.removeAllViews()
-        val history = PodcastHistoryStore.getAll(this).take(3)
-        if (history.isEmpty() || activeBottomTab == 1) {
-            continueSectionWrap.visibility = View.GONE
-            return
-        }
-        continueSectionWrap.visibility = View.VISIBLE
-        continueSectionWrap.addView(makeSpinnerSectionTitle("OSTATNIO SŁUCHANE // DOKOŃCZ ODCINEK"))
-
-        history.forEach { saved ->
-            val pct = if (saved.durationMs > 0L) {
-                ((saved.positionMs.toDouble() / saved.durationMs.toDouble()) * 100.0).roundToInt().coerceIn(2, 100)
-            } else 18
-            val minPos = (saved.positionMs / 60000L).coerceAtLeast(1L)
-            val minDur = if (saved.durationMs > 0L) " / ${saved.durationMs / 60000L} MIN" else ""
-
-            val card = LinearLayout(this).apply {
-                orientation = LinearLayout.VERTICAL
-                setPadding(dp(14), dp(12), dp(14), dp(12))
-                background = ripplePanel("#141922", "#0D1118", "#55FF8A00", radiusDp = 16)
-                layoutParams = LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.MATCH_PARENT,
-                    LinearLayout.LayoutParams.WRAP_CONTENT
-                ).apply { setMargins(0, dp(4), 0, dp(6)) }
-                setOnClickListener {
-                    animateCardPress(this)
-                    RadioCommander.resumeSavedPodcast(saved)
-                }
-            }
-
-            val topRow = LinearLayout(this).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-            }
-            topRow.addView(TextView(this).apply {
-                text = "▶ WZNÓW • ${saved.podcastName.uppercase(Locale("pl", "PL"))}"
-                setTextColor(Color.parseColor(saved.accentHex))
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
-                typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
-                letterSpacing = 0.08f
-                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-            })
-            topRow.addView(TextView(this).apply {
-                text = "${minPos} MIN$minDur ($pct%)"
-                setTextColor(Color.parseColor("#FF8A00"))
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
-                typeface = Typeface.MONOSPACE
-            })
-            card.addView(topRow)
-
-            card.addView(TextView(this).apply {
-                text = saved.episodeTitle
-                setTextColor(Color.WHITE)
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
-                typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
-                maxLines = 1
-                ellipsize = TextUtils.TruncateAt.END
-                setPadding(0, dp(4), 0, dp(8))
-            })
-
-            val barTrack = FrameLayout(this).apply {
-                background = roundedPanel("#202733", "#1A202B", "#00000000", radiusDp = 6)
-                layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(6))
-            }
-            val barFill = View(this).apply {
-                background = roundedPanel("#FF9E00", "#FF6D00", "#00000000", radiusDp = 6)
-                layoutParams = FrameLayout.LayoutParams(0, FrameLayout.LayoutParams.MATCH_PARENT)
-            }
-            barTrack.post {
-                val targetW = (barTrack.width * (pct / 100f)).roundToInt().coerceAtLeast(dp(8))
-                barFill.layoutParams = FrameLayout.LayoutParams(targetW, FrameLayout.LayoutParams.MATCH_PARENT)
-            }
-            barTrack.addView(barFill)
-            card.addView(barTrack)
-            continueSectionWrap.addView(card)
-        }
-    }
-
-    private fun makeSpinnerSectionTitle(title: String): LinearLayout = LinearLayout(this).apply {
-        orientation = LinearLayout.HORIZONTAL
-        gravity = Gravity.CENTER_VERTICAL
-        setPadding(dp(2), dp(6), dp(4), dp(8))
-
-        addView(TextView(context).apply {
-            text = title
-            setTextColor(Color.parseColor("#94A3B8"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
-            typeface = Typeface.MONOSPACE
-            letterSpacing = 0.16f
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-        })
-        addView(View(context).apply {
-            background = roundedPanel("#B85D00", "#804000", "#00000000", radiusDp = 6)
-            layoutParams = LinearLayout.LayoutParams(dp(7), dp(7))
-        })
-    }
-
-    private fun makeMediaCard(
-        badgeView: View,
-        title: String,
-        sub: String,
-        subColorHex: String,
-        isLeft: Boolean,
-        fullWidth: Boolean,
-        onClick: (View) -> Unit
-    ): LinearLayout = LinearLayout(this).apply {
-        orientation = LinearLayout.HORIZONTAL
-        gravity = Gravity.CENTER_VERTICAL
-        setPadding(dp(11), dp(11), dp(11), dp(11))
-        background = ripplePanel("#131820", "#0E1218", "#26303D", radiusDp = 18, strokeDp = 1.1f)
-        layoutParams = LinearLayout.LayoutParams(0, dp(80), if (fullWidth) 2f else 1f).apply {
-            val l = if (isLeft || fullWidth) 0 else dp(5)
-            val r = if (!isLeft || fullWidth) 0 else dp(5)
-            setMargins(l, dp(5), r, dp(5))
-        }
-
-        badgeView.layoutParams = LinearLayout.LayoutParams(dp(56), dp(56)).apply { setMargins(0, 0, dp(11), 0) }
-        addView(badgeView)
-
-        val textCol = LinearLayout(context).apply {
-            orientation = LinearLayout.VERTICAL
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-        }
-        textCol.addView(TextView(context).apply {
-            text = title
-            setTextColor(Color.WHITE)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f)
-            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
-            maxLines = 1
-            ellipsize = TextUtils.TruncateAt.END
-        })
-        textCol.addView(TextView(context).apply {
-            text = sub
-            setTextColor(Color.parseColor(subColorHex))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.5f)
-            typeface = Typeface.MONOSPACE
-            letterSpacing = 0.05f
-            maxLines = 1
-            ellipsize = TextUtils.TruncateAt.END
-            setPadding(0, dp(4), 0, 0)
-        })
-        addView(textCol)
-        setOnClickListener { onClick(this) }
-    }
-
-    private fun openPodcastChannelAnimated(preset: PodcastPreset) {
-        openChannelPodcast = preset
-        channelOverlayHost.removeAllViews()
-        channelOverlayHost.visibility = View.VISIBLE
-
-        mainContentScroll.animate()
-            .scaleX(0.93f)
-            .scaleY(0.93f)
-            .alpha(0.18f)
-            .setDuration(260)
-            .setInterpolator(DecelerateInterpolator())
-            .start()
-
-        val accent = Color.parseColor(preset.accentHex)
-
-        val sheet = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(16), dp(14), dp(16), dp(16))
-            background = roundedPanel("#121720", "#0A0D13", preset.accentHex, radiusDp = 22, strokeDp = 1.4f)
-            layoutParams = FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT,
-                FrameLayout.LayoutParams.MATCH_PARENT
-            ).apply { setMargins(dp(10), dp(8), dp(10), dp(8)) }
-            translationY = dp(90).toFloat()
-            alpha = 0f
-            scaleX = 0.96f
-            scaleY = 0.96f
-        }
-
-        val topNav = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(0, 0, 0, dp(12))
-        }
-        topNav.addView(TextView(this).apply {
-            text = "← WRÓĆ"
-            setTextColor(Color.WHITE)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-            typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
-            setPadding(dp(14), dp(8), dp(14), dp(8))
-            background = ripplePanel("#1B222E", "#121720", "#455A64", radiusDp = 12)
-            setOnClickListener { closePodcastChannelAnimated() }
-        })
-        topNav.addView(TextView(this).apply {
-            text = "TERMINAL KANAŁU // RSS ARCHIVE"
-            gravity = Gravity.END
-            setTextColor(accent)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
-            typeface = Typeface.MONOSPACE
-            letterSpacing = 0.10f
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-        })
-        sheet.addView(topNav)
-
-        val heroRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(12), dp(12), dp(12), dp(12))
-            background = roundedPanel("#171E2A", "#10151E", "#2E3A4B", radiusDp = 16)
-        }
-        heroRow.addView(
-            BrandBadgeView(this, "BOX", preset.topLine, preset.botLine, preset.badgeBgStart, preset.badgeBgEnd, preset.accentHex).apply {
-                layoutParams = LinearLayout.LayoutParams(dp(64), dp(64)).apply { setMargins(0, 0, dp(14), 0) }
-            }
-        )
-        val heroMeta = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-        }
-        heroMeta.addView(TextView(this).apply {
-            text = preset.name
-            setTextColor(Color.WHITE)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 19f)
-            typeface = Typeface.create("sans-serif-black", Typeface.BOLD)
-        })
-        heroMeta.addView(TextView(this).apply {
-            text = preset.subtitle
-            setTextColor(accent)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
-            typeface = Typeface.MONOSPACE
-            setPadding(0, dp(3), 0, dp(8))
-        })
-        heroMeta.addView(TextView(this).apply {
-            text = "▶ ODTWÓRZ NAJNOWSZY"
-            setTextColor(Color.parseColor("#08090C"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
-            typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
-            setPadding(dp(12), dp(7), dp(12), dp(7))
-            background = ripplePanel(preset.accentHex, preset.accentHex, "#FFFFFF", radiusDp = 10)
-            setOnClickListener { RadioCommander.playPodcastLatest(preset) }
-        })
-        heroRow.addView(heroMeta)
-        sheet.addView(heroRow)
-
-        val scrubBox = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(12), dp(10), dp(12), dp(10))
-            background = roundedPanel("#10141C", "#0B0E14", "#263140", radiusDp = 14)
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { setMargins(0, dp(10), 0, dp(10)) }
-        }
-        val scrubTop = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-        }
-        scrubTop.addView(TextView(this).apply {
-            text = "⏪ -30s"
-            setTextColor(Color.parseColor("#CBD5E1"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
-            typeface = Typeface.MONOSPACE
-            setPadding(dp(10), dp(5), dp(10), dp(5))
-            background = ripplePanel("#1B222E", "#131822", "#374151", radiusDp = 8)
-            setOnClickListener { RadioCommander.seekRelativeMs(-30000L) }
-        })
-
-        overlayTimeLabel = TextView(this).apply {
-            text = "SUWAK ODCINKA • DOTKNIJ PASKA ABY PRZEWINĄĆ"
-            gravity = Gravity.CENTER
-            setTextColor(Color.parseColor("#FF8A00"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.5f)
-            typeface = Typeface.MONOSPACE
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-        }
-        scrubTop.addView(overlayTimeLabel)
-
-        scrubTop.addView(TextView(this).apply {
-            text = "+30s ⏩"
-            setTextColor(Color.parseColor("#CBD5E1"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
-            typeface = Typeface.MONOSPACE
-            setPadding(dp(10), dp(5), dp(10), dp(5))
-            background = ripplePanel("#1B222E", "#131822", "#374151", radiusDp = 8)
-            setOnClickListener { RadioCommander.seekRelativeMs(30000L) }
-        })
-        scrubBox.addView(scrubTop)
-
-        val scrubTrack = FrameLayout(this).apply {
-            background = roundedPanel("#222936", "#1A202C", "#00000000", radiusDp = 6)
-            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(8)).apply {
-                setMargins(0, dp(8), 0, 0)
-            }
-            setOnTouchListener { v, ev ->
-                if (ev.action == MotionEvent.ACTION_DOWN || ev.action == MotionEvent.ACTION_MOVE) {
-                    val f = (ev.x / v.width.coerceAtLeast(1)).coerceIn(0f, 1f)
-                    RadioCommander.seekToFraction(f)
-                    true
-                } else false
-            }
-        }
-        overlayScrubProgress = View(this).apply {
-            background = roundedPanel("#FF9E00", "#FF6D00", "#00000000", radiusDp = 6)
-            layoutParams = FrameLayout.LayoutParams(dp(4), FrameLayout.LayoutParams.MATCH_PARENT)
-        }
-        scrubTrack.addView(overlayScrubProgress)
-        scrubBox.addView(scrubTrack)
-        sheet.addView(scrubBox)
-
-        val epScroll = ScrollView(this).apply {
-            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f)
-        }
-        val epList = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        epList.addView(TextView(this).apply {
-            text = "⏳ Skanowanie satelitarnego kanału RSS (${preset.name})..."
-            setTextColor(Color.parseColor("#00DCEB"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
-            typeface = Typeface.MONOSPACE
-            setPadding(dp(8), dp(24), dp(8), dp(24))
-        })
-        epScroll.addView(epList)
-        sheet.addView(epScroll)
-
-        channelOverlayHost.addView(sheet)
-
-        sheet.animate()
-            .translationY(0f)
-            .alpha(1f)
-            .scaleX(1f)
-            .scaleY(1f)
-            .setDuration(300)
-            .setInterpolator(DecelerateInterpolator())
-            .start()
-
-        uiScope.launch {
-            val episodes = RadioCommander.fetchPodcastEpisodesList(preset)
-            if (openChannelPodcast != preset) return@launch
-            epList.removeAllViews()
-
-            if (episodes.isEmpty()) {
-                epList.addView(TextView(this@MainActivity).apply {
-                    text = "⚠️ Nie udało się pobrać listy odcinków RSS. Sprawdź połączenie z siecią."
-                    setTextColor(Color.parseColor("#FF6D00"))
-                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
-                    setPadding(dp(10), dp(20), dp(10), dp(20))
-                })
-                return@launch
-            }
-
-            episodes.forEachIndexed { index, ep ->
-                val saved = PodcastHistoryStore.getForUrl(this@MainActivity, ep.audioUrl)
-                val row = buildEpisodeRow(preset, index, ep, saved)
-                row.alpha = 0f
-                row.translationX = dp(36).toFloat()
-                epList.addView(row)
-                row.animate()
-                    .alpha(1f)
-                    .translationX(0f)
-                    .setStartDelay((index.coerceAtMost(10) * 38).toLong())
-                    .setDuration(240)
-                    .setInterpolator(DecelerateInterpolator())
-                    .start()
-            }
-        }
-    }
-
-    private fun buildEpisodeRow(
-        preset: PodcastPreset,
-        index: Int,
-        ep: EpisodeItem,
-        saved: SavedProgress?
-    ): LinearLayout = LinearLayout(this).apply {
-        orientation = LinearLayout.VERTICAL
-        setPadding(dp(13), dp(12), dp(13), dp(12))
-        val hasProgress = saved != null && saved.positionMs > 5000L
-        val borderCol = if (hasProgress) "#88FF8A00" else "#242E3D"
-        background = ripplePanel("#151B26", "#0F131C", borderCol, radiusDp = 15)
-        layoutParams = LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT,
-            LinearLayout.LayoutParams.WRAP_CONTENT
-        ).apply { setMargins(0, dp(4), 0, dp(5)) }
-
-        val metaLine = LinearLayout(context).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-        }
-        val epBadge = if (index == 0) "● PREMIERA // #01" else "ODCINEK // #${(index + 1).toString().padStart(2, '0')}"
-        metaLine.addView(TextView(context).apply {
-            text = epBadge
-            setTextColor(Color.parseColor(if (index == 0) "#FF8A00" else preset.accentHex))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.5f)
-            typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-        })
-
-        val rightInfo = buildString {
-            append(ep.pubDate)
-            if (ep.durationLabel.isNotBlank()) append(" • ${ep.durationLabel}")
-        }
-        metaLine.addView(TextView(context).apply {
-            text = rightInfo
-            setTextColor(Color.parseColor("#788596"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.5f)
-            typeface = Typeface.MONOSPACE
-        })
-        addView(metaLine)
-
-        addView(TextView(context).apply {
-            text = ep.title
-            setTextColor(Color.WHITE)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
-            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
-            maxLines = 2
-            ellipsize = TextUtils.TruncateAt.END
-            setPadding(0, dp(5), 0, if (hasProgress) dp(8) else 0)
-        })
-
-        if (hasProgress && saved != null) {
-            val pct = if (saved.durationMs > 0L) {
-                ((saved.positionMs.toDouble() / saved.durationMs.toDouble()) * 100.0).roundToInt().coerceIn(3, 100)
-            } else 25
-            val minSaved = (saved.positionMs / 60000L).coerceAtLeast(1L)
-
-            addView(TextView(context).apply {
-                text = "↺ DOKOŃCZ OD ${minSaved} MIN ($pct%)"
-                setTextColor(Color.parseColor("#FF8A00"))
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
-                typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
-                setPadding(0, 0, 0, dp(5))
-            })
-
-            val pTrack = FrameLayout(context).apply {
-                background = roundedPanel("#222A38", "#1B222E", "#00000000", radiusDp = 4)
-                layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(5))
-            }
-            val pFill = View(context).apply {
-                background = roundedPanel("#FF9E00", "#FF6D00", "#00000000", radiusDp = 4)
-                layoutParams = FrameLayout.LayoutParams(0, FrameLayout.LayoutParams.MATCH_PARENT)
-            }
-            pTrack.post {
-                val w = (pTrack.width * (pct / 100f)).roundToInt().coerceAtLeast(dp(8))
-                pFill.layoutParams = FrameLayout.LayoutParams(w, FrameLayout.LayoutParams.MATCH_PARENT)
-            }
-            pTrack.addView(pFill)
-            addView(pTrack)
-        }
-
-        setOnClickListener {
-            animateCardPress(this)
-            RadioCommander.playPodcastEpisode(preset, ep, autoResume = true)
-        }
-    }
-
-    private fun closePodcastChannelAnimated() {
-        val child = channelOverlayHost.getChildAt(0)
-        openChannelPodcast = null
-        overlayScrubProgress = null
-        overlayTimeLabel = null
-
-        mainContentScroll.animate()
-            .scaleX(1f)
-            .scaleY(1f)
-            .alpha(1f)
-            .setDuration(240)
-            .start()
-
-        rebuildContinueListeningSection()
-
-        if (child != null) {
-            child.animate()
-                .translationY(dp(90).toFloat())
-                .alpha(0f)
-                .scaleX(0.95f)
-                .scaleY(0.95f)
-                .setDuration(220)
-                .withEndAction {
-                    channelOverlayHost.removeAllViews()
-                    channelOverlayHost.visibility = View.GONE
-                }
-                .start()
-        } else {
-            channelOverlayHost.visibility = View.GONE
-        }
-    }
-
-    private fun buildBottomDock(): LinearLayout = LinearLayout(this).apply {
-        orientation = LinearLayout.VERTICAL
-        setPadding(dp(14), dp(8), dp(14), dp(16))
-        setBackgroundColor(Color.parseColor("#0A0C10"))
-
-        val playerConsole = LinearLayout(context).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(10), dp(9), dp(10), dp(9))
-            background = roundedPanel("#15181F", "#0E1117", "#66B85D00", radiusDp = 16, strokeDp = 1.1f)
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { setMargins(0, 0, 0, dp(10)) }
-        }
-
-        playBarBtn = TextView(context).apply {
-            text = "▶ PLAY"
-            gravity = Gravity.CENTER
-            setTextColor(Color.WHITE)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
-            typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
-            setPadding(dp(16), dp(10), dp(16), dp(10))
-            background = ripplePanel("#3A200C", "#241307", "#DDFF8A00", radiusDp = 11, strokeDp = 1.3f)
-            setOnClickListener { RadioCommander.togglePlayPause() }
-        }
-        playerConsole.addView(playBarBtn)
-
-        playerConsole.addView(TextView(context).apply {
-            text = "GAIN"
-            setTextColor(Color.parseColor("#788596"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
-            typeface = Typeface.MONOSPACE
-            setPadding(dp(10), 0, dp(2), 0)
-        })
-
-        gainSlider = GainSliderView(context).apply {
-            progress = RadioCommander.userGain
-            layoutParams = LinearLayout.LayoutParams(0, dp(34), 1f)
-            onGainChanged = { g ->
-                RadioCommander.setGain(g)
-                gainPctText.text = "${(g * 100).roundToInt()}%"
-            }
-        }
-        playerConsole.addView(gainSlider)
-
-        gainPctText = TextView(context).apply {
-            text = "${(RadioCommander.userGain * 100).roundToInt()}%"
-            setTextColor(Color.parseColor("#FF8A00"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
-            typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
-            setPadding(dp(2), 0, dp(8), 0)
-        }
-        playerConsole.addView(gainPctText)
-
-        val hubBtn = TextView(context).apply {
-            text = "⌂ HUB"
-            gravity = Gravity.CENTER
-            setTextColor(Color.parseColor("#E2E8F0"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
-            typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
-            setPadding(dp(11), dp(9), dp(11), dp(9))
-            background = ripplePanel("#1B2029", "#12161D", "#3B4656", radiusDp = 10)
-            setOnClickListener {
-                if (openChannelPodcast != null) closePodcastChannelAnimated()
-                switchBottomModeAnimated(0, showAllHub = true)
-            }
-        }
-        playerConsole.addView(hubBtn)
-        addView(playerConsole)
-
-        val navRow = LinearLayout(context).apply {
-            orientation = LinearLayout.HORIZONTAL
-            weightSum = 3f
-        }
-
-        navBtnTerminal = makeBottomNavPill("TERMINAL AI", 0) {
-            if (openChannelPodcast != null) closePodcastChannelAnimated()
-            switchBottomModeAnimated(0, showAllHub = false)
-        }
-        navBtnRadios = makeBottomNavPill("STACJE FM", 1) {
-            if (openChannelPodcast != null) closePodcastChannelAnimated()
-            switchBottomModeAnimated(1, showAllHub = false)
-        }
-        navBtnPodcasts = makeBottomNavPill("PODCASTY", 2) {
-            if (openChannelPodcast != null) closePodcastChannelAnimated()
-            switchBottomModeAnimated(2, showAllHub = false)
-        }
-
-        navRow.addView(navBtnTerminal)
-        navRow.addView(navBtnRadios)
-        navRow.addView(navBtnPodcasts)
-        addView(navRow)
-    }
-
-    private fun makeBottomNavPill(title: String, pos: Int, onClick: () -> Unit): TextView = TextView(this).apply {
-        text = title
-        gravity = Gravity.CENTER
-        setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
-        typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
-        letterSpacing = 0.06f
-        setPadding(dp(6), dp(12), dp(6), dp(12))
-        layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
-            val l = if (pos == 0) 0 else dp(4)
-            val r = if (pos == 2) 0 else dp(4)
-            setMargins(l, 0, r, 0)
-        }
-        setOnClickListener { onClick() }
-    }
-
-    private fun switchBottomModeAnimated(tabIndex: Int, showAllHub: Boolean) {
-        activeBottomTab = tabIndex
-        mainDeckContainer.animate()
-            .alpha(0f)
-            .translationY(dp(16).toFloat())
-            .setDuration(130)
-            .withEndAction {
-                if (showAllHub || tabIndex == 0) {
-                    terminalSectionWrap.visibility = View.VISIBLE
-                    radiosSectionWrap.visibility = View.VISIBLE
-                    podcastsSectionWrap.visibility = View.VISIBLE
-                } else if (tabIndex == 1) {
-                    terminalSectionWrap.visibility = View.VISIBLE
-                    radiosSectionWrap.visibility = View.VISIBLE
-                    podcastsSectionWrap.visibility = View.GONE
-                } else {
-                    terminalSectionWrap.visibility = View.VISIBLE
-                    radiosSectionWrap.visibility = View.GONE
-                    podcastsSectionWrap.visibility = View.VISIBLE
-                }
-                rebuildContinueListeningSection()
-                refreshBottomNavPills()
-                mainContentScroll.smoothScrollTo(0, 0)
-
-                mainDeckContainer.translationY = dp(-14).toFloat()
-                mainDeckContainer.animate()
-                    .alpha(1f)
-                    .translationY(0f)
-                    .setDuration(240)
-                    .setInterpolator(DecelerateInterpolator())
-                    .start()
-            }
-            .start()
-    }
-
-    private fun refreshBottomNavPills() {
-        val pills = listOf(navBtnTerminal, navBtnRadios, navBtnPodcasts)
-        pills.forEachIndexed { idx, tv ->
-            val selected = idx == activeBottomTab
-            if (selected) {
-                tv.setTextColor(Color.WHITE)
-                tv.background = ripplePanel("#2C190A", "#1C1007", "#EEFF8A00", radiusDp = 12, strokeDp = 1.4f)
-            } else {
-                tv.setTextColor(Color.parseColor("#8A99AD"))
-                tv.background = ripplePanel("#12161D", "#0D1016", "#252E3A", radiusDp = 12, strokeDp = 1.0f)
-            }
-        }
-    }
-
-    private fun animateCardPress(v: View) {
-        v.animate()
-            .scaleX(0.95f)
-            .scaleY(0.95f)
-            .setDuration(80)
-            .withEndAction {
-                v.animate()
-                    .scaleX(1f)
-                    .scaleY(1f)
-                    .setInterpolator(OvershootInterpolator(2.0f))
-                    .setDuration(180)
-                    .start()
-            }
-            .start()
-    }
-
-    private fun updateLiveProgressUi(posMs: Long, durMs: Long) {
-        val bar = overlayScrubProgress
-        val lbl = overlayTimeLabel
-        if (bar != null && lbl != null && RadioCommander.isCurrentPodcastPlaying() && durMs > 0L) {
-            val parentW = (bar.parent as? View)?.width ?: 0
-            if (parentW > 0) {
-                val frac = (posMs.toFloat() / durMs.toFloat()).coerceIn(0f, 1f)
-                bar.layoutParams = FrameLayout.LayoutParams(
-                    (parentW * frac).roundToInt().coerceAtLeast(dp(6)),
-                    FrameLayout.LayoutParams.MATCH_PARENT
-                )
-            }
-            val pMin = posMs / 60000L
-            val pSec = (posMs / 1000L) % 60L
-            val dMin = durMs / 60000L
-            lbl.text = String.format(Locale.US, "CZAS ODCINKA: %02d:%02d / %d MIN", pMin, pSec, dMin)
-        }
-    }
-
-    private fun refreshSpinnerUi() {
-        headerFreqText.text = "JOI OFFLINE • ${RadioCommander.frequencyTag}"
-        speakerMuteBtn.text = if (RadioCommander.ttsMuted) "🔇" else "🔊"
-
-        noirSwitchView.checked = RadioCommander.guardEnabled
-        noirStatusSub.text = RadioCommander.guardStatusText
-        noirStatusSub.setTextColor(Color.parseColor(if (RadioCommander.guardEnabled) "#FF8A00" else "#8A99AD"))
-
-        val joiActive = JoiAssistant.isBusyListeningOrSpeaking
-        waveView.activeAudio = RadioCommander.isPlaying
-        waveView.listeningVoice = joiActive || RadioCommander.guardEnabled
-
-        vkStateLabel.text = when {
-            joiActive -> "JOI AKTYWNA"
-            RadioCommander.isPlaying -> "TRANSMISJA"
-            RadioCommander.guardEnabled -> "JOI CZUWA"
-            else -> "STANDBY"
-        }
-        vkStateLabel.setTextColor(Color.parseColor(if (RadioCommander.isPlaying || joiActive) "#00DCEB" else "#788596"))
-
-        terminalPromptText.text = "${RadioCommander.channelTitle} — ${RadioCommander.statusDetail}"
-        playBarBtn.text = if (RadioCommander.isPlaying) "⏸ PAUZA" else "▶ PLAY"
-
-        gainSlider.progress = RadioCommander.userGain
-        gainPctText.text = "${(RadioCommander.userGain * 100).roundToInt()}%"
-
-        cardMap.forEach { (id, card) ->
-            val selected = id == RadioCommander.activeId
-            card.background = if (selected) {
-                ripplePanel("#1D2330", "#131722", "#EEFF8A00", radiusDp = 18, strokeDp = 1.6f)
-            } else {
-                ripplePanel("#131820", "#0E1218", "#26303D", radiusDp = 18, strokeDp = 1.1f)
-            }
-        }
-
-        rebuildContinueListeningSection()
-        refreshBottomNavPills()
-    }
-
-    private fun toggleBackgroundGuard() {
-        if (RadioCommander.guardEnabled) {
-            stopService(Intent(this, VoiceGuardService::class.java))
-            return
-        }
-        val needed = mutableListOf(Manifest.permission.RECORD_AUDIO)
-        if (Build.VERSION.SDK_INT >= 33) needed.add("android.permission.POST_NOTIFICATIONS")
-        val missing = needed.filter { ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED }
-        if (missing.isNotEmpty()) {
-            ActivityCompat.requestPermissions(this, missing.toTypedArray(), 202)
-            return
-        }
-        runCatching {
-            ContextCompat.startForegroundService(this, Intent(this, VoiceGuardService::class.java))
-        }
-    }
-
-    private fun startQuickVoiceCommand() {
-        if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
-            ActivityCompat.requestPermissions(this, arrayOf(Manifest.permission.RECORD_AUDIO), 101)
-            return
-        }
-        JoiAssistant.triggerInteractiveListen(this) { spoken ->
-            runOnUiThread {
-                if (spoken.isNotBlank()) {
-                    commandEdit.setText("„$spoken”")
-                }
-            }
-        }
-    }
-
-    override fun onRequestPermissionsResult(reqCode: Int, perms: Array<out String>, res: IntArray) {
-        super.onRequestPermissionsResult(reqCode, perms, res)
-        val audioOk = ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
-        if (reqCode == 101 && audioOk) startQuickVoiceCommand()
-        if (reqCode == 202 && audioOk) {
-            runCatching {
-                ContextCompat.startForegroundService(this, Intent(this, VoiceGuardService::class.java))
-            }
-        }
-    }
-
-    private fun checkVoiceIntent(intent: Intent?) {
-        if (intent?.action == MediaStore.INTENT_ACTION_MEDIA_PLAY_FROM_SEARCH) {
-            val query = intent.getStringExtra(SearchManager.QUERY).orEmpty()
-            if (query.isNotBlank()) {
-                JoiAssistant.handleTypedCommand(this, query)
-            } else {
-                RadioCommander.playRadioPreset(Catalog.radios[0])
-            }
-        }
-    }
-
-    override fun onDestroy() {
-        uiScope.cancel()
-        if (RadioCommander.onStateChanged != null) RadioCommander.onStateChanged = null
-        if (RadioCommander.onProgressTick != null) RadioCommander.onProgressTick = null
-        super.onDestroy()
-    }
-}
+            text = "WYŁ. • DYFUZJA 3D"
+            setTextColor(
+                
