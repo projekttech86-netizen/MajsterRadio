@@ -1,7 +1,3 @@
-Kompletny plik app/src/main/java/pl/majsterradio/MajsterCore.kt
-
-Skopiuj poniższy kod w całości i podmień zawartość pliku app/src/main/java/pl/majsterradio/MajsterCore.kt w repozytorium:
-
 package pl.majsterradio
 
 import android.app.Notification
