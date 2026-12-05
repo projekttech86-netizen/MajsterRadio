@@ -1737,3 +1737,34 @@ class VoiceGuardService : Service() {
 
     override fun onBind(intent: Intent?): IBinder? = null
 }
+// ============================================================================
+// POPRAWKA KOMPILACJI: Normalizacja polskich znaków diakrytycznych (normalizePl)
+// Bezpieczna dla całego pakietu pl.majsterradio (modyfikator private zapobiega
+// konfliktom przeładowań z JoiAssistant.kt i MajsterApp.kt).
+// ============================================================================
+
+private val MAJSTER_DIACRITICS_REGEX = Regex("\\p{InCombiningDiacriticalMarks}+")
+
+private fun normalizePl(input: String?): String {
+    if (input.isNullOrBlank()) return ""
+    val lower = input.lowercase(java.util.Locale.forLanguageTag("pl-PL"))
+    val sb = StringBuilder(lower.length)
+    for (ch in lower) {
+        when (ch) {
+            'ą' -> sb.append('a')
+            'ć' -> sb.append('c')
+            'ę' -> sb.append('e')
+            'ł' -> sb.append('l')
+            'ń' -> sb.append('n')
+            'ó' -> sb.append('o')
+            'ś' -> sb.append('s')
+            'ź', 'ż' -> sb.append('z')
+            else -> sb.append(ch)
+        }
+    }
+    return java.text.Normalizer.normalize(sb.toString(), java.text.Normalizer.Form.NFD)
+        .replace(MAJSTER_DIACRITICS_REGEX, "")
+        .trim()
+}
+
+private fun String.normalizePl(): String = normalizePl(input = this)
