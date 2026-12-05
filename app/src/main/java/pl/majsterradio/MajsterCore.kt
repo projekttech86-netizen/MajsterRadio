@@ -67,11 +67,11 @@ import org.xmlpull.v1.XmlPullParser
 import java.io.ByteArrayOutputStream
 import java.io.StringReader
 import java.net.URLEncoder
-import java.text.Normalizer
 import java.util.Locale
 import java.util.Random
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
+import kotlin.math.abs
 import kotlin.math.roundToInt
 import kotlin.math.sqrt
 
@@ -350,7 +350,7 @@ object PodcastHistoryStore {
 
 // Generator grafik Blade Runner K-2049 dla Android Auto:
 // Rysuje mroczna poswiate, ukosny padajacy deszcz, krople bokeh na szybie, narozniki HUD oraz poziome linie CRT.
-// Zoptymalizowany pod limit IPC Bindera (<1 MB) w Android Auto dzieki bezpiecznemu ConcurrentHashMap i kompresji WebP.
+// Zoptymalizowany pod limit IPC Bindera (<1 MB) w Android Auto dzieki ConcurrentHashMap i kompresji WebP.
 object CarArtGenerator {
     private val cache = ConcurrentHashMap<String, ByteArray>()
 
@@ -367,7 +367,6 @@ object CarArtGenerator {
         val accentColor = runCatching { Color.parseColor(accentHex) }.getOrDefault(Color.parseColor("#FF8A00"))
         val bgTopColor = runCatching { Color.parseColor(bg1Hex) }.getOrDefault(Color.parseColor("#18100A"))
 
-        // 1. Atmosferyczne tlo Los Angeles 2049 (bursztynowy smog u gory -> czern -> morski cyjan na dole)
         p.shader = LinearGradient(
             0f, 0f, 0f, fSize,
             intArrayOf(
@@ -381,7 +380,6 @@ object CarArtGenerator {
         c.drawRoundRect(RectF(0f, 0f, fSize, fSize), 52f, 52f, p)
         p.shader = null
 
-        // Poswiata stacji/kanalu w centrum
         p.shader = RadialGradient(
             fSize * 0.5f, fSize * 0.45f, fSize * 0.52f,
             Color.argb(85, Color.red(bgTopColor), Color.green(bgTopColor), Color.blue(bgTopColor)),
@@ -391,7 +389,6 @@ object CarArtGenerator {
         c.drawRect(0f, 0f, fSize, fSize, p)
         p.shader = null
 
-        // 2. Krople bokeh oraz ukosny padajacy deszcz w tle Android Auto
         val rnd = Random(key.hashCode().toLong())
         p.style = Paint.Style.FILL
         for (i in 0 until 14) {
@@ -413,7 +410,6 @@ object CarArtGenerator {
             c.drawLine(rx, ry, rx - len * 0.23f, ry + len, p)
         }
 
-        // 3. Wewnetrzna szklana kapsula HUD z neonowym obramowaniem
         val cardRect = RectF(34f, 34f, fSize - 34f, fSize - 34f)
         p.style = Paint.Style.FILL
         p.color = Color.argb(155, 10, 14, 20)
@@ -424,7 +420,6 @@ object CarArtGenerator {
         p.color = Color.argb(190, Color.red(accentColor), Color.green(accentColor), Color.blue(accentColor))
         c.drawRoundRect(cardRect, 40f, 40f, p)
 
-        // Techniczne narozniki HUD Spinnera
         p.strokeWidth = 6f
         p.color = Color.parseColor("#FF8A00")
         val cl = 32f
@@ -438,7 +433,6 @@ object CarArtGenerator {
         c.drawLine(fSize - m - cl, fSize - m, fSize - m, fSize - m, p)
         c.drawLine(fSize - m, fSize - m - cl, fSize - m, fSize - m, p)
 
-        // 4. Typografia stacji / podcastu
         p.style = Paint.Style.FILL
         p.textAlign = Paint.Align.CENTER
         p.typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
@@ -471,7 +465,6 @@ object CarArtGenerator {
             c.drawText("TERMINAL WALLACE", fSize / 2f, fSize * 0.82f, p)
         }
 
-        // 5. Poziome linie kineskopowe CRT (scanlines) na calej okladce Android Auto
         p.style = Paint.Style.FILL
         var sy = 0f
         while (sy < fSize) {
@@ -610,7 +603,6 @@ object RadioCommander {
             .setContentType(C.AUDIO_CONTENT_TYPE_MUSIC)
             .build()
 
-        // KLUCZOWE DLA ANDROID AUTO: handleAudioFocus = true oraz zdefiniowane skoki przewijania
         val exo = ExoPlayer.Builder(context.applicationContext)
             .setMediaSourceFactory(DefaultMediaSourceFactory(context.applicationContext).setDataSourceFactory(httpFactory))
             .setAudioAttributes(audioAttrs, true)
@@ -732,11 +724,24 @@ object RadioCommander {
     fun seekRelativeMs(deltaMs: Long) {
         mainHandler.post {
             val p = player ?: return@post
-            if (currentPodcastPreset == null) return@post
+            if (currentPodcastPreset == null) {
+                if (p.isCurrentMediaItemSeekable && p.duration > 0L) {
+                    val target = (p.currentPosition + deltaMs).coerceIn(0L, p.duration)
+                    p.seekTo(target)
+                } else {
+                    statusDetail = "Strumień radia na żywo nie obsługuje przewijania."
+                    notifyUiState()
+                }
+                return@post
+            }
             val dur = p.duration.takeIf { it > 0 } ?: Long.MAX_VALUE
             val target = (p.currentPosition + deltaMs).coerceIn(0L, dur)
             p.seekTo(target)
             saveSnapshotNow()
+            val sec = abs(deltaMs) / 1000L
+            val label = if (sec >= 60L && sec % 60L == 0L) "${sec / 60L} min" else "${sec} s"
+            statusDetail = if (deltaMs >= 0L) "⏩ Przewinięto +$label" else "⏪ Cofnięto -$label"
+            notifyUiState()
             onProgressTick?.invoke(target, p.duration.coerceAtLeast(0L))
         }
     }
@@ -929,9 +934,9 @@ object RadioCommander {
     }
 
     fun playOnlineRadioByName(query: String, speakConfirm: Boolean = false) {
-        val norm = normalizePl(query)
+        val norm = JoiAssistant.normalizePl(query)
         val matchedPreset = Catalog.radios.firstOrNull { r ->
-            normalizePl(r.name).contains(norm) || r.keywords.any { norm.contains(normalizePl(it)) }
+            JoiAssistant.normalizePl(r.name).contains(norm) || r.keywords.any { norm.contains(JoiAssistant.normalizePl(it)) }
         }
         if (matchedPreset != null) {
             playRadioPreset(matchedPreset, speakConfirm = speakConfirm)
@@ -1059,8 +1064,46 @@ object RadioCommander {
         }
     }
 
+    fun nextPodcastEpisodeOrChannel() {
+        val pod = currentPodcastPreset ?: run {
+            nextRadioPreset(speakConfirm = false)
+            return
+        }
+        val curEp = currentEpisodeItem
+        scope.launch {
+            val eps = fetchPodcastEpisodesList(pod)
+            val idx = if (curEp != null) eps.indexOfFirst { it.audioUrl == curEp.audioUrl } else -1
+            if (idx in 0 until (eps.size - 1)) {
+                playPodcastEpisode(pod, eps[idx + 1], autoResume = true, speakConfirm = false)
+            } else {
+                nextPodcastPreset()
+            }
+        }
+    }
+
+    fun prevPodcastEpisodeOrRestart() {
+        val pod = currentPodcastPreset ?: run {
+            prevRadioPreset(speakConfirm = false)
+            return
+        }
+        val curEp = currentEpisodeItem
+        scope.launch {
+            val eps = fetchPodcastEpisodesList(pod)
+            val idx = if (curEp != null) eps.indexOfFirst { it.audioUrl == curEp.audioUrl } else -1
+            if (idx > 0) {
+                playPodcastEpisode(pod, eps[idx - 1], autoResume = true, speakConfirm = false)
+            } else {
+                mainHandler.post {
+                    player?.seekTo(0L)
+                    statusDetail = "Od początku: ${curEp?.title ?: pod.name}"
+                    notifyUiState()
+                }
+            }
+        }
+    }
+
     fun applyJoiDecision(d: JoiAssistant.JoiDecision) {
-        val normTarget = normalizePl(d.target)
+        val normTarget = JoiAssistant.normalizePl(d.target)
         mainHandler.post {
             when (d.action) {
                 "play_station" -> {
@@ -1071,8 +1114,8 @@ object RadioCommander {
                 "prev_station" -> prevRadioPreset(speakConfirm = false)
                 "play_podcast" -> {
                     val pod = Catalog.podcasts.firstOrNull { p ->
-                        normalizePl(p.name).contains(normTarget) ||
-                            p.keywords.any { normTarget.contains(normalizePl(it)) }
+                        JoiAssistant.normalizePl(p.name).contains(normTarget) ||
+                            p.keywords.any { normTarget.contains(JoiAssistant.normalizePl(it)) }
                     } ?: PodcastPreset(
                         d.target.ifBlank { "Astrofaza" },
                         d.target.take(6).uppercase(Locale.ROOT),
@@ -1083,22 +1126,57 @@ object RadioCommander {
                     playPodcastLatest(pod, speakConfirm = false)
                 }
                 "next_podcast" -> nextPodcastPreset()
+                "next_episode" -> nextPodcastEpisodeOrChannel()
+                "prev_episode" -> prevPodcastEpisodeOrRestart()
+                "next_smart" -> {
+                    if (isCurrentPodcastPlaying()) nextPodcastEpisodeOrChannel()
+                    else nextRadioPreset(speakConfirm = false)
+                }
+                "prev_smart" -> {
+                    if (isCurrentPodcastPlaying()) prevPodcastEpisodeOrRestart()
+                    else prevRadioPreset(speakConfirm = false)
+                }
                 "pause" -> {
                     saveSnapshotNow()
                     player?.pause()
+                    statusDetail = "Wstrzymano transmisję"
                     notifyUiState()
                 }
                 "resume" -> {
                     val ctx = appContext ?: return@post
                     val exo = ensurePlayer(ctx)
-                    if (exo.currentMediaItem != null) exo.play() else playRadioPreset(Catalog.radios.first(), false)
+                    if (exo.currentMediaItem != null) {
+                        ensurePlaybackServiceRunning()
+                        exo.play()
+                        statusDetail = "Wznowiono odbiór"
+                    } else {
+                        playRadioPreset(Catalog.radios.first(), false)
+                    }
                     notifyUiState()
                 }
-                "seek_forward" -> seekRelativeMs(60_000L)
-                "seek_backward" -> seekRelativeMs(-30_000L)
+                "restart_episode" -> {
+                    player?.seekTo(0L)
+                    saveSnapshotNow()
+                    statusDetail = "Odtwarzanie od początku"
+                    notifyUiState()
+                }
+                "seek_forward" -> {
+                    val sec = d.target.toLongOrNull()?.takeIf { it > 0L } ?: 30L
+                    seekRelativeMs(sec * 1000L)
+                }
+                "seek_backward" -> {
+                    val sec = d.target.toLongOrNull()?.takeIf { it > 0L } ?: 15L
+                    seekRelativeMs(-sec * 1000L)
+                }
                 "volume_up" -> adjustVolumePercent((userGain * 100f).roundToInt() + 20)
                 "volume_down" -> adjustVolumePercent((userGain * 100f).roundToInt() - 20)
                 "volume_set" -> if (d.volume in 5..100) adjustVolumePercent(d.volume)
+                "mute_tts" -> setVoiceMuted(true)
+                "unmute_tts" -> setVoiceMuted(false)
+                "status_info" -> {
+                    if (d.reply.isNotBlank()) statusDetail = d.reply
+                    notifyUiState()
+                }
             }
         }
     }
@@ -1221,9 +1299,6 @@ object RadioCommander {
     }
 }
 
-// Wrapper ForwardingPlayer dla Android Auto i przyciskow na kierownicy:
-// Wymusza stale aktywne przyciski Next / Prev / Seek nawet przy jednoelementowej kolejce ExoPlayera,
-// przekierowujac je na zmiane stacji radiowej lub skoki +30s / -15s w podcastach.
 @OptIn(UnstableApi::class)
 private class MajsterAutoForwardingPlayer(exoPlayer: ExoPlayer) : ForwardingPlayer(exoPlayer) {
 
@@ -1572,7 +1647,6 @@ class PlaybackService : MediaLibraryService() {
                 return Futures.immediateFuture(LibraryResult.ofItemList(ImmutableList.copyOf(items), params))
             }
 
-            // Natywne ustawianie elementu wraz z dokladna pozycja startowa w Media3 (bez wyscigu postDelayed 600ms)
             override fun onSetMediaItems(
                 mediaSession: MediaSession,
                 controller: MediaSession.ControllerInfo,
@@ -1609,7 +1683,6 @@ class PlaybackService : MediaLibraryService() {
                 return future
             }
 
-            // Fallback dla kontrolerow dodajacych elementy do kolejki przez onAddMediaItems
             override fun onAddMediaItems(
                 mediaSession: MediaSession,
                 controller: MediaSession.ControllerInfo,
@@ -1737,11 +1810,11 @@ class PlaybackService : MediaLibraryService() {
 
     private suspend fun resolveVoiceSearchForAuto(query: String): Pair<MediaItem, Long> {
         val decision = JoiAssistant.analyzePolishIntentOffline(query)
-        val normTarget = normalizePl(decision.target.ifBlank { query })
+        val normTarget = JoiAssistant.normalizePl(decision.target.ifBlank { query })
 
         if (decision.action == "play_podcast") {
             val preset = Catalog.podcasts.firstOrNull { p ->
-                normalizePl(p.name).contains(normTarget) || p.keywords.any { normTarget.contains(normalizePl(it)) }
+                JoiAssistant.normalizePl(p.name).contains(normTarget) || p.keywords.any { normTarget.contains(JoiAssistant.normalizePl(it)) }
             } ?: PodcastPreset(
                 decision.target.ifBlank { "Astrofaza" },
                 decision.target.take(6).uppercase(Locale.ROOT),
@@ -1758,7 +1831,7 @@ class PlaybackService : MediaLibraryService() {
         }
 
         val matchedRadio = Catalog.radios.firstOrNull { r ->
-            normalizePl(r.name).contains(normTarget) || r.keywords.any { normTarget.contains(normalizePl(it)) }
+            JoiAssistant.normalizePl(r.name).contains(normTarget) || r.keywords.any { normTarget.contains(JoiAssistant.normalizePl(it)) }
         }
         if (matchedRadio != null) {
             return withContext(Dispatchers.Main) {
@@ -1969,28 +2042,3 @@ class VoiceGuardService : Service() {
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
-}
-
-private val MAJSTER_DIACRITICS_REGEX = Regex("\\p{InCombiningDiacriticalMarks}+")
-
-private fun normalizePl(input: String?): String {
-    if (input.isNullOrBlank()) return ""
-    val lower = input.lowercase(Locale.forLanguageTag("pl-PL"))
-    val sb = StringBuilder(lower.length)
-    for (ch in lower) {
-        when (ch) {
-            'ą' -> sb.append('a')
-            'ć' -> sb.append('c')
-            'ę' -> sb.append('e')
-            'ł' -> sb.append('l')
-            'ń' -> sb.append('n')
-            'ó' -> sb.append('o')
-            'ś' -> sb.append('s')
-            'ź', 'ż' -> sb.append('z')
-            else -> sb.append(ch)
-        }
-    }
-    return Normalizer.normalize(sb.toString(), Normalizer.Form.NFD)
-        .replace(MAJSTER_DIACRITICS_REGEX, "")
-        .trim()
-}
