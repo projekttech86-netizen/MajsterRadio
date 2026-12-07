@@ -1,4 +1,3 @@
-```kotlin
 package pl.majsterradio
 
 import android.content.Context
@@ -2678,4 +2677,3 @@ object JoiAssistant {
             .trim()
     }
 }
-```
