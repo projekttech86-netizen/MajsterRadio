@@ -295,8 +295,9 @@ object JoiAssistant {
             if (btScoRoutingActive) {
                 btScoRoutingActive = false
                 runCatching {
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) am.clearCommunicationDevice()
-                    else {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                        am.clearCommunicationDevice()
+                    } else {
                         am.isBluetoothScoOn = false
                         am.stopBluetoothSco()
                     }
@@ -425,7 +426,7 @@ object JoiAssistant {
                 wavFile.delete()
                 val uttId = "joi_utt_${uttCounter.getAndIncrement()}"
                 val deferred = CompletableDeferred<Boolean>()
-                pendingUtterances[uttId] = deferred
+                pendingUtterances.put(uttId, deferred)
 
                 val synthTimeoutMs = (8000L + clean.length * 65L).coerceAtMost(40_000L)
                 val callRes = tts.synthesizeToFile(clean, Bundle(), wavFile, uttId)
@@ -447,7 +448,7 @@ object JoiAssistant {
                 } else if (!abortSpeechFlag && canMakeSound(ctx)) {
                     val fallbackId = "joi_direct_${uttCounter.getAndIncrement()}"
                     val fbDef = CompletableDeferred<Boolean>()
-                    pendingUtterances[fallbackId] = fbDef
+                    pendingUtterances.put(fallbackId, fbDef)
                     val vol = RadioCommander.userGain.coerceIn(0.1f, 1.0f)
                     val params = Bundle().apply { putFloat(TextToSpeech.Engine.KEY_PARAM_VOLUME, vol) }
                     val directTimeoutMs = (8000L + clean.length * 130L).coerceAtMost(65_000L)
@@ -518,7 +519,7 @@ object JoiAssistant {
                         pos += 2
                     }
                 }
-                mono[f] = (sum / channels).coerceIn(-1f, 1f)
+                mono.set(f, (sum / channels).coerceIn(-1f, 1f))
             }
             mono to sampleRate
         } catch (e: Throwable) {
@@ -609,7 +610,7 @@ object JoiAssistant {
                 val env = exp(-t * 26.0)
                 val freq = if (i < chimeLen / 2) 880.0 else 1318.5
                 val sig = sin(2.0 * PI * freq * t) * env * 0.22
-                out[i] = (sig * 32767.0).toInt().coerceIn(-32768, 32767).toShort()
+                out.set(i, (sig * 32767.0).toInt().coerceIn(-32768, 32767).toShort())
             }
         }
 
@@ -623,19 +624,19 @@ object JoiAssistant {
         var prevHp = 0f
 
         for (i in raw.indices) {
-            val x = raw[i].coerceIn(-1f, 1f)
+            val x = raw.get(i).coerceIn(-1f, 1f)
             val hp = alphaHp * (prevHp + x - prevIn)
             prevIn = x
             val diff = hp - prevHp
             prevHp = hp
 
             val air = hp + diff * 0.34f
-            val echoed = air + delayBuf[dIdx] * 0.15f
-            delayBuf[dIdx] = air
+            val echoed = air + delayBuf.get(dIdx) * 0.15f
+            delayBuf.set(dIdx, air)
             dIdx = (dIdx + 1) % delayLen
 
             val sampleShort = ((echoed * 1.15f).coerceIn(-1f, 1f) * 32767f).toInt().toShort()
-            out[chimeLen + i] = sampleShort
+            out.set(chimeLen + i, sampleShort)
         }
         return out
     }
@@ -649,7 +650,7 @@ object JoiAssistant {
             setBusyState(true)
             RadioCommander.setAudioDucked(true)
             if (RadioCommander.guardEnabled) {
-                delay(90L) // Czas na zwolnienie AudioRecord przez VoiceGuardService
+                delay(90L)
             }
 
             val hasActiveSelection = hasValidPendingSelection()
@@ -695,7 +696,6 @@ object JoiAssistant {
             if (spoken.length >= 2) {
                 val norm = normalizePl(spoken)
 
-                // Jesli uzytkownik zawolal samo "Joi" / "Hej Joi", potwierdzamy i otwieramy wlasciwe okno komendy
                 if (isPureWakeGreeting(norm)) {
                     RadioCommander.updateStatus("JOI SŁUCHA", "Podaj polecenie głosowe...")
                     playWakeChimeOnly()
@@ -790,7 +790,6 @@ object JoiAssistant {
         val retriedStandardMode = AtomicBoolean(false)
         val receivedAnySpeech = AtomicBoolean(false)
 
-        // Na Androidzie 13+ przy aktywnych sluchawkach BT w Trybie Noir podajemy strumien prosto z mikrofonu sluchawek
         val useBtPipe = btScoRoutingActive && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
         var btPipeReadEnd: ParcelFileDescriptor? = null
         var btPipeJob: Job? = null
@@ -798,8 +797,8 @@ object JoiAssistant {
         if (useBtPipe) {
             runCatching {
                 val pipe = ParcelFileDescriptor.createPipe()
-                btPipeReadEnd = pipe[0]
-                val writeEnd = pipe
+                btPipeReadEnd = pipe.get(0)
+                val writeEnd = pipe.get(1)
                 btPipeJob = startBluetoothMicPipePump(writeEnd)
             }.onFailure {
                 btPipeReadEnd = null
@@ -940,9 +939,11 @@ object JoiAssistant {
                     var sumSq = 0.0
                     var bIdx = 0
                     for (i in 0 until readCount) {
-                        val s = shortBuf[i].toInt()
-                        byteBuf[bIdx++] = (s and 0xFF).toByte()
-                        byteBuf[bIdx++] = ((s shr 8) and 0xFF).toByte()
+                        val s = shortBuf.get(i).toInt()
+                        byteBuf.set(bIdx, (s and 0xFF).toByte())
+                        bIdx++
+                        byteBuf.set(bIdx, ((s shr 8) and 0xFF).toByte())
+                        bIdx++
                         val v = s / 32768.0
                         sumSq += v * v
                     }
@@ -1001,7 +1002,6 @@ object JoiAssistant {
         val norm = normalizePl(cleaned)
         if (norm.isBlank()) return TurnOutcome()
 
-        // 1. Jesli Joi przed chwila przeczytala liste odcinkow i czeka na numer lub tytul:
         val activeEpSel = pendingEpisodeSelection?.takeIf {
             System.currentTimeMillis() - it.createdAtMs <= SELECTION_TTL_MS
         }
@@ -1011,7 +1011,6 @@ object JoiAssistant {
             pendingEpisodeSelection = null
         }
 
-        // 2. Jesli Joi przeczytala ponumerowana liste kanalow podcastow (1..9):
         val activeChanSel = pendingChannelSelection?.takeIf {
             System.currentTimeMillis() - it.createdAtMs <= SELECTION_TTL_MS
         }
@@ -1021,7 +1020,6 @@ object JoiAssistant {
             pendingChannelSelection = null
         }
 
-        // 3. Pytanie o liste wszystkich podcastow z ich numeracja
         if (isPodcastCatalogListQuery(norm)) {
             pendingChannelSelection = PendingChannelSelection(createdAtMs = System.currentTimeMillis())
             val summary = Catalog.podcasts.mapIndexed { idx, p -> "${idx + 1}. ${p.name}" }.joinToString(" • ")
@@ -1040,7 +1038,6 @@ object JoiAssistant {
             )
         }
 
-        // 4. Zapytanie o odcinki z zakresu dat (np. "Górczyk odcinki od 1 maja do 12 maja 2026 roku")
         val dateRange = parsePolishDateRange(cleaned)
         if (dateRange != null) {
             val preset = matchPodcastInText(norm)
@@ -1049,7 +1046,6 @@ object JoiAssistant {
             return handleDateRangeEpisodesRequest(preset, dateRange, allowVoiceReply)
         }
 
-        // 5. Prosba o przeczytanie najnowszych odcinkow danego podcastu
         if (isEpisodeListRequestWithoutDate(norm)) {
             val preset = matchPodcastInText(norm)
                 ?: RadioCommander.currentPodcastPreset
@@ -1057,13 +1053,11 @@ object JoiAssistant {
             return handleLatestEpisodesListRequest(preset, allowVoiceReply)
         }
 
-        // 6. Zmiana podcastu lub odcinka po numerze / tytule:
         val numberedActionHandled = tryHandleDirectNumberedOrTitledPodcastCommand(cleaned, norm, allowVoiceReply)
         if (numberedActionHandled) return TurnOutcome()
 
-        // 7. Komendy sterowania odtwarzaczem (w tym skok do dokladnej godziny/minuty/sekundy oraz przewijanie o czas)
         val decision = analyzePolishIntentOffline(rawSpoken)
-        val customReply = applyExtendedDecisionWithSpeechFeedback(decision, cleaned, norm)
+        val customReply = applyExtendedDecisionWithSpeechFeedback(decision, norm)
         val finalReply = customReply ?: decision.reply
         if (allowVoiceReply && finalReply.isNotBlank() && decision.action != "mute") {
             speakBlocking(finalReply, withChime = false)
@@ -1236,7 +1230,8 @@ object JoiAssistant {
             normAnswer.contains("ostatni") -> sel.choices.lastIndex
             normAnswer.contains("najnowsz") -> {
                 sel.choices.indices.maxByOrNull { idx ->
-                    sel.choices[idx].pubLocalDate?.toEpochDay() ?: (-sel.choices[idx].feedOrderIndex.toLong())
+                    val item = sel.choices.get(idx)
+                    item.pubLocalDate?.toEpochDay() ?: (-item.feedOrderIndex.toLong())
                 }
             }
             else -> {
@@ -1254,7 +1249,7 @@ object JoiAssistant {
         }
 
         if (pickedIndexByNumber != null && pickedIndexByNumber in sel.choices.indices) {
-            val chosen = sel.choices[pickedIndexByNumber]
+            val chosen = sel.choices.get(pickedIndexByNumber)
             val humanNum = pickedIndexByNumber + 1
             pendingEpisodeSelection = null
             withContext(Dispatchers.Main) {
@@ -1268,7 +1263,7 @@ object JoiAssistant {
 
         val matchedByTitleIdx = findBestTitleMatchIndex(normAnswer, sel.choices.map { it.episode.title })
         if (matchedByTitleIdx != null) {
-            val chosen = sel.choices[matchedByTitleIdx]
+            val chosen = sel.choices.get(matchedByTitleIdx)
             val humanNum = matchedByTitleIdx + 1
             pendingEpisodeSelection = null
             withContext(Dispatchers.Main) {
@@ -1309,7 +1304,7 @@ object JoiAssistant {
 
         val num = extractSelectionNumber(normAnswer)
         val chosenPreset: PodcastPreset? = when {
-            num != null && num in 1..Catalog.podcasts.size -> Catalog.podcasts[num - 1]
+            num != null && num in 1..Catalog.podcasts.size -> Catalog.podcasts.get(num - 1)
             else -> matchPodcastInText(normAnswer)
         }
 
@@ -1340,7 +1335,6 @@ object JoiAssistant {
         norm: String,
         allowVoiceReply: Boolean
     ): Boolean {
-        // Nie przechwytuj komend przewijania / skoku do godzin, minut, sekund ani glosnosci!
         if (
             norm.contains("sekund") || norm.contains("minut") || norm.contains("godzin") ||
             norm.contains("kwadrans") || norm.contains("poltorej") || norm.contains("pol godziny") ||
@@ -1357,11 +1351,10 @@ object JoiAssistant {
         val mentionsPodcastChannel = (norm.contains("podcast") || norm.contains("kanal")) && !mentionsEpisode
         val mentionsRadioStation = (norm.contains("stacj") || norm.contains("radio")) && matchedPodcast == null && !mentionsEpisode
 
-        // A. Zmiana kanalu podcastu wedlug jego numeru w katalogu (1..9)
         if (mentionsPodcastChannel && matchedPodcast == null) {
             val num = extractSelectionNumber(norm)
             if (num != null && num in 1..Catalog.podcasts.size) {
-                val preset = Catalog.podcasts[num - 1]
+                val preset = Catalog.podcasts.get(num - 1)
                 withContext(Dispatchers.Main) {
                     RadioCommander.playPodcastLatest(preset, speakConfirm = false)
                 }
@@ -1372,11 +1365,10 @@ object JoiAssistant {
             }
         }
 
-        // B. Zmiana stacji radiowej wedlug numeru w katalogu (1..11)
         if (mentionsRadioStation && Catalog.radios.none { norm.contains(normalizePl(it.name)) }) {
             val num = extractSelectionNumber(norm)
             if (num != null && num in 1..Catalog.radios.size && num <= 11) {
-                val station = Catalog.radios[num - 1]
+                val station = Catalog.radios.get(num - 1)
                 withContext(Dispatchers.Main) {
                     RadioCommander.playRadioPreset(station, speakConfirm = false)
                 }
@@ -1387,7 +1379,6 @@ object JoiAssistant {
             }
         }
 
-        // C. Wybor konkretnego odcinka po numerze
         val bareNumberCommand = !mentionsPodcastChannel && !mentionsRadioStation &&
             (norm.startsWith("numer ") || isPureOrdinalOrNumber(norm))
         if (mentionsEpisode || (matchedPodcast != null && extractSelectionNumber(stripPodcastNameFromNorm(norm, matchedPodcast)) != null) || bareNumberCommand) {
@@ -1427,7 +1418,7 @@ object JoiAssistant {
             } else if (bareNumberCommand) {
                 val stNum = extractSelectionNumber(norm)
                 if (stNum != null && stNum in 1..Catalog.radios.size) {
-                    val station = Catalog.radios[stNum - 1]
+                    val station = Catalog.radios.get(stNum - 1)
                     withContext(Dispatchers.Main) {
                         RadioCommander.playRadioPreset(station, speakConfirm = false)
                     }
@@ -1439,14 +1430,13 @@ object JoiAssistant {
             }
         }
 
-        // D. Wyszukanie odcinka danego podcastu po slowach z tytulu
         if (matchedPodcast != null) {
             val topicNorm = extractTopicRemainderForPodcast(cleanedRaw, matchedPodcast)
             if (topicNorm.length >= 4) {
                 val allEps = fetchDatedEpisodesForPodcast(matchedPodcast)
                 val matchIdx = findBestTitleMatchIndex(topicNorm, allEps.map { it.episode.title })
                 if (matchIdx != null) {
-                    val chosen = allEps[matchIdx]
+                    val chosen = allEps.get(matchIdx)
                     withContext(Dispatchers.Main) {
                         RadioCommander.playPodcastEpisode(matchedPodcast, chosen.episode, autoResume = true, speakConfirm = false)
                     }
@@ -1466,7 +1456,6 @@ object JoiAssistant {
 
     private suspend fun applyExtendedDecisionWithSpeechFeedback(
         decision: JoiDecision,
-        cleanedRaw: String,
         norm: String
     ): String? {
         when (decision.action) {
@@ -1474,7 +1463,6 @@ object JoiAssistant {
                 val targetMs = decision.target.toLongOrNull() ?: return "Nie rozpoznałam czasu odcinka"
                 val requestedPodcast = matchPodcastInText(norm)
 
-                // Jesli uzytkownik podal od razu nazwe podcastu i czas (np. "Włącz Górczyka od 1 godziny 15 minut"):
                 if (requestedPodcast != null && RadioCommander.currentPodcastPreset?.name != requestedPodcast.name) {
                     val eps = fetchDatedEpisodesForPodcast(requestedPodcast)
                     val ep = eps.firstOrNull()?.episode
@@ -1528,7 +1516,7 @@ object JoiAssistant {
                         val sec = clampedMs / 1000L
                         val clockLabel = formatClockPosition(sec)
                         RadioCommander.onProgressTick?.invoke(clampedMs, knownDur ?: 0L)
-                        RadioCommander.updateStatus(pod.name, "CZAS [$clockLabel] • ${ep?.title.orEmpty()}")
+                        RadioCommander.updateStatus(pod.name, "CZAS ($clockLabel) • ${ep?.title.orEmpty()}")
 
                         if (knownDur != null && targetMs > knownDur) {
                             "Odcinek jest krótszy — ustawiam na ${formatSpeechDuration(sec)}"
@@ -1547,7 +1535,7 @@ object JoiAssistant {
                     val base = if (curIdx < 0) 0 else curIdx
                     (base - 1 + Catalog.podcasts.size) % Catalog.podcasts.size
                 }
-                val target = Catalog.podcasts[nextIdx]
+                val target = Catalog.podcasts.get(nextIdx)
                 withContext(Dispatchers.Main) {
                     RadioCommander.playPodcastLatest(target, speakConfirm = false)
                 }
@@ -1565,7 +1553,7 @@ object JoiAssistant {
                         } else {
                             (curIdx - 1 + eps.size) % eps.size
                         }
-                        val chosen = eps[targetIdx]
+                        val chosen = eps.get(targetIdx)
                         withContext(Dispatchers.Main) {
                             RadioCommander.playPodcastEpisode(pod, chosen.episode, autoResume = true, speakConfirm = false)
                         }
@@ -1589,7 +1577,6 @@ object JoiAssistant {
             return JoiDecision("resume", "", -1, "Wznawiam odtwarzanie")
         }
 
-        // 1. Wyciszanie / odblokowanie glosu asystentki Joi
         if (norm.contains("wycisz glos") || norm.contains("zamknij sie") || norm.contains("badz cicho") || norm == "wycisz") {
             return JoiDecision("mute", "", -1, "")
         }
@@ -1597,7 +1584,6 @@ object JoiAssistant {
             return JoiDecision("unmute", "", -1, "Głos aktywny")
         }
 
-        // 2. Zatrzymywanie / Pauza
         if (
             norm == "stop" || norm == "pauza" || norm == "zatrzymaj" || norm == "wstrzymaj" ||
             norm.startsWith("zatrzymaj ") || norm.startsWith("wstrzymaj ") ||
@@ -1607,7 +1593,6 @@ object JoiAssistant {
             return JoiDecision("pause", "", -1, "Zatrzymano")
         }
 
-        // 3. Od poczatku odcinka (00:00)
         if (
             norm.contains("od poczatku") || norm.contains("na poczatek") ||
             norm.contains("do poczatku") || norm.contains("od nowa") || norm == "restart"
@@ -1615,7 +1600,6 @@ object JoiAssistant {
             return JoiDecision("seek_start", "", -1, "Od początku odcinka")
         }
 
-        // 4. Wznawianie odtwarzania
         if (
             norm == "wznow" || norm == "kontynuuj" || norm == "graj" || norm == "odtwarzaj" || norm == "start" ||
             norm == "wznow odtwarzanie" || norm == "graj dalej"
@@ -1623,8 +1607,7 @@ object JoiAssistant {
             return JoiDecision("resume", "", -1, "Wznawiam")
         }
 
-        // 5A. SKOK DO KONKRETNEJ GODZINY, MINUTY I SEKUNDY ODCINKA (np. "przewiń do 1 godziny 20 minut",
-        // "ustaw na 45 minutę", "skocz do 35 sekundy", "cofnij do 15 minuty", "przejdź do 1:25:30")
+        // SKOK DO KONKRETNEJ GODZINY, MINUTY I SEKUNDY ODCINKA
         val absoluteTargetSec = extractAbsoluteTargetSeconds(cleanedRaw, norm)
         if (absoluteTargetSec != null) {
             val clampedSec = absoluteTargetSec.coerceIn(0L, MAX_PODCAST_TIME_SEC)
@@ -1632,7 +1615,7 @@ object JoiAssistant {
             return JoiDecision("seek_to", ms.toString(), -1, "Ustawiam na ${formatSpeechDuration(clampedSec)}")
         }
 
-        // 5B. RELATYWNE COFANIE I PRZEWIJANIE O PODANĄ LICZBĘ GODZIN, MINUT I SEKUND
+        // RELATYWNE COFANIE I PRZEWIJANIE O PODANĄ LICZBĘ GODZIN, MINUT I SEKUND
         val isBackward = norm.contains("cofnij") || norm.contains("do tylu") || norm.contains("w tyl") ||
             (norm.contains("wstecz") && hasTimeIndicator(norm)) ||
             (norm.contains("wroc o ") && hasTimeIndicator(norm))
@@ -1653,7 +1636,6 @@ object JoiAssistant {
             return JoiDecision("seek_forward", ms.toString(), -1, "Przewijam o ${formatSpeechDuration(sec)}")
         }
 
-        // 6. Glosnosc
         if (norm.contains("glosnosc") || norm.contains("ustaw glos") || norm.contains("procent") || norm.endsWith("%")) {
             val pct = extractFirstNumber(norm)
             if (pct != null && pct in 1..100) {
@@ -1667,7 +1649,6 @@ object JoiAssistant {
             return JoiDecision("volume_down", "", -1, "Ciszej")
         }
 
-        // 7. Przelaczanie: nastepny / poprzedni
         val asksNext = norm == "nastepny" || norm == "nastepna" || norm == "nastepne" ||
             norm == "kolejny" || norm == "kolejna" || norm == "dalej" || norm == "zmien" ||
             norm.startsWith("nastepn") || norm.startsWith("kolejn") || norm.contains("zmien stacje") || norm.contains("zmien podcast")
@@ -1699,23 +1680,20 @@ object JoiAssistant {
             }
         }
 
-        // 8. Podcast po numerze w katalogu
         if ((norm.contains("podcast") || norm.contains("kanal")) && !norm.contains("odcinek")) {
             val num = extractSelectionNumber(norm)
             if (num != null && num in 1..Catalog.podcasts.size) {
-                val p = Catalog.podcasts[num - 1]
+                val p = Catalog.podcasts.get(num - 1)
                 return JoiDecision("play_podcast", p.name, -1, "Włączam podcast numer $num: ${p.name}")
             }
         }
 
-        // 9. Dopasowanie konkretnego podcastu z katalogu
         val matchedPodcast = matchPodcastInText(norm)
         if (matchedPodcast != null) {
             val idx = Catalog.podcasts.indexOf(matchedPodcast) + 1
             return JoiDecision("play_podcast", matchedPodcast.name, -1, "Włączam podcast numer $idx: ${matchedPodcast.name}")
         }
 
-        // 10. Dopasowanie konkretnej stacji radiowej z katalogu
         val matchedRadio = Catalog.radios.firstOrNull { r ->
             val rNorm = normalizePl(r.name)
             norm.contains(rNorm) || r.keywords.any { kw -> norm.contains(normalizePl(kw)) }
@@ -1724,7 +1702,6 @@ object JoiAssistant {
             return JoiDecision("play_station", matchedRadio.name, -1, "Włączam ${matchedRadio.name}")
         }
 
-        // 11. Otwarte wyszukiwanie podcastu lub stacji online
         val strippedQuery = stripActionVerbs(cleanedRaw)
         if (norm.contains("podcast") || norm.contains("odcinek")) {
             val podTarget = strippedQuery
@@ -1748,7 +1725,7 @@ object JoiAssistant {
 
     private suspend fun fetchDatedEpisodesForPodcast(preset: PodcastPreset): List<DatedEpisode> = withContext(Dispatchers.IO) {
         val now = System.currentTimeMillis()
-        datedFeedCache[preset.name]?.let { cached ->
+        datedFeedCache.get(preset.name)?.let { cached ->
             if (now - cached.fetchedAtMs <= FEED_CACHE_TTL_MS && cached.items.isNotEmpty()) {
                 return@withContext cached.items
             }
@@ -1763,7 +1740,7 @@ object JoiAssistant {
         for (feedUrl in feeds) {
             val parsed = parseDeepRssWithDates(feedUrl, maxCount = 200)
             if (parsed.isNotEmpty()) {
-                datedFeedCache[preset.name] = CachedDatedFeed(now, parsed)
+                datedFeedCache.put(preset.name, CachedDatedFeed(now, parsed))
                 return@withContext parsed
             }
         }
@@ -1777,7 +1754,7 @@ object JoiAssistant {
             )
         }
         if (mapped.isNotEmpty()) {
-            datedFeedCache[preset.name] = CachedDatedFeed(now, mapped)
+            datedFeedCache.put(preset.name, CachedDatedFeed(now, mapped))
         }
         mapped
     }
@@ -1926,12 +1903,12 @@ object JoiAssistant {
             "(?:od|miedzy|pomiedzy)?\\s*(\\d{1,2})[./-](\\d{1,2})(?:[./-](\\d{2,4}))?\\s*(?:do|a|-)\\s*(\\d{1,2})[./-](\\d{1,2})(?:[./-](\\d{2,4}))?"
         )
         numericRangeRegex.find(ascii)?.let { m ->
-            val d1 = m.groupValues.toIntOrNull()
-            val m1 = m.groupValues.toIntOrNull()
-            val y1Raw = m.groupValues.toIntOrNull()
-            val d2 = m.groupValues.toIntOrNull()
-            val m2 = m.groupValues.toIntOrNull()
-            val y2Raw = m.groupValues.toIntOrNull()
+            val d1 = m.groupValues.getOrNull(1)?.toIntOrNull()
+            val m1 = m.groupValues.getOrNull(2)?.toIntOrNull()
+            val y1Raw = m.groupValues.getOrNull(3)?.toIntOrNull()
+            val d2 = m.groupValues.getOrNull(4)?.toIntOrNull()
+            val m2 = m.groupValues.getOrNull(5)?.toIntOrNull()
+            val y2Raw = m.groupValues.getOrNull(6)?.toIntOrNull()
             val y2 = normalizeYear(y2Raw) ?: normalizeYear(y1Raw) ?: currentYear
             val y1 = normalizeYear(y1Raw) ?: if (m1 != null && m2 != null && m1 > m2) y2 - 1 else y2
             val start = safeLocalDate(y1, m1, d1)
@@ -1946,9 +1923,9 @@ object JoiAssistant {
             val singleNum = Regex("\\b(\\d{1,2})[./-](\\d{1,2})[./-](\\d{4})\\b").find(ascii)
             if (singleNum != null) {
                 val d = safeLocalDate(
-                    singleNum.groupValues.toIntOrNull(),
-                    singleNum.groupValues.toIntOrNull(),
-                    singleNum.groupValues.toIntOrNull()
+                    singleNum.groupValues.getOrNull(3)?.toIntOrNull(),
+                    singleNum.groupValues.getOrNull(2)?.toIntOrNull(),
+                    singleNum.groupValues.getOrNull(1)?.toIntOrNull()
                 )
                 if (d != null) {
                     return DateRangeFilter(d, d, "z dnia ${formatSpokenPolishDate(d)} ${d.year} roku")
@@ -1959,8 +1936,8 @@ object JoiAssistant {
 
         val rangeSplit = Regex("\\b(?:od|miedzy|pomiedzy)\\b\\s+(.+?)\\s+\\b(?:do|a)\\b\\s+(.+)").find(ascii)
         if (rangeSplit != null) {
-            val leftPart = rangeSplit.groupValues
-            val rightPart = rangeSplit.groupValues
+            val leftPart = rangeSplit.groupValues.getOrNull(1).orEmpty()
+            val rightPart = rangeSplit.groupValues.getOrNull(2).orEmpty()
             val leftSpec = extractPartialDate(leftPart)
             val rightSpec = extractPartialDate(rightPart)
 
@@ -2011,7 +1988,7 @@ object JoiAssistant {
         var monthIdx = -1
         var monthVal: Int? = null
         for (i in tokens.indices) {
-            val m = polishMonthToInt(tokens[i])
+            val m = polishMonthToInt(tokens.get(i))
             if (m != null) {
                 monthIdx = i
                 monthVal = m
@@ -2066,7 +2043,7 @@ object JoiAssistant {
             val thousands = 2000
             var rem = 0
             for (i in (tisIdx + 1) until min(tokens.size, tisIdx + 4)) {
-                val w = polishAnyNumberWordToLong(tokens[i])?.toInt()
+                val w = polishAnyNumberWordToLong(tokens.get(i))?.toInt()
                 if (w != null && w in 1..99) rem += w
             }
             val candidate = thousands + rem
@@ -2145,7 +2122,7 @@ object JoiAssistant {
             val pNorm = normalizePl(p.name)
             if (norm.contains(pNorm)) return p
             if (p.keywords.any { kw -> norm.contains(normalizePl(kw)) }) return p
-            val stems = podcastInflectedStems[p.name].orEmpty()
+            val stems = podcastInflectedStems.get(p.name).orEmpty()
             if (stems.any { stem -> norm.contains(stem) }) return p
         }
         return null
@@ -2154,7 +2131,7 @@ object JoiAssistant {
     private fun stripPodcastNameFromNorm(norm: String, preset: PodcastPreset): String {
         var res = norm.replace(normalizePl(preset.name), " ")
         preset.keywords.forEach { kw -> res = res.replace(normalizePl(kw), " ") }
-        podcastInflectedStems[preset.name].orEmpty().forEach { stem ->
+        podcastInflectedStems.get(preset.name).orEmpty().forEach { stem ->
             res = Regex("\\b${Regex.escape(stem)}[a-z]*\\b").replace(res, " ")
         }
         return res.replace(Regex("\\s+"), " ").trim()
@@ -2225,7 +2202,7 @@ object JoiAssistant {
     }
 
     private fun extractSelectionNumber(norm: String): Int? {
-        Regex("\\b(\\d{1,4})\\b").find(norm)?.groupValues?.get(1)?.toIntOrNull()?.let { return it }
+        Regex("\\b(\\d{1,4})\\b").find(norm)?.groupValues?.getOrNull(1)?.toIntOrNull()?.let { return it }
         val tokens = norm.split(Regex("\\s+")).filter { it.isNotBlank() }
         var acc = 0
         var any = false
@@ -2288,14 +2265,14 @@ object JoiAssistant {
 
     private fun parseColonTimestampSeconds(rawText: String): Long? {
         Regex("\\b(\\d{1,2}):(\\d{2}):(\\d{2})\\b").find(rawText)?.let { m ->
-            val h = m.groupValues.toLongOrNull() ?: return null
-            val min = m.groupValues.toLongOrNull() ?: return null
-            val s = m.groupValues.toLongOrNull() ?: return null
+            val h = m.groupValues.getOrNull(1)?.toLongOrNull() ?: return null
+            val min = m.groupValues.getOrNull(2)?.toLongOrNull() ?: return null
+            val s = m.groupValues.getOrNull(3)?.toLongOrNull() ?: return null
             if (min < 60L && s < 60L) return h * 3600L + min * 60L + s
         }
         Regex("\\b(\\d{1,3}):(\\d{2})\\b").find(rawText)?.let { m ->
-            val min = m.groupValues.toLongOrNull() ?: return null
-            val s = m.groupValues.toLongOrNull() ?: return null
+            val min = m.groupValues.getOrNull(1)?.toLongOrNull() ?: return null
+            val s = m.groupValues.getOrNull(2)?.toLongOrNull() ?: return null
             if (s < 60L) return min * 60L + s
         }
         return null
@@ -2312,22 +2289,13 @@ object JoiAssistant {
             .containsMatchIn(norm)
     }
 
-    /**
-     * Rozpoznaje komendy skoku do konkretnego miejsca na osi czasu odcinka
-     * (np. "przewiń do 1 godziny 20 minut", "ustaw na 45 minutę", "skocz do 30 sekundy",
-     * "cofnij do 15 minuty", "włącz od 20 minuty", "przejdź do 1:15:30").
-     * Zwraca docelowa pozycje w sekundach lub null, gdy komenda jest relatywna ("o 15 sekund").
-     */
     private fun extractAbsoluteTargetSeconds(cleanedRaw: String, norm: String): Long? {
-        // Wykluczamy glosnosc (np. "ustaw glosnosc na 50 procent")
         if (norm.contains("glosn") || norm.contains("procent") || norm.endsWith("%")) return null
 
-        // Jawne "o <czas>" (np. "przewin o 2 minuty", "cofnij o godzine", "do przodu o 30 sekund") = zawsze skok relatywny!
         val hasRelativePrepositionO = Regex("\\b(?:przewin|cofnij|przeskocz|skocz|dalej|wstecz|przodu|tylu)\\s+o\\s+").containsMatchIn(norm) ||
             norm.startsWith("o ")
         if (hasRelativePrepositionO) return null
 
-        // 1. Format zegarowy z dwukropkiem (np. "przewiń do 1:25:30", "ustaw 42:15", "o 1:20:00" po wykluczeniu powyzszego)
         val colonSec = parseColonTimestampSeconds(cleanedRaw)
         if (colonSec != null) {
             val hasRelativeDirectionOnly = (norm.contains("do przodu") || norm.contains("do tylu") || norm.contains("cofnij ")) &&
@@ -2335,7 +2303,6 @@ object JoiAssistant {
             if (!hasRelativeDirectionOnly) return colonSec
         }
 
-        // Usuwamy zwroty kierunkowe "do przodu" / "do tylu", aby nie pomylic ich z przyimkiem "do <czasu>"
         val strippedDirections = norm
             .replace("do przodu", " ")
             .replace("do tylu", " ")
@@ -2346,9 +2313,6 @@ object JoiAssistant {
 
         if (!hasExplicitTimeUnitWords(strippedDirections)) return null
 
-        // Sprawdzamy wzorce wskazujace na konkretny punkt w odcinku:
-        // - przyimki miejsca na osi czasu: "do <czas>", "na <czas>", "od <czas>", "w <czas>"
-        // - czasowniki ustawiania pozycji: "ustaw <czas>", "przejdz <czas>", "skocz <czas>"
         val absTailMatch = Regex(
             "\\b(?:do|na|od|w)\\s+(?!poczatk|konc|nowa)(.+)$"
         ).find(strippedDirections)
@@ -2357,8 +2321,8 @@ object JoiAssistant {
             Regex("\\b(?:ustaw|nastaw|przejdz|skocz)\\s+(?:czas\\s+)?(.+)$").find(strippedDirections)
         } else null
 
-        val timePhrase = absTailMatch?.groupValues?.get(1)
-            ?: directSetVerbMatch?.groupValues?.get(1)
+        val timePhrase = absTailMatch?.groupValues?.getOrNull(1)
+            ?: directSetVerbMatch?.groupValues?.getOrNull(1)
             ?: return null
 
         if (!hasExplicitTimeUnitWords(timePhrase)) return null
@@ -2372,11 +2336,6 @@ object JoiAssistant {
         return if (parsed != null && parsed > 0L) parsed else defaultSeconds
     }
 
-    /**
-     * Uniwersalny parser polskiego czasu obsługujący godziny, minuty i sekundy
-     * zapisane cyframi oraz słownie (liczebniki główne i porządkowe we wszystkich przypadkach),
-     * a także zwroty potoczne ("półtorej godziny", "pół godziny", "kwadrans", "półtorej minuty", "pół minuty").
-     */
     private fun parsePolishTimeExpressionSeconds(
         normFragment: String,
         allowBareNumberWithoutUnit: Boolean
@@ -2405,11 +2364,11 @@ object JoiAssistant {
         for (tok in tokens) {
             if (tok == "i" || tok == "oraz" || tok == "z" || tok == "ze") continue
 
-            // Obsluga sklejonych zapisow typu "1h", "45m", "30s", "20min", "15sek"
             val inlineUnit = Regex("^(\\d+)(godz|h|min|m|sek|s)$").find(tok)
             if (inlineUnit != null) {
-                val v = inlineUnit.groupValues.toLongOrNull() ?: 0L
-                when (inlineUnit.groupValues) {
+                val v = inlineUnit.groupValues.getOrNull(1)?.toLongOrNull() ?: 0L
+                val u = inlineUnit.groupValues.getOrNull(2).orEmpty()
+                when (u) {
                     "godz", "h" -> {
                         totalSeconds += v * 3600L
                         lastUnit = "h"
@@ -2464,7 +2423,6 @@ object JoiAssistant {
             }
         }
 
-        // Dopelnienie skrotowej mowy potocznej np. "do 1 godziny 20" (= 1h 20m) lub "do 15 minuty 30" (= 15m 30s)
         if (hasNum) {
             when {
                 matchedAnyUnit && lastUnit == "h" -> totalSeconds += accNum * 60L
@@ -2480,7 +2438,7 @@ object JoiAssistant {
     }
 
     private fun extractFirstNumber(norm: String): Int? {
-        Regex("(\\d{1,3})").find(norm)?.groupValues?.get(1)?.toIntOrNull()?.let { return it }
+        Regex("(\\d{1,3})").find(norm)?.groupValues?.getOrNull(1)?.toIntOrNull()?.let { return it }
         var sum = 0
         var any = false
         for (tok in norm.split(Regex("\\s+"))) {
