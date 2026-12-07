@@ -1,22 +1,17 @@
 package pl.majsterradio
 
+import android.app.NotificationManager
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
-import android.content.res.Configuration
+import android.content.IntentFilter
 import android.media.AudioAttributes
-import android.media.AudioDeviceCallback
-import android.media.AudioDeviceInfo
 import android.media.AudioFormat
 import android.media.AudioManager
-import android.media.AudioRecord
 import android.media.AudioTrack
-import android.media.MediaRecorder
 import android.media.audiofx.PresetReverb
 import android.os.Build
 import android.os.Bundle
-import android.os.Handler
-import android.os.Looper
-import android.os.ParcelFileDescriptor
 import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
@@ -28,7 +23,6 @@ import android.util.Xml
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
@@ -60,7 +54,6 @@ import kotlin.math.PI
 import kotlin.math.exp
 import kotlin.math.min
 import kotlin.math.sin
-import kotlin.math.sqrt
 
 object JoiAssistant {
 
@@ -80,11 +73,12 @@ object JoiAssistant {
     private var ttsEngine: TextToSpeech? = null
     @Volatile private var ttsReady = false
     private var activeRecognizer: SpeechRecognizer? = null
+    @Volatile private var activeSpeechDeferred: CompletableDeferred<String>? = null
     @Volatile private var activeTrack: AudioTrack? = null
     @Volatile private var abortSpeechFlag = false
 
     private val voiceSessionActive = AtomicBoolean(false)
-    @Volatile private var btScoRoutingActive = false
+    private val standbySessionRunning = AtomicBoolean(false)
 
     @Volatile var isBusyListeningOrSpeaking: Boolean = false
         private set
@@ -165,12 +159,27 @@ object JoiAssistant {
 
     fun hasApiKey(ctx: Context): Boolean = true
 
+    // Sprawdza wyciszenie w aplikacji (🔇) ORAZ wszystkie tryby wyciszenia telefonu:
+    // Wyciszony (SILENT), Wibracje (VIBRATE), Nie przeszkadzac (DND) oraz glosnosc multimediow = 0!
     fun canMakeSound(ctx: Context? = appCtx): Boolean {
         if (RadioCommander.ttsMuted) return false
         val c = ctx ?: return false
         return try {
             val am = c.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return false
-            if (am.ringerMode == AudioManager.RINGER_MODE_SILENT) return false
+
+            if (am.ringerMode != AudioManager.RINGER_MODE_NORMAL) return false
+
+            val nm = c.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+            if (nm != null) {
+                val filter = nm.currentInterruptionFilter
+                if (
+                    filter == NotificationManager.INTERRUPTION_FILTER_NONE ||
+                    filter == NotificationManager.INTERRUPTION_FILTER_ALARMS
+                ) {
+                    return false
+                }
+            }
+
             if (am.isStreamMute(AudioManager.STREAM_MUSIC)) return false
             val musicVol = am.getStreamVolume(AudioManager.STREAM_MUSIC)
             musicVol > 0
@@ -195,10 +204,28 @@ object JoiAssistant {
         }
     }
 
+    fun cancelActiveStandbySessionNow() {
+        abortSpeechFlag = true
+        activeSpeechDeferred?.complete("")
+        stopSpeakingNow()
+        scope.launch(Dispatchers.Main) {
+            runCatching {
+                activeRecognizer?.cancel()
+                activeRecognizer?.destroy()
+                activeRecognizer = null
+            }
+        }
+        RadioCommander.setAudioDucked(false)
+    }
+
     fun init(context: Context) {
         if (appCtx != null) return
         val ctx = context.applicationContext
         appCtx = ctx
+
+        resetCommunicationModeToNormal(ctx)
+        registerSystemMuteWatcher(ctx)
+        startStandbyAbortMonitor(ctx)
 
         scope.launch {
             listOf("vosk_pl_model", "vosk_pl_022", "joi_piper_pl", "joi_piper_pl_v2", "joi_whisper_pl").forEach { dirName ->
@@ -214,125 +241,61 @@ object JoiAssistant {
                 }
             }
         }
-
-        startBluetoothHandsFreeSupervisor(ctx)
-    }
-
-    // ========================================================================
-    // BEZPIECZNY MOSTEK BLUETOOTH HANDS-FREE (AKTYWNY TYLKO W TRYBIE NOIR)
-    // Nie rusza Android Auto ani zwyklego stereo A2DP, gdy TRYB NOIR jest wylaczony!
-    // ========================================================================
-
-    private fun startBluetoothHandsFreeSupervisor(ctx: Context) {
-        val mainHandler = Handler(Looper.getMainLooper())
-        runCatching {
-            val am = ctx.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
-            am?.registerAudioDeviceCallback(object : AudioDeviceCallback() {
-                override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>?) {
-                    syncBluetoothHandsFreeRouting(ctx)
-                }
-                override fun onAudioDevicesRemoved(removedDevices: Array<out AudioDeviceInfo>?) {
-                    syncBluetoothHandsFreeRouting(ctx)
-                }
-            }, mainHandler)
-        }
-
-        scope.launch {
-            while (isActive) {
-                syncBluetoothHandsFreeRouting(ctx)
-                delay(1800L)
-            }
-        }
-    }
-
-    private fun isCarUiModeActive(ctx: Context): Boolean {
-        return runCatching {
-            val uiMask = ctx.resources.configuration.uiMode and Configuration.UI_MODE_TYPE_MASK
-            uiMask == Configuration.UI_MODE_TYPE_CAR
-        }.getOrDefault(false)
-    }
-
-    private fun findBluetoothMicDevice(am: AudioManager): AudioDeviceInfo? {
-        return runCatching {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                am.availableCommunicationDevices.firstOrNull { dev ->
-                    dev.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
-                        dev.type == AudioDeviceInfo.TYPE_BLE_HEADSET
-                }
-            } else {
-                am.getDevices(AudioManager.GET_DEVICES_INPUTS).firstOrNull { dev ->
-                    dev.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO
-                }
-            }
-        }.getOrNull()
     }
 
     @Suppress("DEPRECATION")
-    private fun syncBluetoothHandsFreeRouting(ctx: Context) {
-        val am = ctx.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
-        val shouldRouteBt = RadioCommander.guardEnabled && !isCarUiModeActive(ctx)
-
-        if (!shouldRouteBt) {
-            if (btScoRoutingActive) {
-                btScoRoutingActive = false
-                runCatching {
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                        am.clearCommunicationDevice()
-                    } else {
-                        am.isBluetoothScoOn = false
-                        am.stopBluetoothSco()
-                    }
-                    if (am.mode == AudioManager.MODE_IN_COMMUNICATION) {
-                        am.mode = AudioManager.MODE_NORMAL
-                    }
-                }
+    private fun resetCommunicationModeToNormal(ctx: Context) {
+        runCatching {
+            val am = ctx.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return@runCatching
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                am.clearCommunicationDevice()
             }
-            return
-        }
-
-        val btDev = findBluetoothMicDevice(am)
-        if (btDev == null) {
-            if (btScoRoutingActive) {
-                btScoRoutingActive = false
-                runCatching {
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                        am.clearCommunicationDevice()
-                    } else {
-                        am.isBluetoothScoOn = false
-                        am.stopBluetoothSco()
-                    }
-                    am.mode = AudioManager.MODE_NORMAL
-                }
-                updateNoirGuardBanner("AKTYWNY • POWIEDZ „JOI”")
+            if (am.isBluetoothScoOn) {
+                am.isBluetoothScoOn = false
+                am.stopBluetoothSco()
             }
-            return
-        }
-
-        if (!btScoRoutingActive) {
-            val activated = runCatching {
-                am.mode = AudioManager.MODE_IN_COMMUNICATION
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                    am.setCommunicationDevice(btDev)
-                } else {
-                    am.startBluetoothSco()
-                    am.isBluetoothScoOn = true
-                    true
-                }
-            }.getOrDefault(false)
-
-            if (activated) {
-                btScoRoutingActive = true
-                updateNoirGuardBanner("BT HANDS-FREE • MÓW „JOI”")
+            if (am.mode == AudioManager.MODE_IN_COMMUNICATION) {
+                am.mode = AudioManager.MODE_NORMAL
             }
         }
     }
 
-    private fun updateNoirGuardBanner(label: String) {
-        if (!RadioCommander.guardEnabled || RadioCommander.guardStatusText == label) return
-        Handler(Looper.getMainLooper()).post {
-            if (RadioCommander.guardEnabled) {
-                RadioCommander.guardStatusText = label
-                RadioCommander.onStateChanged?.invoke()
+    private fun registerSystemMuteWatcher(ctx: Context) {
+        runCatching {
+            val filter = IntentFilter().apply {
+                addAction(AudioManager.RINGER_MODE_CHANGED_ACTION)
+                addAction(NotificationManager.ACTION_INTERRUPTION_FILTER_CHANGED)
+                addAction("android.media.VOLUME_CHANGED_ACTION")
+                addAction(AudioManager.ACTION_AUDIO_BECOMING_NOISY)
+            }
+            val receiver = object : BroadcastReceiver() {
+                override fun onReceive(context: Context?, intent: Intent?) {
+                    if (!canMakeSound(ctx)) {
+                        stopSpeakingNow()
+                    }
+                }
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                ctx.registerReceiver(receiver, filter, Context.RECEIVER_NOT_EXPORTED)
+            } else {
+                ctx.registerReceiver(receiver, filter)
+            }
+        }
+    }
+
+    private fun startStandbyAbortMonitor(ctx: Context) {
+        scope.launch {
+            var wasGuardEnabled = false
+            while (isActive) {
+                val guardNow = RadioCommander.guardEnabled
+                if (wasGuardEnabled && !guardNow) {
+                    if (standbySessionRunning.get()) {
+                        cancelActiveStandbySessionNow()
+                    }
+                    resetCommunicationModeToNormal(ctx)
+                }
+                wasGuardEnabled = guardNow
+                delay(200L)
             }
         }
     }
@@ -444,7 +407,7 @@ object JoiAssistant {
                 } else null
 
                 if (parsedWav != null && parsedWav.first.isNotEmpty()) {
-                    playHolographicPcm(parsedWav.first, parsedWav.second, withChime)
+                    playHolographicPcm(ctx, parsedWav.first, parsedWav.second, withChime)
                 } else if (!abortSpeechFlag && canMakeSound(ctx)) {
                     val fallbackId = "joi_direct_${uttCounter.getAndIncrement()}"
                     val fbDef = CompletableDeferred<Boolean>()
@@ -528,8 +491,8 @@ object JoiAssistant {
         }
     }
 
-    private fun playHolographicPcm(samples: FloatArray, sampleRate: Int, withChime: Boolean) {
-        if (!canMakeSound()) return
+    private fun playHolographicPcm(ctx: Context, samples: FloatArray, sampleRate: Int, withChime: Boolean) {
+        if (!canMakeSound(ctx)) return
         val sr = sampleRate.coerceIn(8000, 48000)
         val processed = applyBladeRunnerDsp(samples, sr, withChime)
         val minBuf = AudioTrack.getMinBufferSize(
@@ -538,17 +501,11 @@ object JoiAssistant {
             AudioFormat.ENCODING_PCM_16BIT
         ).coerceAtLeast(4096)
 
-        val usageAttr = if (btScoRoutingActive) {
-            AudioAttributes.USAGE_VOICE_COMMUNICATION
-        } else {
-            AudioAttributes.USAGE_MEDIA
-        }
-
         val track = runCatching {
             AudioTrack.Builder()
                 .setAudioAttributes(
                     AudioAttributes.Builder()
-                        .setUsage(usageAttr)
+                        .setUsage(AudioAttributes.USAGE_MEDIA)
                         .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
                         .build()
                 )
@@ -578,7 +535,7 @@ object JoiAssistant {
             track.play()
             var idx = 0
             val chunk = 1024
-            while (idx < processed.size && !abortSpeechFlag && canMakeSound()) {
+            while (idx < processed.size && !abortSpeechFlag && canMakeSound(ctx)) {
                 val end = (idx + chunk).coerceAtMost(processed.size)
                 track.write(processed, idx, end - idx)
                 idx = end
@@ -594,10 +551,11 @@ object JoiAssistant {
     }
 
     fun playWakeChimeOnly() {
-        if (!canMakeSound()) return
+        val ctx = appCtx ?: return
+        if (!canMakeSound(ctx)) return
         val sr = 22050
         val empty = FloatArray(100)
-        playHolographicPcm(empty, sr, withChime = true)
+        playHolographicPcm(ctx, empty, sr, withChime = true)
     }
 
     private fun applyBladeRunnerDsp(raw: FloatArray, sr: Int, withChime: Boolean): ShortArray {
@@ -670,7 +628,7 @@ object JoiAssistant {
                 withContext(Dispatchers.Main) { onTranscript?.invoke(spoken) }
                 val outcome = executeConversationalTurn(spoken, allowVoiceReply = true)
                 if (outcome.shouldListenFollowUp) {
-                    runFollowUpSelectionLoop(appContext, outcome.followUpPromptBanner, onTranscript)
+                    runFollowUpSelectionLoop(appContext, outcome.followUpPromptBanner, onTranscript, checkGuard = false)
                 }
             } catch (e: Throwable) {
                 Log.e(TAG, "Interactive listen error: ${e.message}")
@@ -683,27 +641,32 @@ object JoiAssistant {
     }
 
     suspend fun triggerStandbyWakeSession(ctx: Context) {
-        if (isBusyListeningOrSpeaking) return
+        if (!RadioCommander.guardEnabled || isBusyListeningOrSpeaking) return
         val appContext = ctx.applicationContext
         init(appContext)
         if (!voiceSessionActive.compareAndSet(false, true)) return
+        standbySessionRunning.set(true)
         setBusyState(true)
         RadioCommander.setAudioDucked(true)
         try {
+            if (!RadioCommander.guardEnabled) return
             playWakeChimeOnly()
             RadioCommander.updateStatus("CZUWANIE JOI", "Słucham polecenia...")
             val spoken = recognizePolishSpeechHeadless(appContext, onPartial = null)
+            if (!RadioCommander.guardEnabled) return
+
             if (spoken.length >= 2) {
                 val norm = normalizePl(spoken)
 
                 if (isPureWakeGreeting(norm)) {
+                    if (!RadioCommander.guardEnabled) return
                     RadioCommander.updateStatus("JOI SŁUCHA", "Podaj polecenie głosowe...")
                     playWakeChimeOnly()
                     val cmdAfterWake = recognizePolishSpeechHeadless(appContext, onPartial = null)
-                    if (cmdAfterWake.isNotBlank()) {
+                    if (RadioCommander.guardEnabled && cmdAfterWake.isNotBlank()) {
                         val outcome = executeConversationalTurn(cmdAfterWake, allowVoiceReply = true)
-                        if (outcome.shouldListenFollowUp) {
-                            runFollowUpSelectionLoop(appContext, outcome.followUpPromptBanner, onTranscript = null)
+                        if (outcome.shouldListenFollowUp && RadioCommander.guardEnabled) {
+                            runFollowUpSelectionLoop(appContext, outcome.followUpPromptBanner, onTranscript = null, checkGuard = true)
                         }
                     }
                     return
@@ -726,13 +689,14 @@ object JoiAssistant {
                     Catalog.radios.any { r -> r.keywords.any { norm.contains(normalizePl(it)) } }
                 ) {
                     val outcome = executeConversationalTurn(spoken, allowVoiceReply = true)
-                    if (outcome.shouldListenFollowUp) {
-                        runFollowUpSelectionLoop(appContext, outcome.followUpPromptBanner, onTranscript = null)
+                    if (outcome.shouldListenFollowUp && RadioCommander.guardEnabled) {
+                        runFollowUpSelectionLoop(appContext, outcome.followUpPromptBanner, onTranscript = null, checkGuard = true)
                     }
                 }
             }
         } catch (_: Throwable) {
         } finally {
+            standbySessionRunning.set(false)
             voiceSessionActive.set(false)
             RadioCommander.setAudioDucked(false)
             setBusyState(false)
@@ -750,11 +714,13 @@ object JoiAssistant {
     private suspend fun runFollowUpSelectionLoop(
         appContext: Context,
         banner: String,
-        onTranscript: ((String) -> Unit)?
+        onTranscript: ((String) -> Unit)?,
+        checkGuard: Boolean
     ) {
         var rounds = 0
         var activeBanner = banner
         while (rounds < 2 && !abortSpeechFlag && hasValidPendingSelection()) {
+            if (checkGuard && !RadioCommander.guardEnabled) return
             rounds++
             delay(320L)
             playWakeChimeOnly()
@@ -762,6 +728,7 @@ object JoiAssistant {
                 RadioCommander.updateStatus("JOI CZEKA NA WYBÓR", activeBanner)
             }
             val answer = recognizePolishSpeechHeadless(appContext, onPartial = onTranscript)
+            if (checkGuard && !RadioCommander.guardEnabled) return
             if (answer.isBlank()) {
                 RadioCommander.updateStatus(
                     RadioCommander.channelTitle,
@@ -787,25 +754,11 @@ object JoiAssistant {
         onPartial: ((String) -> Unit)?
     ): String {
         val resultDef = CompletableDeferred<String>()
+        activeSpeechDeferred = resultDef
         val retriedStandardMode = AtomicBoolean(false)
         val receivedAnySpeech = AtomicBoolean(false)
 
-        val useBtPipe = btScoRoutingActive && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
-        var btPipeReadEnd: ParcelFileDescriptor? = null
-        var btPipeJob: Job? = null
-
-        if (useBtPipe) {
-            runCatching {
-                val pipe = ParcelFileDescriptor.createPipe()
-                btPipeReadEnd = pipe.get(0)
-                val writeEnd = pipe.get(1)
-                btPipeJob = startBluetoothMicPipePump(writeEnd)
-            }.onFailure {
-                btPipeReadEnd = null
-            }
-        }
-
-        fun createSpeechIntent(preferOffline: Boolean, audioPipe: ParcelFileDescriptor?): Intent {
+        fun createSpeechIntent(preferOffline: Boolean): Intent {
             return Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
                 putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
                 putExtra(RecognizerIntent.EXTRA_LANGUAGE, "pl-PL")
@@ -815,12 +768,6 @@ object JoiAssistant {
                 putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, preferOffline)
                 putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1500L)
                 putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 1150L)
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && audioPipe != null) {
-                    putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE, audioPipe)
-                    putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_CHANNEL_COUNT, 1)
-                    putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_ENCODING, AudioFormat.ENCODING_PCM_16BIT)
-                    putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_SAMPLING_RATE, 16000)
-                }
             }
         }
 
@@ -844,18 +791,13 @@ object JoiAssistant {
                     }
                     override fun onRmsChanged(rmsdB: Float) {}
                     override fun onBufferReceived(buffer: ByteArray?) {}
-                    override fun onEndOfSpeech() {
-                        btPipeJob?.cancel()
-                    }
+                    override fun onEndOfSpeech() {}
 
                     override fun onError(error: Int) {
-                        val recoverable = (error == 12 || error == 13 || error == SpeechRecognizer.ERROR_CLIENT)
-                        if (recoverable && !receivedAnySpeech.get() && retriedStandardMode.compareAndSet(false, true)) {
-                            btPipeJob?.cancel()
-                            runCatching { btPipeReadEnd?.close() }
-                            btPipeReadEnd = null
+                        val offlineUnavailable = (error == 12 || error == 13 || error == SpeechRecognizer.ERROR_CLIENT)
+                        if (offlineUnavailable && !receivedAnySpeech.get() && retriedStandardMode.compareAndSet(false, true)) {
                             val restarted = runCatching {
-                                sr.startListening(createSpeechIntent(preferOffline = false, audioPipe = null))
+                                sr.startListening(createSpeechIntent(preferOffline = false))
                                 true
                             }.getOrDefault(false)
                             if (restarted) return
@@ -884,16 +826,14 @@ object JoiAssistant {
                     override fun onEvent(eventType: Int, params: Bundle?) {}
                 })
 
-                sr.startListening(createSpeechIntent(preferOffline = true, audioPipe = btPipeReadEnd))
+                sr.startListening(createSpeechIntent(preferOffline = true))
             }.onFailure {
                 if (!resultDef.isCompleted) resultDef.complete("")
             }
         }
 
         val spoken = withTimeoutOrNull(10_500L) { resultDef.await() }.orEmpty()
-
-        btPipeJob?.cancel()
-        runCatching { btPipeReadEnd?.close() }
+        activeSpeechDeferred = null
 
         withContext(Dispatchers.Main) {
             runCatching {
@@ -904,69 +844,6 @@ object JoiAssistant {
             }
         }
         return spoken
-    }
-
-    private fun startBluetoothMicPipePump(writeEnd: ParcelFileDescriptor): Job {
-        return scope.launch(Dispatchers.IO) {
-            val sr = 16000
-            val minBuf = AudioRecord.getMinBufferSize(
-                sr, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT
-            ).coerceAtLeast(3200)
-
-            var rec: AudioRecord? = null
-            val outStream = ParcelFileDescriptor.AutoCloseOutputStream(writeEnd)
-            try {
-                rec = AudioRecord(
-                    MediaRecorder.AudioSource.VOICE_COMMUNICATION,
-                    sr,
-                    AudioFormat.CHANNEL_IN_MONO,
-                    AudioFormat.ENCODING_PCM_16BIT,
-                    minBuf * 2
-                )
-                if (rec.state != AudioRecord.STATE_INITIALIZED) return@launch
-
-                rec.startRecording()
-                val shortBuf = ShortArray(1024)
-                val byteBuf = ByteArray(2048)
-                val startedAt = System.currentTimeMillis()
-                var heardVoice = false
-                var lastVoiceAt = startedAt
-
-                while (isActive && System.currentTimeMillis() - startedAt < 8800L) {
-                    val readCount = rec.read(shortBuf, 0, shortBuf.size)
-                    if (readCount <= 0) continue
-
-                    var sumSq = 0.0
-                    var bIdx = 0
-                    for (i in 0 until readCount) {
-                        val s = shortBuf.get(i).toInt()
-                        byteBuf.set(bIdx, (s and 0xFF).toByte())
-                        bIdx++
-                        byteBuf.set(bIdx, ((s shr 8) and 0xFF).toByte())
-                        bIdx++
-                        val v = s / 32768.0
-                        sumSq += v * v
-                    }
-                    outStream.write(byteBuf, 0, readCount * 2)
-
-                    val rms = sqrt(sumSq / readCount).toFloat()
-                    val now = System.currentTimeMillis()
-                    if (rms > 0.022f) {
-                        heardVoice = true
-                        lastVoiceAt = now
-                    } else if (heardVoice && now - lastVoiceAt > 1300L) {
-                        break
-                    } else if (!heardVoice && now - startedAt > 5200L) {
-                        break
-                    }
-                }
-            } catch (_: Throwable) {
-            } finally {
-                runCatching { rec?.stop() }
-                runCatching { rec?.release() }
-                runCatching { outStream.close() }
-            }
-        }
     }
 
     fun handleTypedCommand(ctx: Context, rawText: String, allowVoiceReply: Boolean = true) {
@@ -1607,7 +1484,6 @@ object JoiAssistant {
             return JoiDecision("resume", "", -1, "Wznawiam")
         }
 
-        // SKOK DO KONKRETNEJ GODZINY, MINUTY I SEKUNDY ODCINKA
         val absoluteTargetSec = extractAbsoluteTargetSeconds(cleanedRaw, norm)
         if (absoluteTargetSec != null) {
             val clampedSec = absoluteTargetSec.coerceIn(0L, MAX_PODCAST_TIME_SEC)
@@ -1615,7 +1491,6 @@ object JoiAssistant {
             return JoiDecision("seek_to", ms.toString(), -1, "Ustawiam na ${formatSpeechDuration(clampedSec)}")
         }
 
-        // RELATYWNE COFANIE I PRZEWIJANIE O PODANĄ LICZBĘ GODZIN, MINUT I SEKUND
         val isBackward = norm.contains("cofnij") || norm.contains("do tylu") || norm.contains("w tyl") ||
             (norm.contains("wstecz") && hasTimeIndicator(norm)) ||
             (norm.contains("wroc o ") && hasTimeIndicator(norm))
@@ -2009,45 +1884,57 @@ object JoiAssistant {
         return PartialDateSpec(day = dayVal, month = monthVal, year = yearVal)
     }
 
+    private fun tokenizeForDates(ascii: String): List<String> =
+        ascii.replace(Regex("[^a-z0-9\\s]"), " ")
+            .trim()
+            .split(Regex("\\s+"))
+            .filter { it.isNotBlank() }
+
+    private fun findAllMonthsInTokens(tokens: List<String>): List<Int> =
+        tokens.mapNotNull { polishMonthToInt(it) }
+
     private fun extractDayFromTokens(tokens: List<String>): Int? {
         if (tokens.isEmpty()) return null
-        for (t in tokens) {
-            val d = t.toIntOrNull()
-            if (d != null && d in 1..31) return d
+        for (i in tokens.indices.reversed()) {
+            val t = tokens.get(i)
+            val asInt = t.toIntOrNull()
+            if (asInt != null && asInt in 1..31) return asInt
         }
-        var sum = 0
-        var matched = false
-        for (t in tokens) {
-            val v = polishDayOrOrdinalWordToInt(t)
-            if (v != null && v in 1..31) {
-                if (sum in listOf(20, 30) && v in 1..9) {
-                    sum += v
-                } else {
-                    sum = v
-                }
-                matched = true
-            } else if (matched) {
-                break
+        for (i in 0 until tokens.size - 1) {
+            val tens = polishDayTokenToInt(tokens.get(i))
+            val ones = polishDayTokenToInt(tokens.get(i + 1))
+            if (tens != null && tens in listOf(20, 30) && ones != null && ones in 1..9) {
+                val sum = tens + ones
+                if (sum in 1..31) return sum
             }
         }
-        return sum.takeIf { matched && it in 1..31 }
+        for (i in tokens.indices.reversed()) {
+            val d = polishDayTokenToInt(tokens.get(i))
+            if (d != null && d in 1..31) return d
+        }
+        return null
     }
 
     private fun extractYearFromTokens(tokens: List<String>): Int? {
         for (t in tokens) {
-            val y = t.toIntOrNull()
-            if (y != null && y in 2010..2099) return y
+            val n = t.toIntOrNull()
+            if (n != null && n in 2015..2035) return n
         }
-        val tisIdx = tokens.indexOfFirst { it.startsWith("tysiac") }
-        if (tisIdx >= 0) {
-            val thousands = 2000
-            var rem = 0
-            for (i in (tisIdx + 1) until min(tokens.size, tisIdx + 4)) {
-                val w = polishAnyNumberWordToLong(tokens.get(i))?.toInt()
-                if (w != null && w in 1..99) rem += w
+        for (i in tokens.indices) {
+            if (tokens.get(i) == "dwa" && i + 1 < tokens.size && tokens.get(i + 1).startsWith("tysiac")) {
+                var acc = 2000
+                var j = i + 2
+                while (j < tokens.size && j <= i + 4) {
+                    val v = polishDayTokenToInt(tokens.get(j)) ?: polishWordToNumber(tokens.get(j))
+                    if (v != null && v in 1..99) {
+                        acc += v
+                        j++
+                    } else {
+                        break
+                    }
+                }
+                if (acc in 2015..2035) return acc
             }
-            val candidate = thousands + rem
-            if (candidate in 2010..2099) return candidate
         }
         return null
     }
@@ -2055,8 +1942,8 @@ object JoiAssistant {
     private fun normalizeYear(raw: Int?): Int? {
         if (raw == null) return null
         return when {
-            raw in 2010..2099 -> raw
-            raw in 10..99 -> 2000 + raw
+            raw in 2015..2035 -> raw
+            raw in 15..35 -> 2000 + raw
             else -> null
         }
     }
@@ -2066,28 +1953,19 @@ object JoiAssistant {
         return runCatching { LocalDate.of(year, month, day) }.getOrNull()
     }
 
-    private fun tokenizeForDates(ascii: String): List<String> {
-        return ascii.replace(Regex("[^a-z0-9\\s]"), " ")
-            .split(Regex("\\s+"))
-            .filter { it.isNotBlank() }
-    }
-
-    private fun findAllMonthsInTokens(tokens: List<String>): List<Int> =
-        tokens.mapNotNull { polishMonthToInt(it) }
-
-    private fun polishMonthToInt(token: String): Int? = when (token) {
-        "styczen", "stycznia", "styczniu", "styczniem" -> 1
-        "luty", "lutego", "lutym" -> 2
-        "marzec", "marca", "marcu", "marcem" -> 3
-        "kwiecien", "kwietnia", "kwietniu", "kwietniem" -> 4
-        "maj", "maja", "maju", "majem" -> 5
-        "czerwiec", "czerwca", "czerwcu", "czerwcem" -> 6
-        "lipiec", "lipca", "lipcu", "lipcem" -> 7
-        "sierpien", "sierpnia", "sierpniu", "sierpniem" -> 8
-        "wrzesien", "wrzesnia", "wrzesniu", "wrzesniem" -> 9
-        "pazdziernik", "pazdziernika", "pazdzierniku", "pazdziernikiem" -> 10
-        "listopad", "listopada", "listopadzie", "listopadem" -> 11
-        "grudzien", "grudnia", "grudniu", "grudniem" -> 12
+    private fun polishMonthToInt(token: String): Int? = when {
+        token.startsWith("stycz") -> 1
+        token.startsWith("luteg") || token == "luty" || token == "lutym" -> 2
+        token.startsWith("marz") || token.startsWith("marc") -> 3
+        token.startsWith("kwietn") || token.startsWith("kwiec") -> 4
+        token == "maj" || token == "maja" || token == "maju" || token == "majem" -> 5
+        token.startsWith("czerwc") || token.startsWith("czerw") -> 6
+        token.startsWith("lipc") || token.startsWith("lipi") -> 7
+        token.startsWith("sierpn") || token.startsWith("sierp") -> 8
+        token.startsWith("wrzesn") || token.startsWith("wrzes") -> 9
+        token.startsWith("pazdziernik") -> 10
+        token.startsWith("listopad") -> 11
+        token.startsWith("grudn") || token.startsWith("grudz") -> 12
         else -> null
     }
 
@@ -2107,14 +1985,281 @@ object JoiAssistant {
         else -> ""
     }
 
+    private fun polishDayTokenToInt(w: String): Int? = when {
+        w.startsWith("pierwsz") || w == "jeden" -> 1
+        w.startsWith("drug") || w == "dwa" -> 2
+        w.startsWith("trzec") || w == "trzy" -> 3
+        w.startsWith("czwart") || w == "cztery" -> 4
+        w.startsWith("piat") || w == "piec" -> 5
+        w.startsWith("szost") || w == "szesc" -> 6
+        w.startsWith("siodm") || w == "siedem" -> 7
+        w.startsWith("osm") || w == "osiem" -> 8
+        w.startsWith("dziewiat") || w == "dziewiec" -> 9
+        w.startsWith("dziesiat") || w == "dziesiec" -> 10
+        w.startsWith("jedenast") || w == "jedenascie" -> 11
+        w.startsWith("dwunast") || w == "dwanascie" -> 12
+        w.startsWith("trzynast") || w == "trzynascie" -> 13
+        w.startsWith("czternast") || w == "czternascie" -> 14
+        w.startsWith("pietnast") || w == "pietnascie" -> 15
+        w.startsWith("szesnast") || w == "szesnascie" -> 16
+        w.startsWith("siedemnast") || w == "siedemnascie" -> 17
+        w.startsWith("osiemnast") || w == "osiemnascie" -> 18
+        w.startsWith("dziewietnast") || w == "dziewietnascie" -> 19
+        w.startsWith("dwudziest") || w == "dwadziescia" -> 20
+        w.startsWith("trzydziest") || w == "trzydziesci" -> 30
+        else -> null
+    }
+
     private fun formatShortPolishDate(d: LocalDate): String =
-        "${d.dayOfMonth} ${polishMonthGenitive(d.monthValue)} ${d.year}"
+        "%02d.%02d.%04d".format(Locale.ROOT, d.dayOfMonth, d.monthValue, d.year)
 
     private fun formatSpokenPolishDate(d: LocalDate): String =
         "${d.dayOfMonth} ${polishMonthGenitive(d.monthValue)}"
 
     // ========================================================================
-    // DOPASOWYWANIE PODCASTÓW, NUMERÓW WYBORU I TYTUŁÓW ODCINKÓW
+    // PARSOWANIE CZASU ODCINKA (GODZINY, MINUTY, SEKUNDY: SKOK DO + RELATYWNIE)
+    // ========================================================================
+
+    private fun hasColonTimestamp(rawText: String): Boolean =
+        Regex("\\b\\d{1,2}:\\d{2}(?::\\d{2})?\\b").containsMatchIn(rawText)
+
+    private fun hasTimeIndicator(norm: String): Boolean =
+        norm.contains("godzin") || norm.contains("minut") || norm.contains("sekund") ||
+            norm.contains("poltorej") || norm.contains("pol godziny") ||
+            norm.contains("pol minuty") || norm.contains("kwadrans")
+
+    private fun parseColonTimestampSeconds(rawText: String): Long? {
+        val m = Regex("\\b(\\d{1,2}):(\\d{2})(?::(\\d{2}))?\\b").find(rawText) ?: return null
+        val g1 = m.groupValues.getOrNull(1)?.toLongOrNull() ?: return null
+        val g2 = m.groupValues.getOrNull(2)?.toLongOrNull() ?: return null
+        val g3Raw = m.groupValues.getOrNull(3)
+        return if (!g3Raw.isNullOrBlank()) {
+            val g3 = g3Raw.toLongOrNull() ?: 0L
+            g1 * 3600L + g2 * 60L + g3
+        } else {
+            g1 * 60L + g2
+        }
+    }
+
+    private fun extractAbsoluteTargetSeconds(cleanedRaw: String, norm: String): Long? {
+        if (norm.contains("glos") || norm.contains("procent") || norm.endsWith("%")) return null
+        if (parsePolishDateRange(cleanedRaw) != null) return null
+
+        val hasRelativePrep = Regex("\\b(?:o|do przodu|w przod|do tylu|w tyl|dalej o|wstecz o)\\b").containsMatchIn(norm)
+
+        // 1. Zapis zegarowy np. "przewiń do 1:25:30" lub "ustaw 42:15"
+        if (hasColonTimestamp(cleanedRaw) && !norm.contains(" o ")) {
+            val colonSec = parseColonTimestampSeconds(cleanedRaw)
+            if (colonSec != null) return colonSec
+        }
+
+        // 2. Jawne wskazanie punktu na osi czasu: "do ...", "na ...", "od ..."
+        val prepMatch = Regex("\\b(?:do|na|od)\\s+(?!przod|tyl|konc|poczatk|nowa)(.+)").find(norm)
+        if (prepMatch != null && !norm.contains(" o ")) {
+            val tailNorm = prepMatch.groupValues.getOrNull(1).orEmpty().trim()
+            if (hasTimeIndicator(tailNorm)) {
+                return parsePolishDurationSeconds(cleanedRaw, tailNorm, defaultSeconds = -1L).takeIf { it >= 0L }
+            }
+        }
+
+        // 3. Komenda "ustaw 45 minutę" / "przejdź 1 godzinę 10 minut"
+        if (!hasRelativePrep && Regex("\\b(?:ustaw|przejdz|skocz)\\b").containsMatchIn(norm) && hasTimeIndicator(norm)) {
+            return parsePolishDurationSeconds(cleanedRaw, norm, defaultSeconds = -1L).takeIf { it >= 0L }
+        }
+
+        return null
+    }
+
+    private fun parsePolishDurationSeconds(cleanedRaw: String, norm: String, defaultSeconds: Long): Long {
+        parseColonTimestampSeconds(cleanedRaw)?.let { return it }
+
+        if (norm.contains("poltorej godziny") || norm.contains("poltora godziny")) return 5400L
+        if (norm.contains("poltorej minuty") || norm.contains("poltora minuty")) return 90L
+
+        var totalSeconds = 0L
+        var matchedAny = false
+        var working = norm
+
+        if (working.contains("pol godziny")) {
+            totalSeconds += 1800L
+            matchedAny = true
+            working = working.replace("pol godziny", " ")
+        }
+        if (working.contains("kwadrans")) {
+            totalSeconds += 900L
+            matchedAny = true
+            working = working.replace(Regex("\\bkwadrans\\w*\\b"), " ")
+        }
+        if (working.contains("pol minuty")) {
+            totalSeconds += 30L
+            matchedAny = true
+            working = working.replace("pol minuty", " ")
+        }
+
+        // Cyfrowe godziny, minuty, sekundy (np. "1 godzinę 20 minut i 15 sekund", a także "1 godzinę 25")
+        val digitHourMatch = Regex("(\\d+)\\s*(?:godzin\\w*|godz\\b|h\\b)").find(working)
+        if (digitHourMatch != null) {
+            val h = digitHourMatch.groupValues.getOrNull(1)?.toLongOrNull() ?: 0L
+            totalSeconds += h * 3600L
+            matchedAny = true
+        }
+        val digitMinMatch = Regex("(\\d+)\\s*(?:minut\\w*|min\\b)").find(working)
+        if (digitMinMatch != null) {
+            val m = digitMinMatch.groupValues.getOrNull(1)?.toLongOrNull() ?: 0L
+            totalSeconds += m * 60L
+            matchedAny = true
+        }
+        val digitSecMatch = Regex("(\\d+)\\s*(?:sekund\\w*|sek\\b|s\\b)").find(working)
+        if (digitSecMatch != null) {
+            val s = digitSecMatch.groupValues.getOrNull(1)?.toLongOrNull() ?: 0L
+            totalSeconds += s
+            matchedAny = true
+        }
+
+        // Dopelnienie dorozumianych minut po godzinie, np. "ustaw na 1 godzinę 25"
+        if (digitHourMatch != null && digitMinMatch == null && digitSecMatch == null) {
+            val trailingMin = Regex("(?:godzin\\w*|godz\\b)\\s+(?:i\\s+)?(\\d{1,2})\\b").find(working)
+            if (trailingMin != null) {
+                val m = trailingMin.groupValues.getOrNull(1)?.toLongOrNull() ?: 0L
+                if (m in 1..59) totalSeconds += m * 60L
+            }
+        }
+
+        if (matchedAny && (digitHourMatch != null || digitMinMatch != null || digitSecMatch != null)) {
+            return if (totalSeconds >= 0L) totalSeconds else defaultSeconds
+        }
+
+        // Słowne liczebniki główne i porządkowe (np. "do pierwszej godziny dwudziestej piątej minuty")
+        val tokens = working.split(Regex("\\s+")).filter { it.isNotBlank() }
+        var accNum = 0L
+        var hasAcc = false
+
+        for (t in tokens) {
+            val v = t.toLongOrNull() ?: polishTimeWordToNumber(t)?.toLong()
+            when {
+                v != null -> {
+                    accNum += v
+                    hasAcc = true
+                }
+                t.startsWith("godzin") || t == "godz" -> {
+                    val count = if (hasAcc) accNum else 1L
+                    totalSeconds += count * 3600L
+                    accNum = 0L
+                    hasAcc = false
+                    matchedAny = true
+                }
+                t.startsWith("minut") || t == "min" -> {
+                    val count = if (hasAcc) accNum else 1L
+                    totalSeconds += count * 60L
+                    accNum = 0L
+                    hasAcc = false
+                    matchedAny = true
+                }
+                t.startsWith("sekund") || t == "sek" -> {
+                    val count = if (hasAcc) accNum else 1L
+                    totalSeconds += count
+                    accNum = 0L
+                    hasAcc = false
+                    matchedAny = true
+                }
+            }
+        }
+
+        // Gdy po "pierwszą godzinę dwadzieścia pięć" nie padło słowo "minut"
+        if (matchedAny && hasAcc && accNum in 1L..59L && working.contains("godzin") && !working.contains("minut")) {
+            totalSeconds += accNum * 60L
+            hasAcc = false
+        }
+
+        if (!matchedAny && hasAcc && accNum >= 0L) {
+            return accNum
+        }
+
+        return if (matchedAny) totalSeconds else defaultSeconds
+    }
+
+    private fun polishTimeWordToNumber(token: String): Int? {
+        polishWordToNumber(token)?.let { return it }
+        return when {
+            token == "zero" || token.startsWith("zerow") -> 0
+            token.startsWith("pierwsz") -> 1
+            token.startsWith("drug") -> 2
+            token.startsWith("trzec") -> 3
+            token.startsWith("czwart") -> 4
+            token.startsWith("piat") -> 5
+            token.startsWith("szost") -> 6
+            token.startsWith("siodm") -> 7
+            token.startsWith("osm") -> 8
+            token.startsWith("dziewiat") -> 9
+            token.startsWith("dziesiat") -> 10
+            token.startsWith("jedenast") -> 11
+            token.startsWith("dwunast") -> 12
+            token.startsWith("trzynast") -> 13
+            token.startsWith("czternast") -> 14
+            token.startsWith("pietnast") -> 15
+            token.startsWith("szesnast") -> 16
+            token.startsWith("siedemnast") -> 17
+            token.startsWith("osiemnast") -> 18
+            token.startsWith("dziewietnast") -> 19
+            token.startsWith("dwudziest") -> 20
+            token.startsWith("trzydziest") -> 30
+            token.startsWith("czterdziest") -> 40
+            token.startsWith("piecdziesiat") -> 50
+            token.startsWith("szescdziesiat") -> 60
+            else -> null
+        }
+    }
+
+    private fun formatClockPosition(totalSeconds: Long): String {
+        val h = totalSeconds / 3600L
+        val m = (totalSeconds % 3600L) / 60L
+        val s = totalSeconds % 60L
+        return if (h > 0L) {
+            "%d:%02d:%02d".format(Locale.ROOT, h, m, s)
+        } else {
+            "%02d:%02d".format(Locale.ROOT, m, s)
+        }
+    }
+
+    private fun formatSpeechDuration(totalSeconds: Long): String {
+        if (totalSeconds <= 0L) return "początek odcinka"
+        val hours = totalSeconds / 3600L
+        val mins = (totalSeconds % 3600L) / 60L
+        val secs = totalSeconds % 60L
+
+        val parts = mutableListOf<String>()
+        if (hours > 0L) {
+            parts.add(
+                when {
+                    hours == 1L -> "1 godzinę"
+                    hours % 10L in 2L..4L && (hours % 100L !in 12L..14L) -> "$hours godziny"
+                    else -> "$hours godzin"
+                }
+            )
+        }
+        if (mins > 0L) {
+            parts.add(
+                when {
+                    mins == 1L -> "1 minutę"
+                    mins % 10L in 2L..4L && (mins % 100L !in 12L..14L) -> "$mins minuty"
+                    else -> "$mins minut"
+                }
+            )
+        }
+        if (secs > 0L) {
+            parts.add(
+                when {
+                    secs == 1L -> "1 sekundę"
+                    secs % 10L in 2L..4L && (secs % 100L !in 12L..14L) -> "$secs sekundy"
+                    else -> "$secs sekund"
+                }
+            )
+        }
+        return parts.joinToString(" ")
+    }
+
+    // ========================================================================
+    // DOPASOWANIE KANAŁÓW, NUMERÓW I TYTUŁÓW ODCINKÓW
     // ========================================================================
 
     private fun matchPodcastInText(norm: String): PodcastPreset? {
@@ -2129,72 +2274,61 @@ object JoiAssistant {
     }
 
     private fun stripPodcastNameFromNorm(norm: String, preset: PodcastPreset): String {
-        var res = norm.replace(normalizePl(preset.name), " ")
-        preset.keywords.forEach { kw -> res = res.replace(normalizePl(kw), " ") }
+        var out = norm.replace(normalizePl(preset.name), " ")
+        preset.keywords.forEach { kw -> out = out.replace(normalizePl(kw), " ") }
         podcastInflectedStems.get(preset.name).orEmpty().forEach { stem ->
-            res = Regex("\\b${Regex.escape(stem)}[a-z]*\\b").replace(res, " ")
+            out = out.replace(Regex("\\b$stem\\w*\\b"), " ")
         }
-        return res.replace(Regex("\\s+"), " ").trim()
+        return out.replace(Regex("\\s+"), " ").trim()
     }
 
-    private fun extractTopicRemainderForPodcast(cleanedRaw: String, preset: PodcastPreset): String {
-        val norm = stripPodcastNameFromNorm(normalizePl(stripActionVerbs(cleanedRaw)), preset)
-        val stopWords = setOf(
-            "podcast", "odcinek", "odcinki", "kanal", "wlacz", "pusc", "odtworz", "zagraj",
-            "najnowszy", "ostatni", "o", "z", "na", "temat", "pod", "tytulem", "tytul"
-        )
-        return norm.split(Regex("\\s+"))
-            .filter { it.isNotBlank() && it !in stopWords }
-            .joinToString(" ")
-            .trim()
+    private fun extractTopicRemainderForPodcast(rawCleaned: String, preset: PodcastPreset): String {
+        var norm = stripPodcastNameFromNorm(normalizePl(rawCleaned), preset)
+        norm = norm.replace(
+            Regex("\\b(wlacz|pusc|odtworz|zagraj|znajdz|szukaj|pokaz|podcast|podcastu|odcinek|odcinka|kanal|kanalu|najnowszy|ostatni|prosze|mi|z|o|na|temat)\\b"),
+            " "
+        ).replace(Regex("\\s+"), " ").trim()
+        return norm
     }
 
-    private fun findBestTitleMatchIndex(spokenNorm: String, candidateTitles: List<String>): Int? {
-        if (candidateTitles.isEmpty()) return null
+    private fun findBestTitleMatchIndex(queryNorm: String, titles: List<String>): Int? {
         val stopWords = setOf(
-            "wlacz", "pusc", "odtworz", "zagraj", "poprosze", "wybieram", "chce",
-            "odcinek", "epizod", "podcast", "numer", "tytul", "ten", "ta", "to",
-            "o", "z", "ze", "na", "w", "we", "i", "a", "do", "od", "po", "dla"
+            "wlacz", "pusc", "odtworz", "zagraj", "wybieram", "poprosze", "prosze",
+            "odcinek", "odcinka", "epizod", "numer", "ten", "ta", "to", "z", "o", "na", "i", "w", "do"
         )
-        val queryWords = spokenNorm.split(Regex("\\s+"))
+        val queryTokens = queryNorm.split(Regex("\\s+"))
+            .map { it.trim() }
             .filter { it.length >= 3 && it !in stopWords }
 
-        if (queryWords.isEmpty()) return null
-        val joinedQuery = queryWords.joinToString(" ")
+        if (queryTokens.isEmpty()) return null
 
         var bestIdx = -1
         var bestScore = 0
 
-        candidateTitles.forEachIndexed { idx, rawTitle ->
-            val titleNorm = normalizePl(rawTitle)
-            if (joinedQuery.length >= 5 && titleNorm.contains(joinedQuery)) {
-                val exactBonus = 100 + joinedQuery.length
-                if (exactBonus > bestScore) {
-                    bestScore = exactBonus
+        titles.forEachIndexed { idx, rawTitle ->
+            val tNorm = normalizePl(rawTitle)
+            if (queryTokens.size >= 2 && tNorm.contains(queryTokens.joinToString(" "))) {
+                val exactPhraseScore = 100 + queryTokens.size * 10
+                if (exactPhraseScore > bestScore) {
+                    bestScore = exactPhraseScore
                     bestIdx = idx
                 }
-                return@forEachIndexed
-            }
-
-            val titleWords = titleNorm.split(Regex("\\s+")).filter { it.length >= 3 }
-            var score = 0
-            for (qw in queryWords) {
-                val exact = titleWords.any { it == qw }
-                if (exact) {
-                    score += 12
-                } else {
-                    val stemLen = min(qw.length, 5)
-                    if (stemLen >= 4) {
-                        val prefix = qw.substring(0, stemLen)
-                        if (titleWords.any { tw -> tw.length >= stemLen && tw.startsWith(prefix) }) {
-                            score += 8
-                        }
+            } else {
+                val titleTokens = tNorm.split(Regex("\\s+")).filter { it.length >= 3 }
+                var score = 0
+                for (qt in queryTokens) {
+                    val stemLen = min(5, qt.length)
+                    val qStem = qt.substring(0, stemLen)
+                    when {
+                        titleTokens.any { it == qt } -> score += 12
+                        titleTokens.any { it.startsWith(qStem) || qt.startsWith(it.take(min(5, it.length))) } -> score += 8
+                        qt.length >= 4 && tNorm.contains(qt) -> score += 6
                     }
                 }
-            }
-            if (score > bestScore) {
-                bestScore = score
-                bestIdx = idx
+                if (score > bestScore) {
+                    bestScore = score
+                    bestIdx = idx
+                }
             }
         }
 
@@ -2203,401 +2337,150 @@ object JoiAssistant {
 
     private fun extractSelectionNumber(norm: String): Int? {
         Regex("\\b(\\d{1,4})\\b").find(norm)?.groupValues?.getOrNull(1)?.toIntOrNull()?.let { return it }
+
         val tokens = norm.split(Regex("\\s+")).filter { it.isNotBlank() }
         var acc = 0
+        var matched = false
+        for (t in tokens) {
+            val v = polishOrdinalOrCardinalToNumber(t)
+            if (v != null) {
+                acc += v
+                matched = true
+            } else if (matched) {
+                break
+            }
+        }
+        return if (matched && acc > 0) acc else null
+    }
+
+    private fun polishOrdinalOrCardinalToNumber(t: String): Int? {
+        polishWordToNumber(t)?.let { return it }
+        return when {
+            t.startsWith("pierwsz") || t == "jedynka" || t == "jedynke" -> 1
+            t.startsWith("drug") || t == "dwojka" || t == "dwojke" -> 2
+            t.startsWith("trzec") || t == "trojka" || t == "trojke" -> 3
+            t.startsWith("czwart") || t == "czworka" || t == "czworke" -> 4
+            t.startsWith("piat") || t == "piatka" || t == "piatke" -> 5
+            t.startsWith("szost") || t == "szostka" || t == "szostke" -> 6
+            t.startsWith("siodm") || t == "siodemka" || t == "siodemke" -> 7
+            t.startsWith("osm") || t == "osemka" || t == "osemke" -> 8
+            t.startsWith("dziewiat") || t == "dziewiatka" || t == "dziewiatke" -> 9
+            t.startsWith("dziesiat") || t == "dziesiatka" || t == "dziesiatke" -> 10
+            t.startsWith("jedenast") -> 11
+            t.startsWith("dwunast") -> 12
+            t.startsWith("trzynast") -> 13
+            t.startsWith("czternast") -> 14
+            t.startsWith("pietnast") -> 15
+            t.startsWith("szesnast") -> 16
+            t.startsWith("siedemnast") -> 17
+            t.startsWith("osiemnast") -> 18
+            t.startsWith("dziewietnast") -> 19
+            t.startsWith("dwudziest") -> 20
+            else -> null
+        }
+    }
+
+    private fun isPureOrdinalOrNumber(norm: String): Boolean {
+        val tokens = norm.split(Regex("\\s+")).filter {
+            it !in setOf("wlacz", "pusc", "wybieram", "poprosze", "prosze", "numer", "nr")
+        }
+        if (tokens.isEmpty() || tokens.size > 2) return false
+        return tokens.all { it.toIntOrNull() != null || polishOrdinalOrCardinalToNumber(it) != null }
+    }
+
+    private fun isPodcastCatalogListQuery(norm: String): Boolean =
+        norm == "lista podcastow" || norm == "katalog podcastow" ||
+            norm.contains("jakie sa podcasty") || norm.contains("wymien podcasty") ||
+            norm.contains("przeczytaj podcasty") || norm.contains("podaj podcasty")
+
+    private fun isEpisodeListRequestWithoutDate(norm: String): Boolean =
+        (norm.contains("odcinki") || norm.contains("lista odcinkow") || norm.contains("jakie sa odcinki") || norm.contains("ostatnie odcinki")) &&
+            !norm.contains("odcinek ")
+
+    private fun isExplicitGlobalOverrideCommand(rawText: String, norm: String): Boolean =
+        norm == "stop" || norm == "pauza" || norm == "zatrzymaj" || norm == "wstrzymaj" ||
+            norm.contains("glosniej") || norm.contains("ciszej") ||
+            norm.contains("cofnij") || norm.contains("przewin") ||
+            hasColonTimestamp(rawText) || extractAbsoluteTargetSeconds(rawText, norm) != null ||
+            Catalog.radios.any { r -> norm.contains(normalizePl(r.name)) && (norm.contains("wlacz") || norm.contains("radio")) }
+
+    private fun extractFirstNumber(norm: String): Int? {
+        Regex("(\\d+)").find(norm)?.groupValues?.getOrNull(1)?.toIntOrNull()?.let { return it }
+        val tokens = norm.split(Regex("\\s+"))
+        var acc = 0
         var any = false
-        for (tok in tokens) {
-            val v = polishAnyNumberWordToLong(tok)?.toInt()
-            if (v != null && v > 0) {
+        for (t in tokens) {
+            val v = polishWordToNumber(t)
+            if (v != null) {
                 acc += v
                 any = true
             } else if (any) {
                 break
             }
         }
-        return if (any && acc > 0) acc else null
+        return if (any) acc else null
     }
 
-    private fun isPureOrdinalOrNumber(norm: String): Boolean {
-        val tokens = norm.split(Regex("\\s+")).filter {
-            it.isNotBlank() && it !in setOf("wlacz", "pusc", "wybieram", "poprosze", "odtworz", "numer", "nr")
-        }
-        if (tokens.isEmpty() || tokens.size > 2) return false
-        return tokens.all { tok ->
-            tok.toIntOrNull() != null || polishAnyNumberWordToLong(tok) != null
-        }
-    }
-
-    private fun isPodcastCatalogListQuery(norm: String): Boolean {
-        return (norm.contains("jakie sa podcast") || norm.contains("lista podcast") ||
-            norm.contains("wymien podcast") || norm.contains("pokaz podcast") ||
-            norm.contains("podaj podcast")) && matchPodcastInText(norm) == null
-    }
-
-    private fun isEpisodeListRequestWithoutDate(norm: String): Boolean {
-        return norm.contains("jakie sa odcinki") || norm.contains("lista odcinkow") ||
-            norm.contains("wymien odcinki") || norm.contains("ostatnie odcinki") ||
-            norm.contains("najnowsze odcinki") || norm.endsWith(" odcinki")
-    }
-
-    private fun isExplicitGlobalOverrideCommand(raw: String, norm: String): Boolean {
-        if (norm == "stop" || norm == "pauza" || norm == "zatrzymaj" || norm == "wstrzymaj") return true
-        if (norm.contains("glosniej") || norm.contains("ciszej") || norm.contains("wycisz")) return true
-        if (extractAbsoluteTargetSeconds(raw, norm) != null) return true
-        if ((norm.contains("wlacz radio") || norm.contains("stacj")) && Catalog.radios.any { norm.contains(normalizePl(it.name)) }) {
-            return true
-        }
-        return false
-    }
-
-    private fun shortenTitleForSpeech(title: String): String {
-        val cleaned = title.replace(Regex("\\s*\\|\\s*.*$"), "").trim()
-        return if (cleaned.length <= 78) cleaned else cleaned.take(75).substringBeforeLast(' ')
-    }
-
-    // ========================================================================
-    // PARSERY CZASU ODCINKA (GODZINY, MINUTY, SEKUNDY: SKOK DO MIEJSCA I O CZAS)
-    // ========================================================================
-
-    private fun hasColonTimestamp(rawText: String): Boolean {
-        return Regex("\\b\\d{1,3}:\\d{2}(?::\\d{2})?\\b").containsMatchIn(rawText)
-    }
-
-    private fun parseColonTimestampSeconds(rawText: String): Long? {
-        Regex("\\b(\\d{1,2}):(\\d{2}):(\\d{2})\\b").find(rawText)?.let { m ->
-            val h = m.groupValues.getOrNull(1)?.toLongOrNull() ?: return null
-            val min = m.groupValues.getOrNull(2)?.toLongOrNull() ?: return null
-            val s = m.groupValues.getOrNull(3)?.toLongOrNull() ?: return null
-            if (min < 60L && s < 60L) return h * 3600L + min * 60L + s
-        }
-        Regex("\\b(\\d{1,3}):(\\d{2})\\b").find(rawText)?.let { m ->
-            val min = m.groupValues.getOrNull(1)?.toLongOrNull() ?: return null
-            val s = m.groupValues.getOrNull(2)?.toLongOrNull() ?: return null
-            if (s < 60L) return min * 60L + s
-        }
-        return null
-    }
-
-    private fun hasTimeIndicator(norm: String): Boolean {
-        return norm.contains("sek") || norm.contains("min") || norm.contains("godz") ||
-            norm.contains("kwadrans") || norm.contains("pol ") || norm.contains("poltorej") ||
-            Regex("\\d+").containsMatchIn(norm)
-    }
-
-    private fun hasExplicitTimeUnitWords(norm: String): Boolean {
-        return Regex("\\b(godzin[aeyou]?|godz|minut[aeyou]?|min|sekund[aeyou]?|sek|kwadrans[aeu]?|poltorej|poltora)\\b")
-            .containsMatchIn(norm)
-    }
-
-    private fun extractAbsoluteTargetSeconds(cleanedRaw: String, norm: String): Long? {
-        if (norm.contains("glosn") || norm.contains("procent") || norm.endsWith("%")) return null
-
-        val hasRelativePrepositionO = Regex("\\b(?:przewin|cofnij|przeskocz|skocz|dalej|wstecz|przodu|tylu)\\s+o\\s+").containsMatchIn(norm) ||
-            norm.startsWith("o ")
-        if (hasRelativePrepositionO) return null
-
-        val colonSec = parseColonTimestampSeconds(cleanedRaw)
-        if (colonSec != null) {
-            val hasRelativeDirectionOnly = (norm.contains("do przodu") || norm.contains("do tylu") || norm.contains("cofnij ")) &&
-                !Regex("\\b(?:do|na|od|ustaw|przejdz)\\s+\\d{1,3}\\b").containsMatchIn(norm)
-            if (!hasRelativeDirectionOnly) return colonSec
-        }
-
-        val strippedDirections = norm
-            .replace("do przodu", " ")
-            .replace("do tylu", " ")
-            .replace("w przod", " ")
-            .replace("w tyl", " ")
-            .replace(Regex("\\s+"), " ")
-            .trim()
-
-        if (!hasExplicitTimeUnitWords(strippedDirections)) return null
-
-        val absTailMatch = Regex(
-            "\\b(?:do|na|od|w)\\s+(?!poczatk|konc|nowa)(.+)$"
-        ).find(strippedDirections)
-
-        val directSetVerbMatch = if (absTailMatch == null) {
-            Regex("\\b(?:ustaw|nastaw|przejdz|skocz)\\s+(?:czas\\s+)?(.+)$").find(strippedDirections)
-        } else null
-
-        val timePhrase = absTailMatch?.groupValues?.getOrNull(1)
-            ?: directSetVerbMatch?.groupValues?.getOrNull(1)
-            ?: return null
-
-        if (!hasExplicitTimeUnitWords(timePhrase)) return null
-
-        return parsePolishTimeExpressionSeconds(timePhrase, allowBareNumberWithoutUnit = false)
-    }
-
-    private fun parsePolishDurationSeconds(cleanedRaw: String, norm: String, defaultSeconds: Long): Long {
-        parseColonTimestampSeconds(cleanedRaw)?.let { if (it > 0L) return it }
-        val parsed = parsePolishTimeExpressionSeconds(norm, allowBareNumberWithoutUnit = true)
-        return if (parsed != null && parsed > 0L) parsed else defaultSeconds
-    }
-
-    private fun parsePolishTimeExpressionSeconds(
-        normFragment: String,
-        allowBareNumberWithoutUnit: Boolean
-    ): Long? {
-        val expanded = " $normFragment "
-            .replace(Regex("\\bpoltorej\\s+godzin[aeyou]?\\b"), " 90 minut ")
-            .replace(Regex("\\bpoltora\\s+godzin[aeyou]?\\b"), " 90 minut ")
-            .replace(Regex("\\bpol\\s+godzin[aeyou]?\\b"), " 30 minut ")
-            .replace(Regex("\\btrzy\\s+kwadrans[aeu]?\\b"), " 45 minut ")
-            .replace(Regex("\\bpol\\s+kwadrans[aeu]?\\b"), " 450 sekund ")
-            .replace(Regex("\\bkwadrans[aeu]?\\b"), " 15 minut ")
-            .replace(Regex("\\bpoltorej\\s+minut[aeyou]?\\b"), " 90 sekund ")
-            .replace(Regex("\\bpoltora\\s+minut[aeyou]?\\b"), " 90 sekund ")
-            .replace(Regex("\\bpol\\s+minut[aeyou]?\\b"), " 30 sekund ")
-            .trim()
-
-        val tokens = expanded.split(Regex("\\s+")).filter { it.isNotBlank() }
-        if (tokens.isEmpty()) return null
-
-        var totalSeconds = 0L
-        var accNum = 0L
-        var hasNum = false
-        var matchedAnyUnit = false
-        var lastUnit = ""
-
-        for (tok in tokens) {
-            if (tok == "i" || tok == "oraz" || tok == "z" || tok == "ze") continue
-
-            val inlineUnit = Regex("^(\\d+)(godz|h|min|m|sek|s)$").find(tok)
-            if (inlineUnit != null) {
-                val v = inlineUnit.groupValues.getOrNull(1)?.toLongOrNull() ?: 0L
-                val u = inlineUnit.groupValues.getOrNull(2).orEmpty()
-                when (u) {
-                    "godz", "h" -> {
-                        totalSeconds += v * 3600L
-                        lastUnit = "h"
-                    }
-                    "min", "m" -> {
-                        totalSeconds += v * 60L
-                        lastUnit = "m"
-                    }
-                    else -> {
-                        totalSeconds += v
-                        lastUnit = "s"
-                    }
-                }
-                accNum = 0L
-                hasNum = false
-                matchedAnyUnit = true
-                continue
-            }
-
-            val numVal = tok.toLongOrNull() ?: polishAnyNumberWordToLong(tok)
-            if (numVal != null) {
-                accNum += numVal
-                hasNum = true
-                continue
-            }
-
-            when {
-                tok.startsWith("godzin") || tok == "godz" || tok == "h" -> {
-                    val h = if (hasNum) accNum else 1L
-                    totalSeconds += h * 3600L
-                    accNum = 0L
-                    hasNum = false
-                    matchedAnyUnit = true
-                    lastUnit = "h"
-                }
-                tok.startsWith("minut") || tok == "min" || tok == "m" -> {
-                    val m = if (hasNum) accNum else 1L
-                    totalSeconds += m * 60L
-                    accNum = 0L
-                    hasNum = false
-                    matchedAnyUnit = true
-                    lastUnit = "m"
-                }
-                tok.startsWith("sekund") || tok == "sek" || tok == "s" -> {
-                    val s = if (hasNum) accNum else if (matchedAnyUnit) 0L else 1L
-                    totalSeconds += s
-                    accNum = 0L
-                    hasNum = false
-                    matchedAnyUnit = true
-                    lastUnit = "s"
-                }
-            }
-        }
-
-        if (hasNum) {
-            when {
-                matchedAnyUnit && lastUnit == "h" -> totalSeconds += accNum * 60L
-                matchedAnyUnit && lastUnit == "m" -> totalSeconds += accNum
-                !matchedAnyUnit && allowBareNumberWithoutUnit -> {
-                    totalSeconds += accNum
-                    matchedAnyUnit = true
-                }
-            }
-        }
-
-        return if (matchedAnyUnit) totalSeconds else null
-    }
-
-    private fun extractFirstNumber(norm: String): Int? {
-        Regex("(\\d{1,3})").find(norm)?.groupValues?.getOrNull(1)?.toIntOrNull()?.let { return it }
-        var sum = 0
-        var any = false
-        for (tok in norm.split(Regex("\\s+"))) {
-            val v = polishAnyNumberWordToLong(tok)
-            if (v != null) {
-                sum += v.toInt()
-                any = true
-            }
-        }
-        return if (any) sum else null
-    }
-
-    private fun polishDayOrOrdinalWordToInt(token: String): Int? = when (token) {
-        "jeden", "jedna", "jedno", "jedynka", "jedynke",
-        "pierwszy", "pierwsza", "pierwsze", "pierwszego", "pierwszej" -> 1
-        "dwa", "dwie", "dwojka", "dwojke",
-        "drugi", "druga", "drugie", "drugiego", "drugiej" -> 2
-        "trzy", "trojka", "trojke",
-        "trzeci", "trzecia", "trzecie", "trzeciego", "trzeciej" -> 3
-        "cztery", "czworka", "czworke",
-        "czwarty", "czwarta", "czwarte", "czwartego", "czwartej" -> 4
-        "piec", "piatka", "piatke",
-        "piaty", "piata", "piate", "piatego", "piatej" -> 5
-        "szesc", "szostka", "szostke",
-        "szosty", "szosta", "szoste", "szostego", "szostej" -> 6
-        "siedem", "siodemka", "siodemke",
-        "siodmy", "siodma", "siodme", "siodmego", "siodmej" -> 7
-        "osiem", "osemka", "osemke",
-        "osmy", "osma", "osme", "osmego", "osmej" -> 8
-        "dziewiec", "dziewiatka", "dziewiatke",
-        "dziewiaty", "dziewiata", "dziewiate", "dziewiatego", "dziewiatej" -> 9
-        "dziesiec", "dziesiatka", "dziesiatke",
-        "dziesiaty", "dziesiata", "dziesiate", "dziesiatego", "dziesiatej" -> 10
-        "jedenascie", "jedenasty", "jedenasta", "jedenastego", "jedenastej" -> 11
-        "dwanascie", "dwunasty", "dwunasta", "dwunastego", "dwunastej" -> 12
-        "trzynascie", "trzynasty", "trzynasta", "trzynastego", "trzynastej" -> 13
-        "czternascie", "czternasty", "czternasta", "czternastego", "czternastej" -> 14
-        "pietnascie", "pietnasty", "pietnasta", "pietnastego", "pietnastej" -> 15
-        "szesnascie", "szesnasty", "szesnasta", "szesnastego", "szesnastej" -> 16
-        "siedemnascie", "siedemnasty", "siedemnasta", "siedemnastego", "siedemnastej" -> 17
-        "osiemnascie", "osiemnasty", "osiemnasta", "osiemnastego", "osiemnastej" -> 18
-        "dziewietnascie", "dziewietnasty", "dziewietnasta", "dziewietnastego", "dziewietnastej" -> 19
-        "dwadziescia", "dwudziesty", "dwudziesta", "dwudziestego", "dwudziestej" -> 20
-        "trzydziesci", "trzydziesty", "trzydziesta", "trzydziestego", "trzydziestej" -> 30
+    private fun polishWordToNumber(token: String): Int? = when (token) {
+        "jeden", "jedna", "jedno", "jednej", "jednego" -> 1
+        "dwa", "dwie", "dwoch" -> 2
+        "trzy", "trzech" -> 3
+        "cztery", "czterech" -> 4
+        "piec", "pieciu" -> 5
+        "szesc", "szesciu" -> 6
+        "siedem", "siedmiu" -> 7
+        "osiem", "osmiu" -> 8
+        "dziewiec", "dziewieciu" -> 9
+        "dziesiec", "dziesieciu" -> 10
+        "jedenascie", "jedenastu" -> 11
+        "dwanascie", "dwunastu" -> 12
+        "trzynascie", "trzynastu" -> 13
+        "czternascie", "czternastu" -> 14
+        "pietnascie", "pietnastu" -> 15
+        "szesnascie", "szesnastu" -> 16
+        "siedemnascie", "siedemnastu" -> 17
+        "osiemnascie", "osiemnastu" -> 18
+        "dziewietnascie", "dziewietnastu" -> 19
+        "dwadziescia", "dwudziestu" -> 20
+        "trzydziesci", "trzydziestu" -> 30
+        "czterdziesci", "czterdziestu" -> 40
+        "piecdziesiat", "piecdziesieciu" -> 50
+        "szescdziesiat", "szescdziesieciu" -> 60
+        "siedemdziesiat" -> 70
+        "osiemdziesiat" -> 80
+        "dziewiecdziesiat" -> 90
+        "sto", "stu" -> 100
+        "dwiescie", "dwustu" -> 200
+        "trzysta", "trzystu" -> 300
+        "czterysta" -> 400
+        "piecset" -> 500
         else -> null
-    }
-
-    private fun polishAnyNumberWordToLong(token: String): Long? = when (token) {
-        "zero", "zerowy", "zerowa", "zerowej" -> 0L
-        "jeden", "jedna", "jedno", "jednej", "jednego", "jedynka", "jedynke",
-        "pierwszy", "pierwsza", "pierwsze", "pierwszego", "pierwszej" -> 1L
-        "dwa", "dwie", "dwoch", "dwom", "dwojka", "dwojke",
-        "drugi", "druga", "drugie", "drugiego", "drugiej" -> 2L
-        "trzy", "trzech", "trojka", "trojke",
-        "trzeci", "trzecia", "trzecie", "trzeciego", "trzeciej" -> 3L
-        "cztery", "czterech", "czworka", "czworke",
-        "czwarty", "czwarta", "czwarte", "czwartego", "czwartej" -> 4L
-        "piec", "pieciu", "piatka", "piatke",
-        "piaty", "piata", "piate", "piatego", "piatej" -> 5L
-        "szesc", "szesciu", "szostka", "szostke",
-        "szosty", "szosta", "szoste", "szostego", "szostej" -> 6L
-        "siedem", "siedmiu", "siodemka", "siodemke",
-        "siodmy", "siodma", "siodme", "siodmego", "siodmej" -> 7L
-        "osiem", "osmiu", "osemka", "osemke",
-        "osmy", "osma", "osme", "osmego", "osmej" -> 8L
-        "dziewiec", "dziewieciu", "dziewiatka", "dziewiatke",
-        "dziewiaty", "dziewiata", "dziewiate", "dziewiatego", "dziewiatej" -> 9L
-        "dziesiec", "dziesieciu", "dziesiatka", "dziesiatke",
-        "dziesiaty", "dziesiata", "dziesiate", "dziesiatego", "dziesiatej" -> 10L
-        "jedenascie", "jedenastu", "jedenasty", "jedenasta", "jedenastego", "jedenastej" -> 11L
-        "dwanascie", "dwunastu", "dwunasty", "dwunasta", "dwunastego", "dwunastej" -> 12L
-        "trzynascie", "trzynastu", "trzynasty", "trzynasta", "trzynastego", "trzynastej" -> 13L
-        "czternascie", "czternastu", "czternasty", "czternasta", "czternastego", "czternastej" -> 14L
-        "pietnascie", "pietnastu", "pietnasty", "pietnasta", "pietnastego", "pietnastej" -> 15L
-        "szesnascie", "szesnastu", "szesnasty", "szesnasta", "szesnastego", "szesnastej" -> 16L
-        "siedemnascie", "siedemnastu", "siedemnasty", "siedemnasta", "siedemnastego", "siedemnastej" -> 17L
-        "osiemnascie", "osiemnastu", "osiemnasty", "osiemnasta", "osiemnastego", "osiemnastej" -> 18L
-        "dziewietnascie", "dziewietnastu", "dziewietnasty", "dziewietnasta", "dziewietnastego", "dziewietnastej" -> 19L
-        "dwadziescia", "dwudziestu", "dwudziesty", "dwudziesta", "dwudziestego", "dwudziestej" -> 20L
-        "trzydziesci", "trzydziestu", "trzydziesty", "trzydziesta", "trzydziestego", "trzydziestej" -> 30L
-        "czterdziesci", "czterdziestu", "czterdziesty", "czterdziesta", "czterdziestego", "czterdziestej" -> 40L
-        "piecdziesiat", "piecdziesieciu", "piecdziesiaty", "piecdziesiata", "piecdziesiatego", "piecdziesiatej" -> 50L
-        "szescdziesiat", "szescdziesieciu", "szescdziesiaty", "szescdziesiata", "szescdziesiatego", "szescdziesiatej" -> 60L
-        "siedemdziesiat", "siedemdziesieciu", "siedemdziesiaty", "siedemdziesiata" -> 70L
-        "osiemdziesiat", "osiemdziesieciu", "osiemdziesiaty", "osiemdziesiata" -> 80L
-        "dziewiecdziesiat", "dziewiecdziesieciu", "dziewiecdziesiaty", "dziewiecdziesiata" -> 90L
-        "sto", "stu", "setny", "setna", "setnej" -> 100L
-        "dwiescie", "dwustu" -> 200L
-        "trzysta", "trzystu" -> 300L
-        "czterysta", "czterystu" -> 400L
-        "piecset", "pieciuset" -> 500L
-        else -> null
-    }
-
-    private fun formatClockPosition(totalSeconds: Long): String {
-        val h = totalSeconds / 3600L
-        val m = (totalSeconds % 3600L) / 60L
-        val s = totalSeconds % 60L
-        return if (h > 0L) {
-            String.format(Locale.ROOT, "%d:%02d:%02d", h, m, s)
-        } else {
-            String.format(Locale.ROOT, "%02d:%02d", m, s)
-        }
-    }
-
-    private fun formatSpeechDuration(totalSec: Long): String {
-        if (totalSec <= 0L) return "początek odcinka"
-        val h = totalSec / 3600L
-        val m = (totalSec % 3600L) / 60L
-        val s = totalSec % 60L
-
-        val parts = mutableListOf<String>()
-        if (h > 0L) {
-            parts.add(
-                when {
-                    h == 1L -> "1 godzinę"
-                    h in 2L..4L -> "$h godziny"
-                    else -> "$h godzin"
-                }
-            )
-        }
-        if (m > 0L) {
-            parts.add(
-                when {
-                    m == 1L -> "1 minutę"
-                    m in 2L..4L && (m < 10L || m > 20L) -> "$m minuty"
-                    m > 20L && (m % 10L) in 2L..4L -> "$m minuty"
-                    else -> "$m minut"
-                }
-            )
-        }
-        if (s > 0L) {
-            parts.add(
-                when {
-                    s == 1L -> "1 sekundę"
-                    s in 2L..4L && (s < 10L || s > 20L) -> "$s sekundy"
-                    s > 20L && (s % 10L) in 2L..4L -> "$s sekundy"
-                    else -> "$s sekund"
-                }
-            )
-        }
-        return parts.joinToString(" ")
     }
 
     private fun stripWakeWords(raw: String): String {
         return raw.trim()
-            .replace(Regex("(?i)^\\s*(hej|halo|ej|ok|okej)?\\s*(joi|dżoj|dzoj|joy|majster|majstrze)[,\\s:.-]*"), "")
+            .replace(Regex("^(?i)(hej|halo|ej|ok|okej)?\\s*(joi|dżoj|dzoj|joy|majster|majstrze)[,.:!\\s]*"), "")
             .trim()
     }
 
     private fun stripActionVerbs(raw: String): String {
-        return raw.trim()
-            .replace(Regex("(?i)^\\s*(włącz|wlacz|puść|pusc|odtwórz|odtworz|zagraj|nastaw|ustaw|szukaj|znajdź|znajdz|zmień\\s+na|zmien\\s+na)\\s+(mi\\s+)?"), "")
-            .trim()
+        return raw.replace(
+            Regex("^(?i)(włącz|wlacz|puść|pusc|odtwórz|odtworz|zagraj|nastaw|ustaw|uruchom|zmień na|zmien na|przełącz na|przelacz na|poproszę|poprosze|chcę|chce)\\s+"),
+            ""
+        ).trim()
     }
 
-    private fun stripPolishCharsKeepPunct(lower: String): String {
-        val sb = StringBuilder(lower.length)
-        for (ch in lower) {
+    private fun shortenTitleForSpeech(title: String): String {
+        val clean = title
+            .replace(Regex("\\s*\\|\\s*.*$"), "")
+            .replace(Regex("\\s+[-–—]\\s+Podcast.*$", RegexOption.IGNORE_CASE), "")
+            .trim()
+        return if (clean.length > 95) clean.take(92).substringBeforeLast(' ') else clean
+    }
+
+    private fun stripPolishCharsKeepPunct(input: String): String {
+        val sb = StringBuilder(input.length)
+        for (ch in input) {
             when (ch) {
                 'ą' -> sb.append('a')
                 'ć' -> sb.append('c')
@@ -2612,14 +2495,13 @@ object JoiAssistant {
         }
         return Normalizer.normalize(sb.toString(), Normalizer.Form.NFD)
             .replace(diacriticsRegex, "")
-            .replace(Regex("\\s+"), " ")
-            .trim()
     }
 
     fun normalizePl(input: String?): String {
         if (input.isNullOrBlank()) return ""
         val lower = input.lowercase(Locale.forLanguageTag("pl-PL"))
-        return stripPolishCharsKeepPunct(lower)
+        val ascii = stripPolishCharsKeepPunct(lower)
+        return ascii
             .replace(Regex("[^a-z0-9%\\s]"), " ")
             .replace(Regex("\\s+"), " ")
             .trim()
@@ -2627,10 +2509,10 @@ object JoiAssistant {
 
     private fun sanitizeForPolishSpeech(raw: String): String {
         return raw
+            .replace("•", ", ")
+            .replace("//", " ")
             .replace("K-2049", "K 2049")
             .replace("RNŚ", "Radio Nowy Świat")
-            .replace(Regex("\\b357\\b"), "trzysta pięćdziesiąt siedem")
-            .replace(Regex("[•/|_#*]"), " ")
             .replace(Regex("\\s+"), " ")
             .trim()
     }
