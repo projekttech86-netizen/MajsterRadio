@@ -31,8 +31,10 @@ import android.os.IBinder
 import android.os.Looper
 import android.os.PowerManager
 import android.util.Xml
+import android.view.KeyEvent
 import androidx.annotation.OptIn
 import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.ForwardingPlayer
@@ -52,7 +54,6 @@ import androidx.media3.session.SessionToken
 import com.google.common.collect.ImmutableList
 import com.google.common.util.concurrent.Futures
 import com.google.common.util.concurrent.ListenableFuture
-import com.google.common.util.concurrent.MoreExecutors
 import com.google.common.util.concurrent.SettableFuture
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -72,7 +73,6 @@ import java.util.Locale
 import java.util.Random
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
-import kotlin.math.abs
 import kotlin.math.roundToInt
 import kotlin.math.sqrt
 
@@ -162,7 +162,7 @@ object Catalog {
         ),
         RadioPreset(
             "Złote Przeboje", "ZŁOTE", "ZLOTE", "#FFB300", "#1A1200",
-            "NAJWIĘKSZE KLASYKI", "#FFD54F", "Złote Przeboje",
+            "NAJWIĘJSZE KLASYKI", "#FFD54F", "Złote Przeboje",
             listOf(
                 "https://radiostream.pl/tuba9-1.mp3",
                 "https://radiostream.pl/tuba8920-1.mp3",
@@ -349,14 +349,15 @@ object PodcastHistoryStore {
     }
 }
 
-// Generator grafik Blade Runner K-2049 dla Android Auto (kompresja WebP chroni przed TransactionTooLargeException)
 object CarArtGenerator {
     private val cache = ConcurrentHashMap<String, ByteArray>()
 
+    @Suppress("DEPRECATION")
     fun getPngBytes(key: String, top: String, bot: String, bg1Hex: String, bg2Hex: String, accentHex: String): ByteArray {
-        cache[key]?.let { return it }
-        val size = 480
+        cache.get(key)?.let { return it }
+        val size = 384
         val fSize = size.toFloat()
+        val k = fSize / 480f
         val bmp = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
         val c = Canvas(bmp)
         val p = Paint(Paint.ANTI_ALIAS_FLAG)
@@ -373,7 +374,7 @@ object CarArtGenerator {
             floatArrayOf(0f, 0.52f, 1f),
             Shader.TileMode.CLAMP
         )
-        c.drawRoundRect(RectF(0f, 0f, fSize, fSize), 52f, 52f, p)
+        c.drawRoundRect(RectF(0f, 0f, fSize, fSize), 52f * k, 52f * k, p)
         p.shader = null
 
         p.shader = RadialGradient(
@@ -390,7 +391,7 @@ object CarArtGenerator {
         for (i in 0 until 14) {
             val bx = rnd.nextFloat() * fSize
             val by = rnd.nextFloat() * fSize
-            val br = 8f + rnd.nextFloat() * 22f
+            val br = (8f + rnd.nextFloat() * 22f) * k
             val isAmber = i % 2 == 0
             p.color = if (isAmber) Color.argb(36, 255, 138, 0) else Color.argb(34, 0, 220, 235)
             c.drawCircle(bx, by, br, p)
@@ -398,28 +399,29 @@ object CarArtGenerator {
 
         p.style = Paint.Style.STROKE
         for (i in 0 until 38) {
-            val rx = rnd.nextFloat() * (fSize + 80f) - 40f
+            val rx = rnd.nextFloat() * (fSize + 80f * k) - 40f * k
             val ry = rnd.nextFloat() * fSize
-            val len = 34f + rnd.nextFloat() * 68f
-            p.strokeWidth = if (i % 4 == 0) 2.6f else 1.6f
+            val len = (34f + rnd.nextFloat() * 68f) * k
+            p.strokeWidth = (if (i % 4 == 0) 2.6f else 1.6f) * k
             p.color = if (i % 5 == 0) Color.argb(85, 255, 145, 0) else Color.argb(95, 0, 220, 235)
             c.drawLine(rx, ry, rx - len * 0.23f, ry + len, p)
         }
 
-        val cardRect = RectF(34f, 34f, fSize - 34f, fSize - 34f)
+        val cardMargin = 34f * k
+        val cardRect = RectF(cardMargin, cardMargin, fSize - cardMargin, fSize - cardMargin)
         p.style = Paint.Style.FILL
         p.color = Color.argb(155, 10, 14, 20)
-        c.drawRoundRect(cardRect, 40f, 40f, p)
+        c.drawRoundRect(cardRect, 40f * k, 40f * k, p)
 
         p.style = Paint.Style.STROKE
-        p.strokeWidth = 4.5f
+        p.strokeWidth = 4.5f * k
         p.color = Color.argb(190, Color.red(accentColor), Color.green(accentColor), Color.blue(accentColor))
-        c.drawRoundRect(cardRect, 40f, 40f, p)
+        c.drawRoundRect(cardRect, 40f * k, 40f * k, p)
 
-        p.strokeWidth = 6f
+        p.strokeWidth = 6f * k
         p.color = Color.parseColor("#FF8A00")
-        val cl = 32f
-        val m = 20f
+        val cl = 32f * k
+        val m = 20f * k
         c.drawLine(m, m, m + cl, m, p)
         c.drawLine(m, m, m, m + cl, p)
         c.drawLine(fSize - m - cl, m, fSize - m, m, p)
@@ -433,57 +435,139 @@ object CarArtGenerator {
         p.textAlign = Paint.Align.CENTER
         p.typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
         p.color = Color.parseColor("#00DCEB")
-        p.textSize = 22f
-        c.drawText("K-2049 // SPINNER", fSize / 2f, 92f, p)
+        p.textSize = 22f * k
+        c.drawText("K-2049 // SPINNER", fSize / 2f, 92f * k, p)
 
         p.typeface = Typeface.create("sans-serif-black", Typeface.BOLD)
         p.color = Color.WHITE
         if (bot.isBlank() || bot == "FM") {
-            p.textSize = when {
+            p.textSize = (when {
                 top.length <= 3 -> 136f
                 top.length <= 5 -> 98f
                 else -> 72f
-            }
+            }) * k
             c.drawText(top.take(8), fSize / 2f, fSize * 0.56f, p)
             p.typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
             p.color = accentColor
-            p.textSize = 32f
+            p.textSize = 32f * k
             c.drawText("OFF-WORLD • LIVE", fSize / 2f, fSize * 0.78f, p)
         } else {
-            p.textSize = if (top.length <= 5) 82f else 62f
+            p.textSize = (if (top.length <= 5) 82f else 62f) * k
             c.drawText(top.take(9), fSize / 2f, fSize * 0.48f, p)
             p.color = accentColor
-            p.textSize = 58f
+            p.textSize = 58f * k
             c.drawText(bot.take(9), fSize / 2f, fSize * 0.67f, p)
             p.typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
             p.color = Color.parseColor("#94A3B8")
-            p.textSize = 24f
+            p.textSize = 24f * k
             c.drawText("TERMINAL WALLACE", fSize / 2f, fSize * 0.82f, p)
         }
 
         p.style = Paint.Style.FILL
         var sy = 0f
+        val step = 6f * k
         while (sy < fSize) {
             p.color = Color.argb(82, 0, 0, 0)
-            c.drawRect(0f, sy, fSize, sy + 2.2f, p)
+            c.drawRect(0f, sy, fSize, sy + 2.2f * k, p)
             p.color = Color.argb(14, 0, 220, 235)
-            c.drawRect(0f, sy + 2.2f, fSize, sy + 3.2f, p)
-            sy += 6f
+            c.drawRect(0f, sy + 2.2f * k, fSize, sy + 3.2f * k, p)
+            sy += step
         }
 
         val bos = ByteArrayOutputStream()
         val format = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             Bitmap.CompressFormat.WEBP_LOSSY
         } else {
-            @Suppress("DEPRECATION")
             Bitmap.CompressFormat.WEBP
         }
-        bmp.compress(format, 76, bos)
+        bmp.compress(format, 82, bos)
         bmp.recycle()
         val bytes = bos.toByteArray()
-        cache[key] = bytes
+        cache.put(key, bytes)
         return bytes
     }
+}
+
+@OptIn(UnstableApi::class)
+class MajsterAutoForwardingPlayer(
+    player: Player,
+    private val serviceContext: Context,
+    private val sessionProvider: () -> MediaLibraryService.MediaLibrarySession?
+) : ForwardingPlayer(player) {
+
+    private fun shouldRoutePlayPauseToHeadsetVoice(): Boolean {
+        if (!JoiAssistant.shouldInterceptBtSingleTapForVoice(serviceContext)) return false
+        val controller = sessionProvider()?.controllerForCurrentRequest ?: return false
+        val pkg = controller.packageName.lowercase(Locale.ROOT)
+        if (
+            pkg.contains("systemui") ||
+            pkg.contains("gearhead") ||
+            pkg.contains("android.car") ||
+            pkg == serviceContext.packageName.lowercase(Locale.ROOT)
+        ) {
+            return false
+        }
+        return pkg.contains("bluetooth") || controller.uid == 1002
+    }
+
+    override fun play() {
+        if (shouldRoutePlayPauseToHeadsetVoice()) {
+            JoiAssistant.triggerHeadsetTouchListen(serviceContext)
+            return
+        }
+        super.play()
+    }
+
+    override fun pause() {
+        if (shouldRoutePlayPauseToHeadsetVoice()) {
+            JoiAssistant.triggerHeadsetTouchListen(serviceContext)
+            return
+        }
+        super.pause()
+    }
+
+    override fun getAvailableCommands(): Player.Commands {
+        return super.getAvailableCommands()
+            .buildUpon()
+            .add(Player.COMMAND_SEEK_TO_NEXT)
+            .add(Player.COMMAND_SEEK_TO_NEXT_MEDIA_ITEM)
+            .add(Player.COMMAND_SEEK_TO_PREVIOUS)
+            .add(Player.COMMAND_SEEK_TO_PREVIOUS_MEDIA_ITEM)
+            .build()
+    }
+
+    override fun isCommandAvailable(command: Int): Boolean {
+        return when (command) {
+            Player.COMMAND_SEEK_TO_NEXT,
+            Player.COMMAND_SEEK_TO_NEXT_MEDIA_ITEM,
+            Player.COMMAND_SEEK_TO_PREVIOUS,
+            Player.COMMAND_SEEK_TO_PREVIOUS_MEDIA_ITEM -> true
+            else -> super.isCommandAvailable(command)
+        }
+    }
+
+    override fun hasNextMediaItem(): Boolean = true
+    override fun hasPreviousMediaItem(): Boolean = true
+
+    override fun seekToNext() {
+        if (RadioCommander.isCurrentPodcastPlaying()) {
+            RadioCommander.seekRelativeMs(30_000L)
+        } else {
+            RadioCommander.nextRadioPreset(speakConfirm = false)
+        }
+    }
+
+    override fun seekToNextMediaItem() = seekToNext()
+
+    override fun seekToPrevious() {
+        if (RadioCommander.isCurrentPodcastPlaying()) {
+            RadioCommander.seekRelativeMs(-15_000L)
+        } else {
+            RadioCommander.prevRadioPreset(speakConfirm = false)
+        }
+    }
+
+    override fun seekToPreviousMediaItem() = seekToPrevious()
 }
 
 object RadioCommander {
@@ -503,14 +587,14 @@ object RadioCommander {
 
     var appContext: Context? = null
     var player: ExoPlayer? = null
-    private var mediaControllerFuture: ListenableFuture<MediaController>? = null
+    private var sessionControllerFuture: ListenableFuture<MediaController>? = null
 
     var channelTitle: String = "Terminal K-2049"
     var statusDetail: String = "Wydaj polecenie głosowe np. „Włącz Radio 357”."
     var frequencyTag: String = "98.4 MHZ"
     var activeId: String = ""
     var isPlaying: Boolean = false
-    var guardEnabled: Boolean = false
+    @Volatile var guardEnabled: Boolean = false
     var guardStatusText: String = "WYŁ. • DYFUZJA 3D"
     @Volatile var ttsMuted: Boolean = false
     @Volatile var userGain: Float = 0.78f
@@ -604,8 +688,6 @@ object RadioCommander {
             .setMediaSourceFactory(DefaultMediaSourceFactory(context.applicationContext).setDataSourceFactory(httpFactory))
             .setAudioAttributes(audioAttrs, true)
             .setHandleAudioBecomingNoisy(true)
-            .setSeekBackIncrementMs(15_000L)
-            .setSeekForwardIncrementMs(30_000L)
             .build()
 
         exo.volume = userGain
@@ -632,7 +714,7 @@ object RadioCommander {
                     statusDetail = "Przełączanie na zapasowy nadajnik (#${currentStreamIndex + 1})..."
                     notifyUiState()
                     playUrlInternal(
-                        url = currentStreamQueue[currentStreamIndex],
+                        url = currentStreamQueue.get(currentStreamIndex),
                         title = channelTitle,
                         sub = frequencyTag,
                         artBytes = currentArtBytes,
@@ -677,12 +759,14 @@ object RadioCommander {
         runCatching {
             ctx.startService(Intent(ctx, PlaybackService::class.java))
         }
-        if (mediaControllerFuture == null) {
+        if (sessionControllerFuture == null) {
             runCatching {
                 val token = SessionToken(ctx, ComponentName(ctx, PlaybackService::class.java))
                 val future = MediaController.Builder(ctx, token).buildAsync()
-                mediaControllerFuture = future
-                future.addListener({}, MoreExecutors.directExecutor())
+                sessionControllerFuture = future
+                future.addListener({
+                    runCatching { future.get() }.onFailure { sessionControllerFuture = null }
+                }, ContextCompat.getMainExecutor(ctx))
             }
         }
     }
@@ -723,16 +807,11 @@ object RadioCommander {
     fun seekRelativeMs(deltaMs: Long) {
         val p = player ?: return
         if (currentPodcastPreset == null) return
-        val dur = p.duration.takeIf { it > 0L } ?: Long.MAX_VALUE
+        val dur = p.duration.takeIf { it > 0 } ?: Long.MAX_VALUE
         val target = (p.currentPosition + deltaMs).coerceIn(0L, dur)
         p.seekTo(target)
         saveSnapshotNow()
-        val sec = abs(deltaMs) / 1000L
-        val dir = if (deltaMs >= 0L) "⏩ +" else "⏪ -"
-        val label = if (sec >= 60L && sec % 60L == 0L) "${sec / 60L} min" else "${sec} s"
-        statusDetail = "$dir$label  •  ${currentEpisodeItem?.title.orEmpty()}"
         onProgressTick?.invoke(target, p.duration.coerceAtLeast(0L))
-        notifyUiState()
     }
 
     fun seekToFraction(fraction: Float) {
@@ -743,15 +822,6 @@ object RadioCommander {
         p.seekTo(target)
         saveSnapshotNow()
         onProgressTick?.invoke(target, dur)
-    }
-
-    fun seekToStart() {
-        val p = player ?: return
-        if (currentPodcastPreset == null) return
-        p.seekTo(0L)
-        saveSnapshotNow()
-        onProgressTick?.invoke(0L, p.duration.coerceAtLeast(0L))
-        notifyUiState()
     }
 
     fun speak(text: String) {
@@ -792,11 +862,11 @@ object RadioCommander {
 
     private fun playUrlInternal(url: String, title: String, sub: String, artBytes: ByteArray?, seekMs: Long) {
         val ctx = appContext ?: return
-        currentArtBytes = artBytes
+        if (artBytes != null) currentArtBytes = artBytes
         ensurePlaybackServiceRunning()
         val exo = ensurePlayer(ctx)
 
-        val item = buildPlayableMediaItem(url, url, title, sub, artBytes)
+        val item = buildPlayableMediaItem(url, url, title, sub, currentArtBytes)
         if (seekMs > 3000L) {
             exo.setMediaItem(item, seekMs)
         } else {
@@ -816,10 +886,11 @@ object RadioCommander {
             statusDetail = "Wstrzymano transmisję (pozycja zapisana)"
         } else {
             if (exo.currentMediaItem != null) {
+                ensurePlaybackServiceRunning()
                 exo.play()
                 statusDetail = "Wznowiono odbiór"
             } else {
-                playRadioPreset(Catalog.radios[0])
+                playRadioPreset(Catalog.radios.get(0))
             }
         }
         notifyUiState()
@@ -901,6 +972,7 @@ object RadioCommander {
         val art = CarArtGenerator.getPngBytes(
             "R_${preset.name}", preset.code, "FM", preset.badgeBgHex, "#10141D", preset.subtitleHex
         )
+        currentArtBytes = art
 
         if (preset.directUrls.isNotEmpty()) {
             currentStreamQueue = preset.directUrls
@@ -931,7 +1003,7 @@ object RadioCommander {
     fun playOnlineRadioByName(query: String, speakConfirm: Boolean = false) {
         val norm = normalizePl(query)
         val matchedPreset = Catalog.radios.firstOrNull { r ->
-            normalizePl(r.name).contains(norm) || r.keywords.any { norm.contains(it) }
+            normalizePl(r.name).contains(norm) || r.keywords.any { norm.contains(normalizePl(it)) }
         }
         if (matchedPreset != null) {
             playRadioPreset(matchedPreset, speakConfirm = speakConfirm)
@@ -948,6 +1020,7 @@ object RadioCommander {
         val art = CarArtGenerator.getPngBytes(
             "SCAN_$query", query.take(5).uppercase(Locale.ROOT), "FM", "#1A222D", "#0B0E14", "#00DCEB"
         )
+        currentArtBytes = art
 
         scope.launch {
             val urls = withContext(Dispatchers.IO) { fetchRadioBrowserUrls(query) }
@@ -965,18 +1038,18 @@ object RadioCommander {
 
     fun nextRadioPreset(speakConfirm: Boolean = false) {
         val curIdx = Catalog.radios.indexOfFirst { "R:${it.name}" == activeId }
-        val next = Catalog.radios[(curIdx + 1) % Catalog.radios.size]
+        val next = Catalog.radios.get((curIdx + 1) % Catalog.radios.size)
         playRadioPreset(next, speakConfirm = speakConfirm)
     }
 
     fun prevRadioPreset(speakConfirm: Boolean = false) {
         val curIdx = Catalog.radios.indexOfFirst { "R:${it.name}" == activeId }.let { if (it < 0) 0 else it }
-        val prev = Catalog.radios[(curIdx - 1 + Catalog.radios.size) % Catalog.radios.size]
+        val prev = Catalog.radios.get((curIdx - 1 + Catalog.radios.size) % Catalog.radios.size)
         playRadioPreset(prev, speakConfirm = speakConfirm)
     }
 
     suspend fun fetchPodcastEpisodesList(preset: PodcastPreset): List<EpisodeItem> {
-        episodesMemoryCache[preset.name]?.takeIf { it.isNotEmpty() }?.let { return it }
+        episodesMemoryCache.get(preset.name)?.takeIf { it.isNotEmpty() }?.let { return it }
         val list = withContext(Dispatchers.IO) {
             val feeds = mutableListOf<String>()
             feeds.addAll(preset.rssUrls)
@@ -987,7 +1060,7 @@ object RadioCommander {
             }
             emptyList()
         }
-        if (list.isNotEmpty()) episodesMemoryCache[preset.name] = list
+        if (list.isNotEmpty()) episodesMemoryCache.put(preset.name, list)
         return list
     }
 
@@ -1010,6 +1083,7 @@ object RadioCommander {
         val art = CarArtGenerator.getPngBytes(
             "P_${preset.name}", preset.topLine, preset.botLine, preset.badgeBgStart, preset.badgeBgEnd, preset.accentHex
         )
+        currentArtBytes = art
 
         val resumeTag = if (resumeMs > 10000L) " (od ${resumeMs / 60000L} min)" else ""
         updateStatus(preset.name, "ODCINEK$resumeTag: ${ep.title}")
@@ -1049,64 +1123,50 @@ object RadioCommander {
     fun nextPodcastPreset() {
         val curName = currentPodcastPreset?.name
         val idx = Catalog.podcasts.indexOfFirst { it.name == curName }
-        val next = Catalog.podcasts[(idx + 1) % Catalog.podcasts.size]
+        val next = Catalog.podcasts.get((idx + 1) % Catalog.podcasts.size)
         playPodcastLatest(next, speakConfirm = false)
     }
 
     fun prevPodcastPreset() {
         val curName = currentPodcastPreset?.name
         val idx = Catalog.podcasts.indexOfFirst { it.name == curName }.let { if (it < 0) 0 else it }
-        val prev = Catalog.podcasts[(idx - 1 + Catalog.podcasts.size) % Catalog.podcasts.size]
+        val prev = Catalog.podcasts.get((idx - 1 + Catalog.podcasts.size) % Catalog.podcasts.size)
         playPodcastLatest(prev, speakConfirm = false)
     }
 
-    fun nextPodcastEpisodeOrChannel(speakConfirm: Boolean = false) {
-        val preset = currentPodcastPreset ?: run {
-            nextRadioPreset(speakConfirm = speakConfirm)
+    fun nextPodcastEpisodeOrChannel() {
+        val pod = currentPodcastPreset ?: run {
+            nextPodcastPreset()
             return
         }
-        val currentEp = currentEpisodeItem
+        val curEp = currentEpisodeItem
         scope.launch {
-            val eps = fetchPodcastEpisodesList(preset)
-            val curIdx = if (currentEp != null) eps.indexOfFirst { it.audioUrl == currentEp.audioUrl } else -1
-            if (curIdx >= 0 && curIdx + 1 < eps.size) {
-                playPodcastEpisode(preset, eps[curIdx + 1], autoResume = true, speakConfirm = speakConfirm)
-            } else {
+            val eps = fetchPodcastEpisodesList(pod)
+            if (eps.isEmpty()) {
                 nextPodcastPreset()
+                return@launch
             }
+            val curIdx = eps.indexOfFirst { it.audioUrl == curEp?.audioUrl }
+            val nextIdx = if (curIdx < 0) 0 else (curIdx + 1) % eps.size
+            playPodcastEpisode(pod, eps.get(nextIdx), autoResume = true, speakConfirm = false)
         }
     }
 
-    fun prevPodcastEpisodeOrSeek(speakConfirm: Boolean = false) {
-        val p = player
-        if (p != null && currentPodcastPreset != null && p.currentPosition > 10_000L) {
-            seekToStart()
+    fun prevPodcastEpisodeOrChannel() {
+        val pod = currentPodcastPreset ?: run {
+            prevPodcastPreset()
             return
         }
-        val preset = currentPodcastPreset ?: run {
-            prevRadioPreset(speakConfirm = speakConfirm)
-            return
-        }
-        val currentEp = currentEpisodeItem
+        val curEp = currentEpisodeItem
         scope.launch {
-            val eps = fetchPodcastEpisodesList(preset)
-            val curIdx = if (currentEp != null) eps.indexOfFirst { it.audioUrl == currentEp.audioUrl } else -1
-            if (curIdx > 0) {
-                playPodcastEpisode(preset, eps[curIdx - 1], autoResume = true, speakConfirm = speakConfirm)
-            } else {
-                seekToStart()
+            val eps = fetchPodcastEpisodesList(pod)
+            if (eps.isEmpty()) {
+                prevPodcastPreset()
+                return@launch
             }
-        }
-    }
-
-    private fun extractSeekDeltaMs(target: String, volumeField: Int, defaultMs: Long): Long {
-        val parsedTarget = target.trim().toLongOrNull()
-        return when {
-            parsedTarget != null && parsedTarget >= 1000L -> parsedTarget
-            parsedTarget != null && parsedTarget in 1L..999L -> parsedTarget * 1000L
-            volumeField >= 1000 -> volumeField.toLong()
-            volumeField in 1..999 -> volumeField.toLong() * 1000L
-            else -> defaultMs
+            val curIdx = eps.indexOfFirst { it.audioUrl == curEp?.audioUrl }.let { if (it < 0) 0 else it }
+            val prevIdx = (curIdx - 1 + eps.size) % eps.size
+            playPodcastEpisode(pod, eps.get(prevIdx), autoResume = true, speakConfirm = false)
         }
     }
 
@@ -1120,20 +1180,10 @@ object RadioCommander {
                 }
                 "next_station" -> nextRadioPreset(speakConfirm = false)
                 "prev_station" -> prevRadioPreset(speakConfirm = false)
-                "next", "next_item" -> {
-                    if (isCurrentPodcastPlaying()) nextPodcastEpisodeOrChannel(speakConfirm = false)
-                    else nextRadioPreset(speakConfirm = false)
-                }
-                "prev", "prev_item" -> {
-                    if (isCurrentPodcastPlaying()) prevPodcastEpisodeOrSeek(speakConfirm = false)
-                    else prevRadioPreset(speakConfirm = false)
-                }
-                "next_episode" -> nextPodcastEpisodeOrChannel(speakConfirm = false)
-                "prev_episode" -> prevPodcastEpisodeOrSeek(speakConfirm = false)
                 "play_podcast" -> {
                     val pod = Catalog.podcasts.firstOrNull { p ->
                         normalizePl(p.name).contains(normTarget) ||
-                            p.keywords.any { normTarget.contains(it) }
+                            p.keywords.any { normTarget.contains(normalizePl(it)) }
                     } ?: PodcastPreset(
                         d.target.ifBlank { "Astrofaza" },
                         d.target.take(6).uppercase(Locale.ROOT),
@@ -1145,16 +1195,27 @@ object RadioCommander {
                 }
                 "next_podcast" -> nextPodcastPreset()
                 "prev_podcast" -> prevPodcastPreset()
-                "pause", "stop" -> {
+                "next_episode" -> nextPodcastEpisodeOrChannel()
+                "prev_episode" -> prevPodcastEpisodeOrChannel()
+                "next" -> {
+                    if (isCurrentPodcastPlaying()) nextPodcastEpisodeOrChannel()
+                    else nextRadioPreset(speakConfirm = false)
+                }
+                "prev" -> {
+                    if (isCurrentPodcastPlaying()) prevPodcastEpisodeOrChannel()
+                    else prevRadioPreset(speakConfirm = false)
+                }
+                "pause" -> {
                     saveSnapshotNow()
                     player?.pause()
                     statusDetail = "Wstrzymano transmisję (pozycja zapisana)"
                     notifyUiState()
                 }
-                "resume", "play" -> {
+                "resume" -> {
                     val ctx = appContext ?: return@post
                     val exo = ensurePlayer(ctx)
                     if (exo.currentMediaItem != null) {
+                        ensurePlaybackServiceRunning()
                         exo.play()
                         statusDetail = "Wznowiono odbiór"
                     } else {
@@ -1162,17 +1223,35 @@ object RadioCommander {
                     }
                     notifyUiState()
                 }
+                "seek_start" -> {
+                    if (isCurrentPodcastPlaying()) {
+                        player?.seekTo(0L)
+                        saveSnapshotNow()
+                        onProgressTick?.invoke(0L, player?.duration?.coerceAtLeast(0L) ?: 0L)
+                        statusDetail = "Od początku: ${currentEpisodeItem?.title.orEmpty()}"
+                        notifyUiState()
+                    }
+                }
                 "seek_forward" -> {
-                    val ms = extractSeekDeltaMs(d.target, d.volume, 30_000L)
-                    seekRelativeMs(ms)
+                    val customMs = d.target.toLongOrNull()?.takeIf { it > 0L } ?: 30_000L
+                    if (isCurrentPodcastPlaying()) {
+                        seekRelativeMs(customMs)
+                    } else {
+                        statusDetail = "Przewijanie działa wyłącznie w podcastach (transmisja FM na żywo)."
+                        notifyUiState()
+                    }
                 }
                 "seek_backward" -> {
-                    val ms = extractSeekDeltaMs(d.target, d.volume, 15_000L)
-                    seekRelativeMs(-ms)
+                    val customMs = d.target.toLongOrNull()?.takeIf { it > 0L } ?: 15_000L
+                    if (isCurrentPodcastPlaying()) {
+                        seekRelativeMs(-customMs)
+                    } else {
+                        statusDetail = "Cofanie działa wyłącznie w podcastach (transmisja FM na żywo)."
+                        notifyUiState()
+                    }
                 }
-                "seek_start", "restart", "seek_to_start" -> seekToStart()
-                "volume_up" -> adjustVolumePercent((userGain * 100f).roundToInt() + 20)
-                "volume_down" -> adjustVolumePercent((userGain * 100f).roundToInt() - 20)
+                "volume_up" -> adjustVolumePercent((userGain * 100f).roundToInt() + 15)
+                "volume_down" -> adjustVolumePercent((userGain * 100f).roundToInt() - 15)
                 "volume_set" -> if (d.volume in 5..100) adjustVolumePercent(d.volume)
                 "mute" -> setVoiceMuted(true)
                 "unmute" -> setVoiceMuted(false)
@@ -1255,10 +1334,7 @@ object RadioCommander {
                         val tag = parser.name.lowercase(Locale.ROOT)
                         if (tag == "item" || tag == "entry") {
                             inItem = true
-                            epTitle = ""
-                            epAudio = ""
-                            epDate = ""
-                            epDur = ""
+                            epTitle = ""; epAudio = ""; epDate = ""; epDur = ""
                         } else if (inItem && tag == "title" && epTitle.isBlank()) {
                             epTitle = parser.nextText().trim()
                         } else if (inItem && tag == "pubdate" && epDate.isBlank()) {
@@ -1301,82 +1377,6 @@ object RadioCommander {
     }
 }
 
-// Opakowanie ExoPlayer dla Android Auto wymuszajace aktywne przyciski na kierownicy i ekranie (Next / Prev)
-@OptIn(UnstableApi::class)
-private class MajsterAutoForwardingPlayer(player: Player) : ForwardingPlayer(player) {
-
-    override fun getAvailableCommands(): Player.Commands {
-        return super.getAvailableCommands().buildUpon()
-            .add(Player.COMMAND_SEEK_TO_NEXT)
-            .add(Player.COMMAND_SEEK_TO_NEXT_MEDIA_ITEM)
-            .add(Player.COMMAND_SEEK_TO_PREVIOUS)
-            .add(Player.COMMAND_SEEK_TO_PREVIOUS_MEDIA_ITEM)
-            .add(Player.COMMAND_SEEK_FORWARD)
-            .add(Player.COMMAND_SEEK_BACK)
-            .build()
-    }
-
-    override fun isCommandAvailable(command: Int): Boolean {
-        return when (command) {
-            Player.COMMAND_SEEK_TO_NEXT,
-            Player.COMMAND_SEEK_TO_NEXT_MEDIA_ITEM,
-            Player.COMMAND_SEEK_TO_PREVIOUS,
-            Player.COMMAND_SEEK_TO_PREVIOUS_MEDIA_ITEM,
-            Player.COMMAND_SEEK_FORWARD,
-            Player.COMMAND_SEEK_BACK -> true
-            else -> super.isCommandAvailable(command)
-        }
-    }
-
-    override fun seekToNext() {
-        handleNextTrigger()
-    }
-
-    override fun seekToNextMediaItem() {
-        handleNextTrigger()
-    }
-
-    override fun seekForward() {
-        if (RadioCommander.isCurrentPodcastPlaying()) {
-            RadioCommander.seekRelativeMs(30_000L)
-        } else {
-            RadioCommander.nextRadioPreset(speakConfirm = false)
-        }
-    }
-
-    override fun seekToPrevious() {
-        handlePrevTrigger()
-    }
-
-    override fun seekToPreviousMediaItem() {
-        handlePrevTrigger()
-    }
-
-    override fun seekBack() {
-        if (RadioCommander.isCurrentPodcastPlaying()) {
-            RadioCommander.seekRelativeMs(-15_000L)
-        } else {
-            RadioCommander.prevRadioPreset(speakConfirm = false)
-        }
-    }
-
-    private fun handleNextTrigger() {
-        if (RadioCommander.isCurrentPodcastPlaying()) {
-            RadioCommander.seekRelativeMs(30_000L)
-        } else {
-            RadioCommander.nextRadioPreset(speakConfirm = false)
-        }
-    }
-
-    private fun handlePrevTrigger() {
-        if (RadioCommander.isCurrentPodcastPlaying()) {
-            RadioCommander.seekRelativeMs(-15_000L)
-        } else {
-            RadioCommander.prevRadioPreset(speakConfirm = false)
-        }
-    }
-}
-
 @OptIn(UnstableApi::class)
 class PlaybackService : MediaLibraryService() {
     private var mediaLibrarySession: MediaLibraryService.MediaLibrarySession? = null
@@ -1398,8 +1398,12 @@ class PlaybackService : MediaLibraryService() {
 
     override fun onCreate() {
         super.onCreate()
-        val exoPlayer = RadioCommander.ensurePlayer(this)
-        val sessionPlayer = MajsterAutoForwardingPlayer(exoPlayer)
+        val rawPlayer = RadioCommander.ensurePlayer(this)
+        val sessionPlayer = MajsterAutoForwardingPlayer(
+            player = rawPlayer,
+            serviceContext = this,
+            sessionProvider = { mediaLibrarySession }
+        )
 
         val openAppIntent = PendingIntent.getActivity(
             this, 0, Intent(this, MainActivity::class.java),
@@ -1407,6 +1411,43 @@ class PlaybackService : MediaLibraryService() {
         )
 
         val callback = object : MediaLibraryService.MediaLibrarySession.Callback {
+
+            override fun onMediaButtonEvent(
+                session: MediaSession,
+                controllerInfo: MediaSession.ControllerInfo,
+                intent: Intent
+            ): Boolean {
+                val pkg = controllerInfo.packageName.lowercase(Locale.ROOT)
+                val isAutoOrSystemUi = pkg.contains("gearhead") ||
+                    pkg.contains("android.car") ||
+                    pkg.contains("systemui")
+
+                if (!isAutoOrSystemUi && JoiAssistant.shouldInterceptBtSingleTapForVoice(this@PlaybackService)) {
+                    val keyEvent: KeyEvent? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                        intent.getParcelableExtra(Intent.EXTRA_KEY_EVENT, KeyEvent::class.java)
+                    } else {
+                        @Suppress("DEPRECATION")
+                        intent.getParcelableExtra(Intent.EXTRA_KEY_EVENT)
+                    }
+
+                    if (keyEvent != null) {
+                        val code = keyEvent.keyCode
+                        val isSingleTapKey = code == KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE ||
+                            code == KeyEvent.KEYCODE_MEDIA_PAUSE ||
+                            code == KeyEvent.KEYCODE_MEDIA_PLAY ||
+                            code == KeyEvent.KEYCODE_HEADSETHOOK
+
+                        if (isSingleTapKey) {
+                            if (keyEvent.action == KeyEvent.ACTION_DOWN && keyEvent.repeatCount == 0) {
+                                JoiAssistant.triggerHeadsetTouchListen(this@PlaybackService)
+                            }
+                            return true
+                        }
+                    }
+                }
+                return super.onMediaButtonEvent(session, controllerInfo, intent)
+            }
+
             override fun onGetLibraryRoot(
                 session: MediaLibraryService.MediaLibrarySession,
                 browser: MediaSession.ControllerInfo,
@@ -1595,7 +1636,6 @@ class PlaybackService : MediaLibraryService() {
                 return Futures.immediateFuture(LibraryResult.ofItemList(ImmutableList.copyOf(items), params))
             }
 
-            // Natywne wznawianie podcastow w Media3 1.4.1 bez wyscigu czasowego postDelayed
             override fun onSetMediaItems(
                 mediaSession: MediaSession,
                 controller: MediaSession.ControllerInfo,
@@ -1612,19 +1652,22 @@ class PlaybackService : MediaLibraryService() {
                 }
 
                 if (req.localConfiguration?.uri != null) {
-                    val idx = if (startIndex != C.INDEX_UNSET) startIndex else 0
                     return Futures.immediateFuture(
-                        MediaSession.MediaItemsWithStartPosition(mediaItems, idx, startPositionMs)
+                        MediaSession.MediaItemsWithStartPosition(mediaItems, startIndex, startPositionMs)
                     )
                 }
 
                 val future = SettableFuture.create<MediaSession.MediaItemsWithStartPosition>()
                 serviceScope.launch {
                     try {
-                        val resolved = resolveAutoMediaItem(req)
-                        val seekPos = if (resolved.second > 3000L) resolved.second else C.TIME_UNSET
+                        val (resolvedItem, resumeMs) = resolveAutoMediaItemAndResume(req)
+                        val safeStartPos = if (resumeMs > 3000L) resumeMs else C.TIME_UNSET
                         future.set(
-                            MediaSession.MediaItemsWithStartPosition(mutableListOf(resolved.first), 0, seekPos)
+                            MediaSession.MediaItemsWithStartPosition(
+                                mutableListOf(resolvedItem),
+                                0,
+                                safeStartPos
+                            )
                         )
                     } catch (_: Throwable) {
                         val fallback = withContext(Dispatchers.Main) {
@@ -1648,14 +1691,16 @@ class PlaybackService : MediaLibraryService() {
                     val def = RadioCommander.prepareRadioStateForAuto(Catalog.radios.first())
                     return Futures.immediateFuture(mutableListOf(def))
                 }
+
                 if (req.localConfiguration?.uri != null) {
                     return Futures.immediateFuture(mediaItems)
                 }
+
                 val future = SettableFuture.create<MutableList<MediaItem>>()
                 serviceScope.launch {
                     try {
-                        val resolved = resolveAutoMediaItem(req)
-                        future.set(mutableListOf(resolved.first))
+                        val (resolvedItem, _) = resolveAutoMediaItemAndResume(req)
+                        future.set(mutableListOf(resolvedItem))
                     } catch (_: Throwable) {
                         val fallback = withContext(Dispatchers.Main) {
                             RadioCommander.prepareRadioStateForAuto(Catalog.radios.first())
@@ -1684,7 +1729,7 @@ class PlaybackService : MediaLibraryService() {
             .build()
     }
 
-    private suspend fun resolveAutoMediaItem(req: MediaItem): Pair<MediaItem, Long> {
+    private suspend fun resolveAutoMediaItemAndResume(req: MediaItem): Pair<MediaItem, Long> {
         val id = req.mediaId
         val searchQuery = req.requestMetadata.searchQuery
         return when {
@@ -1763,7 +1808,7 @@ class PlaybackService : MediaLibraryService() {
 
         if (decision.action == "play_podcast") {
             val preset = Catalog.podcasts.firstOrNull { p ->
-                normalizePl(p.name).contains(normTarget) || p.keywords.any { normTarget.contains(it) }
+                normalizePl(p.name).contains(normTarget) || p.keywords.any { normTarget.contains(normalizePl(it)) }
             } ?: PodcastPreset(
                 decision.target.ifBlank { "Astrofaza" },
                 decision.target.take(6).uppercase(Locale.ROOT),
@@ -1780,7 +1825,7 @@ class PlaybackService : MediaLibraryService() {
         }
 
         val matchedRadio = Catalog.radios.firstOrNull { r ->
-            normalizePl(r.name).contains(normTarget) || r.keywords.any { normTarget.contains(it) }
+            normalizePl(r.name).contains(normTarget) || r.keywords.any { normTarget.contains(normalizePl(it)) }
         }
         if (matchedRadio != null) {
             return withContext(Dispatchers.Main) {
@@ -1855,7 +1900,7 @@ class VoiceGuardService : Service() {
         )
         val notif: Notification = NotificationCompat.Builder(this, chId)
             .setContentTitle("K-2049 • Joi czuwa na zgaszonym ekranie")
-            .setContentText("Zawołaj z daleka: „Hej Joi, włącz Eska” lub „Joi, głośniej”")
+            .setContentText("Zawołaj „Hej Joi” lub dotknij 1x słuchawki Bluetooth")
             .setSmallIcon(android.R.drawable.ic_btn_speak_now)
             .setContentIntent(pi)
             .setOngoing(true)
@@ -1897,7 +1942,11 @@ class VoiceGuardService : Service() {
 
             while (running && !Thread.currentThread().isInterrupted) {
                 if (JoiAssistant.isBusyListeningOrSpeaking) {
-                    Thread.sleep(250)
+                    try {
+                        Thread.sleep(200)
+                    } catch (_: InterruptedException) {
+                        break
+                    }
                     continue
                 }
 
@@ -1916,7 +1965,11 @@ class VoiceGuardService : Service() {
 
                 if (rec.state != AudioRecord.STATE_INITIALIZED) {
                     runCatching { rec.release() }
-                    Thread.sleep(1000)
+                    try {
+                        Thread.sleep(1000)
+                    } catch (_: InterruptedException) {
+                        break
+                    }
                     continue
                 }
 
@@ -1937,7 +1990,7 @@ class VoiceGuardService : Service() {
 
                         var sumSq = 0.0
                         for (i in 0 until n) {
-                            val v = frame[i] / 32768.0
+                            val v = frame.get(i) / 32768.0
                             sumSq += v * v
                         }
                         val rms = sqrt(sumSq / n).toFloat()
@@ -1962,10 +2015,17 @@ class VoiceGuardService : Service() {
                 }
 
                 if (triggeredWake && running) {
-                    kotlinx.coroutines.runBlocking {
-                        JoiAssistant.triggerStandbyWakeSession(applicationContext)
+                    try {
+                        kotlinx.coroutines.runBlocking {
+                            JoiAssistant.triggerStandbyWakeSession(applicationContext)
+                        }
+                        if (running) {
+                            Thread.sleep(1200)
+                        }
+                    } catch (_: InterruptedException) {
+                        break
+                    } catch (_: Throwable) {
                     }
-                    Thread.sleep(1500)
                 }
             }
         }.apply { start() }
@@ -1973,8 +2033,9 @@ class VoiceGuardService : Service() {
 
     override fun onDestroy() {
         running = false
-        workerThread?.interrupt()
         RadioCommander.guardEnabled = false
+        JoiAssistant.cancelActiveStandbySessionNow()
+        workerThread?.interrupt()
         RadioCommander.guardStatusText = "WYŁ. • DYFUZJA 3D"
         RadioCommander.setAudioDucked(false)
         RadioCommander.onStateChanged?.invoke()
@@ -2006,5 +2067,7 @@ private fun normalizePl(input: String?): String {
     }
     return Normalizer.normalize(sb.toString(), Normalizer.Form.NFD)
         .replace(MAJSTER_DIACRITICS_REGEX, "")
+        .replace(Regex("[^a-z0-9%\\s]"), " ")
+        .replace(Regex("\\s+"), " ")
         .trim()
 }
