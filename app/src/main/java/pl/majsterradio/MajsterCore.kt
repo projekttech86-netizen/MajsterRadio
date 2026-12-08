@@ -131,13 +131,14 @@ data class EpisodeItem(
 )
 
 data class SavedProgress(
-    val episodeKey: String,
-    val episodeTitle: String,
-    val podcastName: String,
-    val audioUrl: String,
-    val positionMs: Long,
-    val durationMs: Long,
-    val updatedAtMs: Long,
+    val podcastName: String = "",
+    val episodeTitle: String = "",
+    val audioUrl: String = "",
+    val positionMs: Long = 0L,
+    val durationMs: Long = 0L,
+    val updatedAt: Long = System.currentTimeMillis(),
+    val episodeKey: String = audioUrl,
+    val updatedAtMs: Long = updatedAt,
     val artworkUrl: String = "",
     val shortDesc: String = ""
 )
@@ -206,6 +207,45 @@ object Catalog {
 object PodcastHistoryStore {
     private const val PREFS = "majster_pod_history_v2"
 
+    fun save(ctx: Context?, item: SavedProgress) {
+        val appCtx = ctx?.applicationContext ?: RadioCommander.appContext ?: return
+        saveProgress(
+            ctx = appCtx,
+            key = item.episodeKey.ifBlank { item.audioUrl },
+            title = item.episodeTitle,
+            podcastName = item.podcastName,
+            audioUrl = item.audioUrl,
+            posMs = item.positionMs,
+            durMs = item.durationMs,
+            artworkUrl = item.artworkUrl,
+            shortDesc = item.shortDesc
+        )
+    }
+
+    fun save(item: SavedProgress) {
+        save(RadioCommander.appContext, item)
+    }
+
+    fun save(
+        ctx: Context?,
+        podcastName: String,
+        episodeTitle: String,
+        audioUrl: String,
+        positionMs: Long,
+        durationMs: Long = 0L
+    ) {
+        val appCtx = ctx?.applicationContext ?: RadioCommander.appContext ?: return
+        saveProgress(
+            ctx = appCtx,
+            key = audioUrl,
+            title = episodeTitle,
+            podcastName = podcastName,
+            audioUrl = audioUrl,
+            posMs = positionMs,
+            durMs = durationMs
+        )
+    }
+
     fun saveProgress(
         ctx: Context,
         key: String,
@@ -252,7 +292,10 @@ object PodcastHistoryStore {
         return 0L
     }
 
-    fun getLastSaved(ctx: Context): SavedProgress? = getRecentList(ctx).firstOrNull()
+    fun getLastSaved(ctx: Context? = RadioCommander.appContext): SavedProgress? {
+        val appCtx = ctx ?: return null
+        return getRecentList(appCtx).firstOrNull()
+    }
 
     fun getRecentList(ctx: Context): List<SavedProgress> {
         val prefs = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
@@ -260,15 +303,18 @@ object PodcastHistoryStore {
         val out = ArrayList<SavedProgress>()
         for (i in 0 until arr.length()) {
             val o = arr.optJSONObject(i) ?: continue
+            val ts = o.optLong("ts", 0L)
+            val audio = o.optString("u")
             out.add(
                 SavedProgress(
-                    episodeKey = o.optString("k"),
-                    episodeTitle = o.optString("t"),
                     podcastName = o.optString("p"),
-                    audioUrl = o.optString("u"),
+                    episodeTitle = o.optString("t"),
+                    audioUrl = audio,
                     positionMs = o.optLong("pos", 0L),
                     durationMs = o.optLong("dur", 0L),
-                    updatedAtMs = o.optLong("ts", 0L),
+                    updatedAt = ts,
+                    episodeKey = o.optString("k").ifBlank { audio },
+                    updatedAtMs = ts,
                     artworkUrl = o.optString("art", ""),
                     shortDesc = o.optString("desc", "")
                 )
@@ -1086,15 +1132,33 @@ class MajsterAutoForwardingPlayer(
 }
 
 // ============================================================================
-// RADIO COMMANDER (Z PEŁNYM API DLA JOIASSISTANT Z CONTEXT I BEZ CONTEXT)
+// RADIO COMMANDER (Z PEŁNYM MOSTKIEM DLA JOIASSISTANT I MEDIA3)
 // ============================================================================
+
+class ProgressTickDispatcher {
+    var listener: ((Long, Long) -> Unit)? = null
+
+    operator fun invoke() {
+        val p = RadioCommander.player ?: return
+        listener?.invoke(p.currentPosition, max(0L, p.duration))
+    }
+
+    operator fun invoke(posMs: Long) {
+        val dur = max(0L, RadioCommander.player?.duration ?: 0L)
+        listener?.invoke(posMs, dur)
+    }
+
+    operator fun invoke(posMs: Long, durMs: Long) {
+        listener?.invoke(posMs, durMs)
+    }
+}
 
 object RadioCommander {
     private val mainHandler = Handler(Looper.getMainLooper())
     private val bgPool = Executors.newFixedThreadPool(3)
 
     @Volatile
-    private var savedAppCtx: Context? = null
+    var appContext: Context? = null
 
     val httpClient: OkHttpClient = OkHttpClient.Builder()
         .connectTimeout(7, TimeUnit.SECONDS)
@@ -1125,6 +1189,16 @@ object RadioCommander {
     var currentStreamUrl: String = ""
     var currentArtworkUrl: String = ""
 
+    var channelTitle: String
+        get() = currentStationTitle
+        set(value) {
+            currentStationTitle = value
+        }
+
+    var currentStatusMessage: String = ""
+    var statusListener: ((String) -> Unit)? = null
+    val onProgressTick: ProgressTickDispatcher = ProgressTickDispatcher()
+
     private var wasPlayingBeforeBtVoice: Boolean = false
     private var waitingForNetworkRecovery: Boolean = false
     private var networkCallbackRegistered: Boolean = false
@@ -1132,15 +1206,39 @@ object RadioCommander {
     val isPlaying: Boolean
         get() = player?.isPlaying == true
 
+    fun updateStatus(message: String) {
+        currentStatusMessage = message
+        mainHandler.post {
+            statusListener?.invoke(message)
+            appContext?.let { ctx ->
+                try {
+                    ctx.sendBroadcast(
+                        Intent("pl.majsterradio.JOI_STATUS")
+                            .setPackage(ctx.packageName)
+                            .putExtra("text", message)
+                    )
+                } catch (_: Throwable) {}
+            }
+        }
+    }
+
+    fun updateStatus(message: String, detail: String) {
+        updateStatus(if (detail.isBlank()) message else "$message • $detail")
+    }
+
+    fun updateStatus(message: String, isError: Boolean) {
+        updateStatus(message)
+    }
+
     fun init(ctx: Context) {
-        savedAppCtx = ctx.applicationContext
+        appContext = ctx.applicationContext
         ensurePlayer(ctx)
     }
 
     @OptIn(UnstableApi::class)
     fun ensurePlayer(ctx: Context): ExoPlayer {
         val appCtx = ctx.applicationContext
-        savedAppCtx = appCtx
+        appContext = appCtx
         player?.let { return it }
 
         val loadControl = DefaultLoadControl.Builder()
@@ -1170,6 +1268,7 @@ object RadioCommander {
                 if (!hasActiveNetwork(appCtx)) {
                     saveCurrentPodcastBookmark(appCtx)
                     waitingForNetworkRecovery = true
+                    updateStatus("Brak zasięgu — wznowię automatycznie po powrocie sieci...")
                 }
             }
         })
@@ -1213,15 +1312,19 @@ object RadioCommander {
     private fun startPodcastProgressAutosave(appCtx: Context) {
         val tick = object : Runnable {
             override fun run() {
-                if (isPodcastMode && player?.isPlaying == true) saveCurrentPodcastBookmark(appCtx)
+                val p = player
+                if (isPodcastMode && p?.isPlaying == true) {
+                    saveCurrentPodcastBookmark(appCtx)
+                    onProgressTick(p.currentPosition, max(0L, p.duration))
+                }
                 mainHandler.postDelayed(this, 6_000L)
             }
         }
         mainHandler.postDelayed(tick, 6_000L)
     }
 
-    fun saveCurrentPodcastBookmark(ctx: Context? = savedAppCtx) {
-        val appCtx = ctx?.applicationContext ?: savedAppCtx ?: return
+    fun saveCurrentPodcastBookmark(ctx: Context? = appContext) {
+        val appCtx = ctx?.applicationContext ?: appContext ?: return
         val p = player ?: return
         val ep = currentEpisode ?: return
         if (!isPodcastMode) return
@@ -1244,8 +1347,8 @@ object RadioCommander {
 
     fun duckAudio(ducked: Boolean) = setAudioDucked(ducked)
 
-    fun notifyBtVoiceSessionStarting(ctx: Context? = savedAppCtx) {
-        val appCtx = ctx?.applicationContext ?: savedAppCtx ?: return
+    fun notifyBtVoiceSessionStarting(ctx: Context? = appContext) {
+        val appCtx = ctx?.applicationContext ?: appContext ?: return
         mainHandler.post {
             val p = ensurePlayer(appCtx)
             wasPlayingBeforeBtVoice = p.isPlaying
@@ -1257,8 +1360,8 @@ object RadioCommander {
     }
 
     @OptIn(UnstableApi::class)
-    fun scheduleBluetoothA2dpRestoreIfNeeded(ctx: Context? = savedAppCtx, shouldResumePlayback: Boolean = true) {
-        val appCtx = ctx?.applicationContext ?: savedAppCtx ?: return
+    fun scheduleBluetoothA2dpRestoreIfNeeded(ctx: Context? = appContext, shouldResumePlayback: Boolean = true) {
+        val appCtx = ctx?.applicationContext ?: appContext ?: return
         mainHandler.postDelayed({
             val p = player ?: return@postDelayed
             val am = appCtx.getSystemService(Context.AUDIO_SERVICE) as AudioManager
@@ -1292,7 +1395,7 @@ object RadioCommander {
         fullDesc: String = ""
     ) {
         val appCtx = ctx.applicationContext
-        savedAppCtx = appCtx
+        appContext = appCtx
         mainHandler.post {
             try { appCtx.startService(Intent(appCtx, PlaybackService::class.java)) } catch (_: Throwable) {}
             val p = ensurePlayer(appCtx)
@@ -1336,7 +1439,7 @@ object RadioCommander {
     }
 
     fun playRadioPreset(ctx: Context, preset: RadioPreset, speakConfirm: Boolean = false) {
-        savedAppCtx = ctx.applicationContext
+        appContext = ctx.applicationContext
         val idx = Catalog.radios.indexOfFirst { it.name.equals(preset.name, ignoreCase = true) }
         if (idx >= 0) currentPresetIndex = idx
         val direct = preset.directUrls.firstOrNull()
@@ -1348,7 +1451,7 @@ object RadioCommander {
     }
 
     fun playRadioPreset(preset: RadioPreset, speakConfirm: Boolean = false) {
-        val appCtx = savedAppCtx ?: return
+        val appCtx = appContext ?: return
         playRadioPreset(appCtx, preset, speakConfirm)
     }
 
@@ -1358,12 +1461,12 @@ object RadioCommander {
     }
 
     fun playPreset(index: Int, speakConfirm: Boolean = false) {
-        val appCtx = savedAppCtx ?: return
+        val appCtx = appContext ?: return
         playPreset(appCtx, index, speakConfirm)
     }
 
     fun searchAndPlayOnlineRadio(ctx: Context, query: String, speakConfirm: Boolean = false): Boolean {
-        savedAppCtx = ctx.applicationContext
+        appContext = ctx.applicationContext
         val results = OnlineCatalogRepository.searchRadiosOnline(query)
         val best = results.firstOrNull() ?: return false
         val u = best.directUrls.firstOrNull() ?: return false
@@ -1372,7 +1475,7 @@ object RadioCommander {
     }
 
     fun searchAndPlayOnlineRadio(query: String, speakConfirm: Boolean = false): Boolean {
-        val appCtx = savedAppCtx ?: return false
+        val appCtx = appContext ?: return false
         return searchAndPlayOnlineRadio(appCtx, query, speakConfirm)
     }
 
@@ -1381,7 +1484,7 @@ object RadioCommander {
     }
 
     fun fetchPodcastEpisodesList(ctx: Context, preset: PodcastPreset, maxItems: Int = 80): List<EpisodeItem> {
-        savedAppCtx = ctx.applicationContext
+        appContext = ctx.applicationContext
         return OnlineCatalogRepository.fetchEpisodes(preset, maxItems)
     }
 
@@ -1403,7 +1506,7 @@ object RadioCommander {
         autoResume: Boolean = true,
         speakConfirm: Boolean = false
     ) {
-        val appCtx = savedAppCtx ?: return
+        val appCtx = appContext ?: return
         playPodcast(appCtx, preset, 0, autoResume = autoResume, speakConfirm = speakConfirm)
     }
 
@@ -1415,7 +1518,7 @@ object RadioCommander {
         speakConfirm: Boolean = false
     ) {
         val appCtx = ctx.applicationContext
-        savedAppCtx = appCtx
+        appContext = appCtx
         bgPool.execute {
             val eps = OnlineCatalogRepository.fetchEpisodes(preset, 40)
             val chosen = eps.getOrNull(episodeIndex.coerceAtLeast(0)) ?: eps.firstOrNull() ?: return@execute
@@ -1429,7 +1532,7 @@ object RadioCommander {
         autoResume: Boolean = true,
         speakConfirm: Boolean = false
     ) {
-        val appCtx = savedAppCtx ?: return
+        val appCtx = appContext ?: return
         playPodcast(appCtx, preset, episodeIndex, autoResume = autoResume, speakConfirm = speakConfirm)
     }
 
@@ -1441,7 +1544,7 @@ object RadioCommander {
         speakConfirm: Boolean = false
     ) {
         val appCtx = ctx.applicationContext
-        savedAppCtx = appCtx
+        appContext = appCtx
         currentPodcastPreset = preset
         currentEpisode = ep
         val savedPos = if (autoResume) PodcastHistoryStore.getSavedPositionMs(appCtx, ep.guid.ifBlank { ep.audioUrl }) else 0L
@@ -1464,7 +1567,7 @@ object RadioCommander {
         autoResume: Boolean = true,
         speakConfirm: Boolean = false
     ) {
-        val appCtx = savedAppCtx ?: return
+        val appCtx = appContext ?: return
         playPodcastEpisode(appCtx, preset, ep, autoResume = autoResume, speakConfirm = speakConfirm)
     }
 
@@ -1473,15 +1576,15 @@ object RadioCommander {
         autoResume: Boolean = true,
         speakConfirm: Boolean = false
     ) {
-        val appCtx = savedAppCtx ?: return
+        val appCtx = appContext ?: return
         val preset = currentPodcastPreset ?: Catalog.podcasts.firstOrNull {
             it.name.equals(ep.podcastName, ignoreCase = true)
         } ?: PodcastPreset(name = ep.podcastName.ifBlank { "Podcast" }, artworkUrl = ep.artworkUrl)
         playPodcastEpisode(appCtx, preset, ep, autoResume = autoResume, speakConfirm = speakConfirm)
     }
 
-    fun resumeLastPodcast(ctx: Context? = savedAppCtx, speakConfirm: Boolean = false): Boolean {
-        val appCtx = ctx?.applicationContext ?: savedAppCtx ?: return false
+    fun resumeLastPodcast(ctx: Context? = appContext, speakConfirm: Boolean = false): Boolean {
+        val appCtx = ctx?.applicationContext ?: appContext ?: return false
         val last = PodcastHistoryStore.getLastSaved(appCtx) ?: return false
         val preset = PodcastPreset(name = last.podcastName, artworkUrl = last.artworkUrl)
         val ep = EpisodeItem(
@@ -1500,7 +1603,7 @@ object RadioCommander {
     fun applyJoiDecision(ctx: Context, decision: Any?, speakConfirm: Boolean = false): Boolean {
         if (decision == null) return false
         val appCtx = ctx.applicationContext
-        savedAppCtx = appCtx
+        appContext = appCtx
         if (decision is String) {
             return applyRawTextCommand(appCtx, decision, speakConfirm)
         }
@@ -1543,7 +1646,7 @@ object RadioCommander {
     }
 
     fun applyJoiDecision(decision: Any?, speakConfirm: Boolean = false): Boolean {
-        val appCtx = savedAppCtx ?: return false
+        val appCtx = appContext ?: return false
         return applyJoiDecision(appCtx, decision, speakConfirm)
     }
 
@@ -1584,8 +1687,8 @@ object RadioCommander {
         return true
     }
 
-    fun togglePlayPause(ctx: Context? = savedAppCtx) {
-        val appCtx = ctx?.applicationContext ?: savedAppCtx ?: return
+    fun togglePlayPause(ctx: Context? = appContext) {
+        val appCtx = ctx?.applicationContext ?: appContext ?: return
         mainHandler.post {
             val p = ensurePlayer(appCtx)
             if (p.isPlaying) {
@@ -1602,15 +1705,15 @@ object RadioCommander {
         }
     }
 
-    fun pause(ctx: Context? = savedAppCtx) {
+    fun pause(ctx: Context? = appContext) {
         mainHandler.post {
             if (ctx != null) saveCurrentPodcastBookmark(ctx)
             player?.pause()
         }
     }
 
-    fun resume(ctx: Context? = savedAppCtx) {
-        val appCtx = ctx?.applicationContext ?: savedAppCtx ?: return
+    fun resume(ctx: Context? = appContext) {
+        val appCtx = ctx?.applicationContext ?: appContext ?: return
         mainHandler.post {
             val p = ensurePlayer(appCtx)
             if (p.mediaItemCount == 0) playRadioPreset(appCtx, Catalog.radios.get(0))
@@ -1621,52 +1724,54 @@ object RadioCommander {
         }
     }
 
-    fun play(ctx: Context? = savedAppCtx) = resume(ctx)
+    fun play(ctx: Context? = appContext) = resume(ctx)
 
-    fun stop(ctx: Context? = savedAppCtx) = pause(ctx)
+    fun stop(ctx: Context? = appContext) = pause(ctx)
 
-    fun nextStation(ctx: Context? = savedAppCtx) {
-        val appCtx = ctx?.applicationContext ?: savedAppCtx ?: return
+    fun nextStation(ctx: Context? = appContext) {
+        val appCtx = ctx?.applicationContext ?: appContext ?: return
         val list = FavoritesAndRecentsStore.getFavoriteRadios(appCtx).ifEmpty { Catalog.radios }
         currentPresetIndex = (currentPresetIndex + 1) % list.size
         playRadioPreset(appCtx, list.get(currentPresetIndex))
     }
 
-    fun prevStation(ctx: Context? = savedAppCtx) {
-        val appCtx = ctx?.applicationContext ?: savedAppCtx ?: return
+    fun prevStation(ctx: Context? = appContext) {
+        val appCtx = ctx?.applicationContext ?: appContext ?: return
         val list = FavoritesAndRecentsStore.getFavoriteRadios(appCtx).ifEmpty { Catalog.radios }
         currentPresetIndex = if (currentPresetIndex - 1 < 0) list.size - 1 else currentPresetIndex - 1
         playRadioPreset(appCtx, list.get(currentPresetIndex))
     }
 
-    fun seekRelativeMs(ctx: Context? = savedAppCtx, deltaMs: Long) {
+    fun seekRelativeMs(ctx: Context? = appContext, deltaMs: Long) {
         mainHandler.post {
             val p = player ?: return@post
             val dur = p.duration
             val target = (p.currentPosition + deltaMs).coerceAtLeast(0L)
             p.seekTo(if (dur > 0L) min(dur, target) else target)
             if (ctx != null) saveCurrentPodcastBookmark(ctx)
+            onProgressTick(p.currentPosition, max(0L, dur))
         }
     }
 
-    fun seekRelativeMs(deltaMs: Long) = seekRelativeMs(savedAppCtx, deltaMs)
+    fun seekRelativeMs(deltaMs: Long) = seekRelativeMs(appContext, deltaMs)
 
-    fun seekToMs(ctx: Context? = savedAppCtx, posMs: Long) {
+    fun seekToMs(ctx: Context? = appContext, posMs: Long) {
         mainHandler.post {
             val p = player ?: return@post
             p.seekTo(max(0L, posMs))
             if (ctx != null) saveCurrentPodcastBookmark(ctx)
+            onProgressTick(p.currentPosition, max(0L, p.duration))
         }
     }
 
-    fun seekToMs(posMs: Long) = seekToMs(savedAppCtx, posMs)
+    fun seekToMs(posMs: Long) = seekToMs(appContext, posMs)
 
     fun setPlaybackSpeed(speed: Float) {
         mainHandler.post { player?.playbackParameters = PlaybackParameters(speed.coerceIn(0.6f, 2.5f)) }
     }
 
-    fun setVolumePercent(percent: Int, ctx: Context? = savedAppCtx) {
-        val appCtx = ctx?.applicationContext ?: savedAppCtx ?: return
+    fun setVolumePercent(percent: Int, ctx: Context? = appContext) {
+        val appCtx = ctx?.applicationContext ?: appContext ?: return
         val am = appCtx.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
         val maxVol = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
         val target = ((percent.coerceIn(0, 100) / 100.0) * maxVol).toInt().coerceIn(0, maxVol)
@@ -1729,6 +1834,7 @@ class PlaybackService : MediaLibraryService() {
 
     override fun onCreate() {
         super.onCreate()
+        RadioCommander.appContext = applicationContext
         FavoritesAndRecentsStore.ensureSeeded(this)
         val exo = RadioCommander.ensurePlayer(this)
         val forwarding = MajsterAutoForwardingPlayer(this, exo) { mediaLibrarySession }
@@ -2144,11 +2250,16 @@ class VoiceGuardService : Service() {
         @Volatile
         var isRunning: Boolean = false
 
+        @Volatile
+        var guardEnabled: Boolean = false
+
         fun start(ctx: Context) {
+            guardEnabled = true
             ContextCompat.startForegroundService(ctx.applicationContext, Intent(ctx.applicationContext, VoiceGuardService::class.java))
         }
 
         fun stop(ctx: Context) {
+            guardEnabled = false
             ctx.applicationContext.stopService(Intent(ctx.applicationContext, VoiceGuardService::class.java))
         }
     }
@@ -2156,11 +2267,13 @@ class VoiceGuardService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        RadioCommander.appContext = applicationContext
         if (intent?.action == "STOP_VOICE_GUARD") {
             stopGuardCleanly()
             return START_NOT_STICKY
         }
         isRunning = true
+        guardEnabled = true
         startForeground(2049, buildGuardNotification())
         getSharedPreferences("majster_prefs", Context.MODE_PRIVATE).edit().putBoolean("voice_guard_active", true).apply()
         sendBroadcast(Intent("pl.majsterradio.VOICE_GUARD_CHANGED").setPackage(packageName))
@@ -2172,6 +2285,7 @@ class VoiceGuardService : Service() {
 
     override fun onDestroy() {
         isRunning = false
+        guardEnabled = false
         running.set(false)
         worker?.interrupt()
         getSharedPreferences("majster_prefs", Context.MODE_PRIVATE).edit().putBoolean("voice_guard_active", false).apply()
@@ -2181,6 +2295,7 @@ class VoiceGuardService : Service() {
 
     private fun stopGuardCleanly() {
         isRunning = false
+        guardEnabled = false
         running.set(false)
         worker?.interrupt()
         getSharedPreferences("majster_prefs", Context.MODE_PRIVATE).edit().putBoolean("voice_guard_active", false).apply()
