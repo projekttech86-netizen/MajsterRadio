@@ -6,10 +6,8 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
 import android.app.UiModeManager
-import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
-import android.content.IntentFilter
 import android.content.pm.ServiceInfo
 import android.content.res.Configuration
 import android.graphics.Bitmap
@@ -22,7 +20,6 @@ import android.graphics.Path
 import android.graphics.RectF
 import android.graphics.Shader
 import android.graphics.Typeface
-import android.media.AudioAttributes
 import android.media.AudioDeviceInfo
 import android.media.AudioFormat
 import android.media.AudioManager
@@ -44,11 +41,11 @@ import android.os.PowerManager
 import android.view.KeyEvent
 import androidx.annotation.OptIn
 import androidx.core.app.NotificationCompat
+import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.ForwardingPlayer
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
-import androidx.media3.common.Metadata
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
@@ -57,7 +54,6 @@ import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
-import androidx.media3.extractor.metadata.icy.IcyInfo
 import androidx.media3.session.CommandButton
 import androidx.media3.session.LibraryResult
 import androidx.media3.session.MediaLibraryService
@@ -968,8 +964,7 @@ object OnlineCatalogRepository {
             prefs.edit().putString(cacheKey, serializeRadios(fetched)).putLong(tsKey, now).apply()
             return fetched
         }
-        val fallback = Catalog.radios.map { FavoritesAndRecentsStore.presetToOnlineStation(it) }
-        return fallback
+        return Catalog.radios.map { FavoritesAndRecentsStore.presetToOnlineStation(it) }
     }
 
     fun searchOnlineRadios(query: String, limit: Int = 40): List<OnlineRadioStation> {
@@ -1492,15 +1487,16 @@ object RadioCommander {
 
     val recentLiveTracks = CopyOnWriteArrayList<String>()
 
+    private var appContextRef: Context? = null
     private var wasPlayingBeforeBtVoice = false
-    private var waitingForNetworkRecovery = AtomicBoolean(false)
+    private val waitingForNetworkRecovery = AtomicBoolean(false)
     private var networkCallbackRegistered = false
     private var playbackSpeed: Float = 1.0f
     private var sleepTimerDeadlineMs: Long = 0L
 
     private val progressSaveRunnable = object : Runnable {
         override fun run() {
-            saveCurrentPodcastPositionIfNeeded()
+            saveCurrentPodcastPositionIfNeeded(appContextRef)
             checkSleepTimerTick()
             mainHandler.postDelayed(this, 5000L)
         }
@@ -1511,6 +1507,7 @@ object RadioCommander {
 
     fun init(ctx: Context) {
         val appCtx = ctx.applicationContext
+        appContextRef = appCtx
         if (player != null) return
         mainHandler.post {
             if (player == null) buildPlayerOnMain(appCtx)
@@ -1518,8 +1515,10 @@ object RadioCommander {
     }
 
     fun ensurePlayerSync(ctx: Context): ExoPlayer {
+        val appCtx = ctx.applicationContext
+        appContextRef = appCtx
         player?.let { return it }
-        return buildPlayerOnMain(ctx.applicationContext)
+        return buildPlayerOnMain(appCtx)
     }
 
     private fun buildPlayerOnMain(appCtx: Context): ExoPlayer {
@@ -1535,35 +1534,30 @@ object RadioCommander {
             .setBackBuffer(90_000, true)
             .build()
 
-        val audioAttrs = AudioAttributes.Builder()
+        val mediaAudioAttrs = AudioAttributes.Builder()
             .setUsage(C.USAGE_MEDIA)
-            .setContentType(C.CONTENT_TYPE_MUSIC)
+            .setContentType(C.AUDIO_CONTENT_TYPE_MUSIC)
             .build()
 
         val exo = ExoPlayer.Builder(appCtx)
             .setMediaSourceFactory(DefaultMediaSourceFactory(httpFactory))
             .setLoadControl(loadControl)
             .build().apply {
-                setAudioAttributes(java.lang.Object().let {
-                    androidx.media3.common.AudioAttributes.Builder()
-                        .setUsage(C.USAGE_MEDIA)
-                        .setContentType(C.AUDIO_CONTENT_TYPE_MUSIC)
-                        .build()
-                }, true)
+                setAudioAttributes(mediaAudioAttrs, true)
                 setHandleAudioBecomingNoisy(true)
                 addListener(object : Player.Listener {
-                    override fun onMetadata(metadata: Metadata) {
-                        for (i in 0 until metadata.length()) {
-                            val entry = metadata.get(i)
-                            if (entry is IcyInfo) {
-                                val rawTitle = entry.title?.trim().orEmpty()
-                                if (rawTitle.isNotBlank() && !isPodcastMode && rawTitle != currentLiveTrack) {
-                                    currentLiveTrack = rawTitle
-                                    val stamp = SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date()) + "  " + rawTitle
-                                    recentLiveTracks.add(0, stamp)
-                                    while (recentLiveTracks.size > 12) recentLiveTracks.removeAt(recentLiveTracks.size - 1)
-                                    refreshActiveMediaItemMetadata(appCtx)
-                                }
+                    override fun onMediaMetadataChanged(mediaMetadata: MediaMetadata) {
+                        if (isPodcastMode) return
+                        val candidate = mediaMetadata.title?.toString()?.trim().orEmpty()
+                        if (candidate.length >= 3 &&
+                            !candidate.equals(currentStationOrPodcast, ignoreCase = true) &&
+                            candidate != currentLiveTrack
+                        ) {
+                            currentLiveTrack = candidate
+                            val stamp = SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date()) + "  " + candidate
+                            recentLiveTracks.add(0, stamp)
+                            while (recentLiveTracks.size > 12) {
+                                recentLiveTracks.removeAt(recentLiveTracks.size - 1)
                             }
                         }
                     }
@@ -1783,22 +1777,6 @@ object RadioCommander {
             .build()
     }
 
-    private fun refreshActiveMediaItemMetadata(ctx: Context) {
-        mainHandler.post {
-            val exo = player ?: return@post
-            val cur = exo.currentMediaItem ?: return@post
-            val newExtras = Bundle(cur.mediaMetadata.extras ?: Bundle()).apply {
-                putString("live_icy_title", currentLiveTrack)
-                putString("live_icy_history", recentLiveTracks.joinToString("\n"))
-            }
-            val updatedMeta = cur.mediaMetadata.buildUpon()
-                .setSubtitle(currentLiveTrack.ifBlank { currentSubtitle })
-                .setExtras(newExtras)
-                .build()
-            exo.replaceMediaItem(exo.currentMediaItemIndex, cur.buildUpon().setMediaMetadata(updatedMeta).build())
-        }
-    }
-
     fun playRadioPreset(ctx: Context, preset: RadioPreset) {
         playOnlineStation(ctx, FavoritesAndRecentsStore.presetToOnlineStation(preset))
     }
@@ -1991,9 +1969,9 @@ object RadioCommander {
         }
     }
 
-    fun pause(ctx: Context) {
+    fun pause(ctx: Context? = null) {
         mainHandler.post {
-            saveCurrentPodcastPositionIfNeeded(ctx)
+            saveCurrentPodcastPositionIfNeeded(ctx ?: appContextRef)
             player?.pause()
         }
     }
@@ -2009,9 +1987,9 @@ object RadioCommander {
         }
     }
 
-    fun stop(ctx: Context) {
+    fun stop(ctx: Context? = null) {
         mainHandler.post {
-            saveCurrentPodcastPositionIfNeeded(ctx)
+            saveCurrentPodcastPositionIfNeeded(ctx ?: appContextRef)
             player?.stop()
         }
     }
@@ -2118,7 +2096,7 @@ object RadioCommander {
         if (!isPodcastMode || currentAudioUrl.isBlank()) return
         val pos = exo.currentPosition
         val dur = if (exo.duration > 0L && exo.duration != C.TIME_UNSET) exo.duration else 0L
-        val appCtx = ctx?.applicationContext ?: return
+        val appCtx = (ctx ?: appContextRef)?.applicationContext ?: return
         if (pos > 2000L) {
             PodcastHistoryStore.saveProgress(
                 ctx = appCtx,
