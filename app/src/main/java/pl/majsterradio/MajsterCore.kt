@@ -74,6 +74,17 @@ import kotlin.math.sqrt
 // Pozwala wywoływać właściwość Boolean zarówno jako pole, jak i funkcję () w całym pakiecie
 operator fun Boolean.invoke(): Boolean = this
 
+// Mostki pakietowe dla wywołań bezpośrednich z JoiAssistant.kt
+fun hasBluetoothHeadsetConnected(): Boolean =
+    RadioCommander.hasBluetoothHeadsetConnected(RadioCommander.appContext)
+
+fun hasBluetoothHeadsetConnected(ctx: Context?): Boolean =
+    RadioCommander.hasBluetoothHeadsetConnected(ctx)
+
+var pausedForActiveJoi: Boolean
+    get() = RadioCommander.pausedForActiveJoi
+    set(value) { RadioCommander.pausedForActiveJoi = value }
+
 fun normalizePl(text: String): String {
     if (text.isBlank()) return ""
     val replaced = text.lowercase(Locale.ROOT)
@@ -101,7 +112,9 @@ data class RadioPreset(
     val artworkUrl: String = "",
     val aliases: List<String> = emptyList(),
     val accentHex: String = "#00E5FF"
-)
+) {
+    val keywords: List<String> get() = aliases
+}
 
 data class PodcastPreset(
     val name: String,
@@ -115,6 +128,7 @@ data class PodcastPreset(
     val code: String = ""
 ) {
     val feedUrl: String get() = rssUrls.firstOrNull().orEmpty()
+    val keywords: List<String> get() = aliases
 }
 
 data class PodcastCategory(
@@ -829,7 +843,7 @@ object PodcastHistoryStore {
     fun save(ctx: Context, item: SavedProgress) {
         val list = getRecentEpisodes(ctx, 60).toMutableList()
         val key = item.episodeKey.ifBlank { "${normalizePl(item.podcastName)}::${item.audioUrl}" }
-        list.removeAll { (it.episodeKey.ifBlank { "${normalizePl(it.podcastName)}::${it.audioUrl}" }) == key }
+        list.removeAll { (it.episodeKey.ifBlank { "${normalizePl(it.podcastName)}::${item.audioUrl}" }) == key }
         list.add(0, item.copy(episodeKey = key, updatedAtMs = System.currentTimeMillis()))
         val arr = JSONArray()
         for (sp in list.take(50)) {
@@ -966,14 +980,28 @@ object RadioCommander {
         updateStatus(msg)
     }
 
-    fun notifyUiState(ctx: Context? = null) {
+    fun notifyUiState() = notifyUiState(appContext)
+
+    fun notifyUiState(ctx: Context?) {
         val c = (ctx ?: appContext)?.applicationContext ?: return
         try {
             c.sendBroadcast(Intent("pl.majsterradio.UI_STATE").setPackage(c.packageName))
         } catch (_: Throwable) {}
     }
 
-    fun hasBluetoothHeadsetConnected(ctx: Context? = appContext): Boolean {
+    fun notifyUiState(status: String) {
+        updateStatus(status)
+        notifyUiState(appContext)
+    }
+
+    fun notifyUiState(ctx: Context?, status: String) {
+        updateStatus(ctx, status)
+        notifyUiState(ctx)
+    }
+
+    fun hasBluetoothHeadsetConnected(): Boolean = hasBluetoothHeadsetConnected(appContext)
+
+    fun hasBluetoothHeadsetConnected(ctx: Context?): Boolean {
         val c = ctx ?: appContext ?: return false
         try {
             val am = c.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return false
@@ -999,10 +1027,16 @@ object RadioCommander {
         }
     }
 
-    fun notifyBtVoiceSessionStarting(ctx: Context? = appContext) {
+    fun notifyBtVoiceSessionStarting() = notifyBtVoiceSessionStarting(appContext)
+
+    fun notifyBtVoiceSessionStarting(ctx: Context?) {
         lastBtVoiceSessionMs = System.currentTimeMillis()
         if (ctx != null && appContext == null) appContext = ctx.applicationContext
     }
+
+    fun notifyBtVoiceSessionStarting(reason: String) = notifyBtVoiceSessionStarting(appContext)
+
+    fun notifyBtVoiceSessionStarting(ctx: Context?, reason: String) = notifyBtVoiceSessionStarting(ctx)
 
     fun setAudioDucked(ducked: Boolean) {
         audioDucked = ducked
@@ -1017,7 +1051,28 @@ object RadioCommander {
         setAudioDucked(ducked)
     }
 
-    fun scheduleBluetoothA2dpRestoreIfNeeded(ctx: Context? = appContext) {
+    fun scheduleBluetoothA2dpRestoreIfNeeded() =
+        scheduleBluetoothA2dpRestoreIfNeeded(appContext, 280L, true)
+
+    fun scheduleBluetoothA2dpRestoreIfNeeded(ctx: Context?) =
+        scheduleBluetoothA2dpRestoreIfNeeded(ctx, 280L, true)
+
+    fun scheduleBluetoothA2dpRestoreIfNeeded(delayMs: Long) =
+        scheduleBluetoothA2dpRestoreIfNeeded(appContext, delayMs, true)
+
+    fun scheduleBluetoothA2dpRestoreIfNeeded(reason: String) =
+        scheduleBluetoothA2dpRestoreIfNeeded(appContext, 280L, true)
+
+    fun scheduleBluetoothA2dpRestoreIfNeeded(ctx: Context?, delayMs: Long) =
+        scheduleBluetoothA2dpRestoreIfNeeded(ctx, delayMs, true)
+
+    fun scheduleBluetoothA2dpRestoreIfNeeded(ctx: Context?, resumeIfNeeded: Boolean) =
+        scheduleBluetoothA2dpRestoreIfNeeded(ctx, 280L, resumeIfNeeded)
+
+    fun scheduleBluetoothA2dpRestoreIfNeeded(ctx: Context?, reason: String) =
+        scheduleBluetoothA2dpRestoreIfNeeded(ctx, 280L, true)
+
+    fun scheduleBluetoothA2dpRestoreIfNeeded(ctx: Context?, delayMs: Long, resumeIfNeeded: Boolean) {
         val c = ctx ?: appContext
         mainHandler.postDelayed({
             try {
@@ -1032,19 +1087,19 @@ object RadioCommander {
                 }
             } catch (_: Throwable) {}
             val p = player
-            if (p != null && (isPlaying || pausedForActiveJoi)) {
+            if (p != null && (isPlaying || (resumeIfNeeded && pausedForActiveJoi))) {
                 try {
                     p.volume = userGain.coerceIn(0f, 1f)
                     if (pausedForActiveJoi) {
                         pausedForActiveJoi = false
-                        p.play()
+                        if (resumeIfNeeded) p.play()
                     } else if (p.isPlaying) {
                         p.pause()
                         mainHandler.postDelayed({ try { p.play() } catch (_: Throwable) {} }, 90L)
                     }
                 } catch (_: Throwable) {}
             }
-        }, 280L)
+        }, delayMs.coerceAtLeast(80L))
     }
 
     fun playRadioPreset(preset: RadioPreset, speakConfirm: Boolean = false) {
@@ -1163,13 +1218,41 @@ object RadioCommander {
         }
     }
 
-    fun resumeLastPodcast(ctx: Context? = appContext): Boolean {
+    fun resumeLastPodcast(): Boolean = resumeLastPodcast(appContext, true)
+
+    fun resumeLastPodcast(ctx: Context?): Boolean = resumeLastPodcast(ctx, true)
+
+    fun resumeLastPodcast(ctx: Context?, speakConfirm: Boolean): Boolean {
         val c = ctx ?: appContext ?: return false
         val last = PodcastHistoryStore.getRecentEpisodes(c, 5).firstOrNull() ?: return false
         val preset = PodcastPreset(name = last.podcastName, artworkUrl = last.artworkUrl)
         val ep = EpisodeItem(title = last.episodeTitle, audioUrl = last.audioUrl, artworkUrl = last.artworkUrl)
-        playPodcastEpisode(c, preset, ep, autoResume = true, speakConfirm = true)
+        playPodcastEpisode(c, preset, ep, autoResume = true, speakConfirm = speakConfirm)
         return true
+    }
+
+    fun resumeLastPodcast(query: String): Boolean = resumeLastPodcast(appContext, query, true)
+
+    fun resumeLastPodcast(ctx: Context?, query: String): Boolean = resumeLastPodcast(ctx, query, true)
+
+    fun resumeLastPodcast(ctx: Context?, query: String, speakConfirm: Boolean): Boolean {
+        val c = ctx ?: appContext ?: return false
+        val qNorm = normalizePl(query)
+        val history = PodcastHistoryStore.getRecentEpisodes(c, 40)
+        val match = if (qNorm.isBlank()) {
+            history.firstOrNull()
+        } else {
+            history.firstOrNull {
+                normalizePl(it.podcastName).contains(qNorm) || normalizePl(it.episodeTitle).contains(qNorm)
+            }
+        }
+        if (match != null) {
+            val preset = PodcastPreset(name = match.podcastName, artworkUrl = match.artworkUrl)
+            val ep = EpisodeItem(title = match.episodeTitle, audioUrl = match.audioUrl, artworkUrl = match.artworkUrl)
+            playPodcastEpisode(c, preset, ep, autoResume = true, speakConfirm = speakConfirm)
+            return true
+        }
+        return false
     }
 
     private fun startPlayerWithItem(item: MediaItem, startPosMs: Long) {
@@ -1212,7 +1295,15 @@ object RadioCommander {
             .build()
     }
 
-    fun togglePlayPause(ctx: Context? = appContext) {
+    fun togglePlayPause() = togglePlayPause(appContext)
+
+    fun togglePlayPause(reason: String) = togglePlayPause(appContext)
+
+    fun togglePlayPause(ctx: Context?, speakConfirm: Boolean) = togglePlayPause(ctx)
+
+    fun togglePlayPause(ctx: Context?, reason: String) = togglePlayPause(ctx)
+
+    fun togglePlayPause(ctx: Context?) {
         if (ctx != null) ensureServiceStarted(ctx)
         mainHandler.post {
             val p = player
@@ -1235,7 +1326,15 @@ object RadioCommander {
         }
     }
 
-    fun pause(ctx: Context? = appContext) {
+    fun pause() = pause(appContext)
+
+    fun pause(reason: String) = pause(appContext)
+
+    fun pause(ctx: Context?, speakConfirm: Boolean) = pause(ctx)
+
+    fun pause(ctx: Context?, reason: String) = pause(ctx)
+
+    fun pause(ctx: Context?) {
         mainHandler.post {
             player?.pause()
             isPlaying = false
@@ -1243,7 +1342,15 @@ object RadioCommander {
         }
     }
 
-    fun resume(ctx: Context? = appContext) {
+    fun resume() = resume(appContext)
+
+    fun resume(reason: String) = resume(appContext)
+
+    fun resume(ctx: Context?, speakConfirm: Boolean) = resume(ctx)
+
+    fun resume(ctx: Context?, reason: String) = resume(ctx)
+
+    fun resume(ctx: Context?) {
         if (ctx != null) ensureServiceStarted(ctx)
         mainHandler.post {
             val p = player ?: return@post
@@ -1254,7 +1361,15 @@ object RadioCommander {
         }
     }
 
-    fun nextStation(ctx: Context? = appContext) {
+    fun nextStation() = nextStation(appContext, false)
+
+    fun nextStation(ctx: Context?) = nextStation(ctx, false)
+
+    fun nextStation(reason: String) = nextStation(appContext, false)
+
+    fun nextStation(ctx: Context?, reason: String) = nextStation(ctx, false)
+
+    fun nextStation(ctx: Context?, speakConfirm: Boolean) {
         val c = ctx ?: appContext ?: return
         if (isPodcastMode) {
             seekRelativeMs(c, 30_000L)
@@ -1262,11 +1377,19 @@ object RadioCommander {
             val list = Catalog.radios
             val idx = list.indexOfFirst { normalizePl(it.name) == normalizePl(currentStationTitle) }
             val next = list.get((if (idx < 0) 0 else idx + 1) % list.size)
-            playRadioPreset(c, next, false)
+            playRadioPreset(c, next, speakConfirm)
         }
     }
 
-    fun prevStation(ctx: Context? = appContext) {
+    fun prevStation() = prevStation(appContext, false)
+
+    fun prevStation(ctx: Context?) = prevStation(ctx, false)
+
+    fun prevStation(reason: String) = prevStation(appContext, false)
+
+    fun prevStation(ctx: Context?, reason: String) = prevStation(ctx, false)
+
+    fun prevStation(ctx: Context?, speakConfirm: Boolean) {
         val c = ctx ?: appContext ?: return
         if (isPodcastMode) {
             seekRelativeMs(c, -15_000L)
@@ -1274,7 +1397,7 @@ object RadioCommander {
             val list = Catalog.radios
             val idx = list.indexOfFirst { normalizePl(it.name) == normalizePl(currentStationTitle) }
             val prevIdx = if (idx <= 0) list.size - 1 else idx - 1
-            playRadioPreset(c, list.get(prevIdx), false)
+            playRadioPreset(c, list.get(prevIdx), speakConfirm)
         }
     }
 
@@ -1321,8 +1444,8 @@ object RadioCommander {
         when (decision.action) {
             "pause", "stop" -> pause(ctx)
             "resume", "play" -> resume(ctx)
-            "next" -> nextStation(ctx)
-            "prev" -> prevStation(ctx)
+            "next" -> nextStation(ctx, false)
+            "prev" -> prevStation(ctx, false)
             "seek" -> seekRelativeMs(ctx, decision.seekDeltaSec * 1000L)
             "speed" -> setPlaybackSpeed(decision.speed)
             "favorite" -> {
@@ -1422,6 +1545,18 @@ class MajsterAutoForwardingPlayer(delegate: Player, private val ctx: Context) : 
 }
 
 class PlaybackService : MediaLibraryService() {
+    companion object {
+        var pausedForActiveJoi: Boolean
+            get() = RadioCommander.pausedForActiveJoi
+            set(value) { RadioCommander.pausedForActiveJoi = value }
+
+        fun hasBluetoothHeadsetConnected(): Boolean =
+            RadioCommander.hasBluetoothHeadsetConnected(RadioCommander.appContext)
+
+        fun hasBluetoothHeadsetConnected(ctx: Context?): Boolean =
+            RadioCommander.hasBluetoothHeadsetConnected(ctx)
+    }
+
     private var mediaSession: MediaLibrarySession? = null
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
     private var pausedByNetworkDrop = false
@@ -1866,6 +2001,16 @@ class VoiceGuardService : Service() {
         private const val NOTIF_ID = 2049
 
         @Volatile var guardEnabled: Boolean = false
+
+        var pausedForActiveJoi: Boolean
+            get() = RadioCommander.pausedForActiveJoi
+            set(value) { RadioCommander.pausedForActiveJoi = value }
+
+        fun hasBluetoothHeadsetConnected(): Boolean =
+            RadioCommander.hasBluetoothHeadsetConnected(RadioCommander.appContext)
+
+        fun hasBluetoothHeadsetConnected(ctx: Context?): Boolean =
+            RadioCommander.hasBluetoothHeadsetConnected(ctx)
 
         fun start(ctx: Context) {
             guardEnabled = true
