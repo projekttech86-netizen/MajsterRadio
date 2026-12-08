@@ -3,7 +3,6 @@ package pl.majsterradio
 import android.Manifest
 import android.app.Activity
 import android.content.BroadcastReceiver
-import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
@@ -22,250 +21,216 @@ import android.graphics.Shader
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.media.AudioManager
-import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
-import android.text.Editable
-import android.text.InputType
 import android.text.TextUtils
-import android.text.TextWatcher
 import android.util.LruCache
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.KeyEvent
 import android.view.View
 import android.view.ViewGroup
-import android.view.Window
 import android.view.WindowInsets
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
-import android.widget.AbsListView
-import android.widget.BaseAdapter
 import android.widget.EditText
 import android.widget.FrameLayout
-import android.widget.GridView
 import android.widget.HorizontalScrollView
 import android.widget.ImageView
 import android.widget.LinearLayout
-import android.widget.ListView
 import android.widget.ProgressBar
+import android.widget.ScrollView
 import android.widget.SeekBar
-import android.widget.Switch
 import android.widget.TextView
+import android.widget.Toast
 import androidx.core.content.ContextCompat
-import androidx.media3.common.MediaItem
-import androidx.media3.common.MediaMetadata
-import androidx.media3.common.Player
-import androidx.media3.session.LibraryResult
-import androidx.media3.session.MediaBrowser
-import androidx.media3.session.SessionCommand
-import androidx.media3.session.SessionToken
-import com.google.common.util.concurrent.ListenableFuture
-import org.json.JSONArray
-import org.json.JSONObject
-import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
 import java.net.HttpURLConnection
 import java.net.URL
-import java.net.URLEncoder
-import java.security.MessageDigest
 import java.util.Locale
-import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import kotlin.math.abs
+import kotlin.math.cos
 import kotlin.math.max
 import kotlin.math.min
-import kotlin.math.roundToInt
 import kotlin.math.sin
+
+// ============================================================================
+// GŁÓWNA AKTYWNOŚĆ — CZYSTY STYL CRT K-2049 + HD OKŁADKI + PEŁNY ODTWARZACZ
+// ============================================================================
 
 class MainActivity : Activity() {
 
-    private enum class PrimarySection { RADIOS, PODCASTS, GLOBAL_SEARCH }
-
-    private data class CategoryChip(
-        val id: String,
-        val label: String,
-        val isFolderInService: Boolean = true
-    )
+    private enum class MainTab { RADIO, PODCASTS, SEARCH }
 
     private val uiHandler = Handler(Looper.getMainLooper())
-    private var browserFuture: ListenableFuture<MediaBrowser>? = null
-    private var mediaBrowser: MediaBrowser? = null
+    private val bgExecutor = Executors.newFixedThreadPool(4)
 
-    private var rootFavRadiosId: String? = null
-    private var rootRecentRadiosId: String? = null
-    private var rootAllRadiosId: String? = null
-    private var rootPodcastsId: String? = null
+    private var activeTab: MainTab = MainTab.RADIO
+    private var selectedRadioCat: String = "fav"
+    private var selectedPodcastCat: String = "top_pl"
 
-    private var podFavFolderId: String? = null
-    private var podRecentFolderId: String? = null
-    private var podCatalogFolderId: String? = null
+    private var openedPodcastShow: OnlinePodcastShow? = null
+    private var openedShowEpisodes: List<EpisodeItem> = emptyList()
+    private var isFullPlayerVisible: Boolean = false
+    private var isJoiOverlayVisible: Boolean = false
+    private var userScrubbingTimeline: Boolean = false
+    private var loadGeneration: Int = 0
 
-    private val radioCategoryChips = ArrayList<CategoryChip>()
-    private val podcastCategoryChips = ArrayList<CategoryChip>()
-
-    private var activeSection = PrimarySection.RADIOS
-    private var selectedRadioChipId: String = ""
-    private var selectedPodcastChipId: String = ""
-
-    private var openedSubFolderId: String? = null
-    private var openedSubFolderTitle: String? = null
-
-    private val allLoadedItems = ArrayList<MediaItem>()
-    private val visibleItems = ArrayList<MediaItem>()
-
-    private var scopeCollapsed = false
-    private var currentPlayingMediaId: String = ""
-    private var isPlayerPlaying: Boolean = false
-
+    // Główne kontenery i widoki
     private lateinit var rootFrame: FrameLayout
     private lateinit var mainColumn: LinearLayout
-    private lateinit var crtBackdrop: CrtNoirBackdropView
-    private lateinit var scopeView: CompactVoightKampffView
-    private lateinit var scopeBodyContainer: LinearLayout
-    private lateinit var scopeCollapseBtn: TextView
-    private lateinit var joiStateBadge: TextView
-    private lateinit var joiMessageText: TextView
-    private lateinit var joiInput: EditText
-    private lateinit var muteSpeakerBtn: TextView
-    private lateinit var noirSwitch: Switch
-    private lateinit var noirSubLabel: TextView
-
-    private lateinit var sectionTitleLabel: TextView
-    private lateinit var sectionCountLabel: TextView
-    private lateinit var backBanner: LinearLayout
-    private lateinit var backBannerTitle: TextView
-    private lateinit var chipRowLayout: LinearLayout
-    private lateinit var chipScroll: HorizontalScrollView
-    private lateinit var catalogFilterInput: EditText
-    private lateinit var catalogClearBtn: TextView
+    private lateinit var categoryScroll: HorizontalScrollView
+    private lateinit var categoryRow: LinearLayout
+    private lateinit var searchInputWrap: LinearLayout
+    private lateinit var searchEdit: EditText
+    private lateinit var contentFrame: FrameLayout
+    private lateinit var contentScroll: ScrollView
+    private lateinit var contentListContainer: LinearLayout
     private lateinit var loadingSpinner: ProgressBar
-    private lateinit var emptyStateText: TextView
 
-    private lateinit var stationGridView: GridView
-    private lateinit var episodeListView: ListView
-    private lateinit var gridAdapter: HdCatalogGridAdapter
-    private lateinit var listAdapter: HdEpisodeListAdapter
+    // Górny pasek + wysuwany na żądanie oscyloskop Joi
+    private lateinit var bgGuardPill: TextView
+    private lateinit var topJoiLensBtn: JoiHologramLensView
+    private lateinit var joiOverlayCard: LinearLayout
+    private lateinit var joiScopeView: VoightKampffWaveView
+    private lateinit var joiStatusLabel: TextView
+    private lateinit var joiPromptInput: EditText
 
-    private lateinit var nowPlayingTitle: TextView
-    private lateinit var nowPlayingSub: TextView
-    private lateinit var nowPlayingLogo: ImageView
-    private lateinit var favNowBtn: TextView
-    private lateinit var skipBackBtn: TextView
-    private lateinit var skipFwdBtn: TextView
-    private lateinit var playPauseBtn: TextView
-    private lateinit var gainSeekBar: SeekBar
-    private lateinit var gainPercentText: TextView
+    // Dolny Mini-Player z linią czasu (zamiast suwaka GAIN)
+    private lateinit var miniPlayerCard: LinearLayout
+    private lateinit var miniCoverView: ImageView
+    private lateinit var miniTitleView: TextView
+    private lateinit var miniSubtitleView: TextView
+    private lateinit var miniFavBtn: TextView
+    private lateinit var miniPlayBtn: PlayPauseCircleView
+    private lateinit var miniTimelineBar: CrtMiniProgressView
 
-    private lateinit var tabRadiosBtn: TextView
-    private lateinit var tabPodcastsBtn: TextView
-    private lateinit var tabSearchBtn: TextView
+    // Dolny pasek nawigacji
+    private lateinit var navRadioTab: LinearLayout
+    private lateinit var navPodcastTab: LinearLayout
+    private lateinit var navSearchTab: LinearLayout
 
-    private var searchDebounceRunnable: Runnable? = null
+    // Pełnoekranowy odtwarzacz (Podcasty + Radio na żywo)
+    private lateinit var fullPlayerOverlay: FrameLayout
+    private lateinit var fullHeaderType: TextView
+    private lateinit var fullHeaderChannel: TextView
+    private lateinit var fullJoiLensBtn: JoiHologramLensView
+    private lateinit var fullCoverView: ImageView
+    private lateinit var fullTitleView: TextView
+    private lateinit var fullSubView: TextView
+    private lateinit var fullFavBtn: TextView
+    private lateinit var fullSeekBar: SeekBar
+    private lateinit var fullTimeLeft: TextView
+    private lateinit var fullTimeCenter: TextView
+    private lateinit var fullTimeRight: TextView
+    private lateinit var fullSpeedOrLiveBtn: TextView
+    private lateinit var fullPrevBtn: TextView
+    private lateinit var fullPlayCircle: PlayPauseCircleView
+    private lateinit var fullNextBtn: TextView
+    private lateinit var fullSleepBtn: TextView
+    private lateinit var fullDescHeader: TextView
+    private lateinit var fullDescMeta: TextView
+    private lateinit var fullDescBody: TextView
 
-    private val voiceGuardReceiver = object : BroadcastReceiver() {
+    private var lastRenderedArtworkKey: String = ""
+
+    private val guardReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
-            syncNoirSwitchState()
+            refreshGuardPillUi()
         }
     }
 
-    private val playerListener = object : Player.Listener {
-        override fun onIsPlayingChanged(isPlaying: Boolean) {
-            isPlayerPlaying = isPlaying
-            scopeView.setAudioActive(isPlaying)
-            updateBottomDeckUi()
-            gridAdapter.notifyDataSetChanged()
-            listAdapter.notifyDataSetChanged()
-        }
-
-        override fun onMediaMetadataChanged(mediaMetadata: MediaMetadata) {
-            updateBottomDeckUi()
-            gridAdapter.notifyDataSetChanged()
-            listAdapter.notifyDataSetChanged()
-        }
-
-        override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
-            currentPlayingMediaId = mediaItem?.mediaId.orEmpty()
-            updateBottomDeckUi()
-            gridAdapter.notifyDataSetChanged()
-            listAdapter.notifyDataSetChanged()
+    private val timelineTicker = object : Runnable {
+        override fun run() {
+            refreshMiniAndFullPlayerState()
+            if (isJoiOverlayVisible) {
+                val activeSpeech = JoiBridge.isBusy()
+                joiScopeView.setActiveEnergy(if (activeSpeech) 0.85f else 0.28f)
+                val latestStatus = JoiBridge.readLastStatus()
+                if (latestStatus.isNotBlank()) {
+                    joiStatusLabel.text = latestStatus
+                }
+            }
+            uiHandler.postDelayed(this, 500L)
         }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        requestWindowFeature(Window.FEATURE_NO_TITLE)
+        RadioCommander.init(this)
+        HdCoverLoader.init(this)
 
-        window.statusBarColor = Color.parseColor("#050A0E")
-        window.navigationBarColor = Color.parseColor("#05080B")
+        buildCompleteUi()
 
-        HdArtworkEngine.init(applicationContext)
-
-        buildCompleteCrtUi()
-        setupWindowInsets()
-        syncMuteUi()
-        syncNoirSwitchState()
-        syncSystemVolumeToGainBar()
-
-        val filter = IntentFilter("pl.majsterradio.VOICE_GUARD_CHANGED")
-        if (Build.VERSION.SDK_INT >= 33) {
-            registerReceiver(voiceGuardReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
-        } else {
-            @Suppress("DEPRECATION")
-            registerReceiver(voiceGuardReceiver, filter)
+        RadioCommander.uiListener = {
+            refreshMiniAndFullPlayerState()
         }
 
-        connectMediaBrowser()
+        val filter = IntentFilter("pl.majsterradio.VOICE_GUARD_CHANGED")
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            registerReceiver(guardReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
+        } else {
+            registerReceiver(guardReceiver, filter)
+        }
+
+        switchMainTab(MainTab.RADIO)
     }
 
-    override fun onStart() {
-        super.onStart()
-        crtBackdrop.setAnimating(true)
-        scopeView.setAnimating(!scopeCollapsed)
-        syncNoirSwitchState()
-        syncSystemVolumeToGainBar()
+    override fun onResume() {
+        super.onResume()
+        refreshGuardPillUi()
+        refreshMiniAndFullPlayerState()
+        uiHandler.removeCallbacks(timelineTicker)
+        uiHandler.post(timelineTicker)
     }
 
-    override fun onStop() {
-        crtBackdrop.setAnimating(false)
-        scopeView.setAnimating(false)
-        super.onStop()
+    override fun onPause() {
+        uiHandler.removeCallbacks(timelineTicker)
+        super.onPause()
     }
 
     override fun onDestroy() {
+        uiHandler.removeCallbacks(timelineTicker)
+        if (RadioCommander.uiListener != null) {
+            RadioCommander.uiListener = null
+        }
         try {
-            unregisterReceiver(voiceGuardReceiver)
+            unregisterReceiver(guardReceiver)
         } catch (_: Throwable) {
         }
-        mediaBrowser?.removeListener(playerListener)
-        browserFuture?.let { MediaBrowser.releaseFuture(it) }
-        mediaBrowser = null
         super.onDestroy()
     }
 
+    @Suppress("DEPRECATION")
     override fun onBackPressed() {
-        if (openedSubFolderId != null) {
-            closeSubFolderAndRestoreCategory()
-            return
+        when {
+            isJoiOverlayVisible -> hideJoiOverlay()
+            isFullPlayerVisible -> closeFullPlayer()
+            openedPodcastShow != null -> {
+                openedPodcastShow = null
+                loadPodcastCategory(selectedPodcastCat)
+            }
+            activeTab != MainTab.RADIO -> switchMainTab(MainTab.RADIO)
+            else -> super.onBackPressed()
         }
-        super.onBackPressed()
     }
 
-    // =========================================================================
-    // BUDOWA KOMPLETNEGO INTERFEJSU CRT K-2049 (ZMNIEJSZONY OSCYLOSKOP + HD)
-    // =========================================================================
+    // ========================================================================
+    // BUDOWA PRZEJRZYSTEGO INTERFEJSU CRT / HD
+    // ========================================================================
 
-    private fun buildCompleteCrtUi() {
+    private fun buildCompleteUi() {
         rootFrame = FrameLayout(this).apply {
-            setBackgroundColor(Color.parseColor("#050A0E"))
+            setBackgroundColor(Color.parseColor("#060B0F"))
         }
 
-        crtBackdrop = CrtNoirBackdropView(this)
+        // Subtelne tło CRT (linie skanowania + delikatny deszcz noir)
         rootFrame.addView(
-            crtBackdrop,
+            CrtBackdropView(this),
             FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT
@@ -274,489 +239,47 @@ class MainActivity : Activity() {
 
         mainColumn = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(12), dp(8), dp(12), dp(8))
         }
 
-        mainColumn.addView(buildTopHeaderRow())
-        mainColumn.addView(spaceV(dp(6)))
-        mainColumn.addView(buildCompactVoightKampffCard())
-        mainColumn.addView(spaceV(dp(8)))
-        mainColumn.addView(buildCatalogHeaderAndFilters())
-        mainColumn.addView(
-            buildCenterCatalogViewport(),
-            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
-        )
-        mainColumn.addView(spaceV(dp(6)))
-        mainColumn.addView(buildBottomGainDeck())
-        mainColumn.addView(spaceV(dp(6)))
-        mainColumn.addView(buildBottomSectionTabs())
+        // 1. Czysty górny pasek
+        mainColumn.addView(buildTopHeader())
 
-        rootFrame.addView(
-            mainColumn,
-            FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.MATCH_PARENT
-            )
-        )
+        // 2. Ukryty domyślnie panel oscyloskopu Joi (pokazuje się po kliknięciu ikony Joi)
+        joiOverlayCard = buildJoiCollapsibleHud()
+        joiOverlayCard.visibility = View.GONE
+        mainColumn.addView(joiOverlayCard)
 
-        setContentView(rootFrame)
-        updateSectionTabVisuals()
-    }
-
-    private fun setupWindowInsets() {
-        mainColumn.setOnApplyWindowInsetsListener { view, insets ->
-            val topInset: Int
-            val bottomInset: Int
-            if (Build.VERSION.SDK_INT >= 30) {
-                val bars = insets.getInsets(
-                    WindowInsets.Type.systemBars() or WindowInsets.Type.ime()
-                )
-                topInset = bars.top
-                bottomInset = bars.bottom
-            } else {
-                @Suppress("DEPRECATION")
-                topInset = insets.systemWindowInsetTop
-                @Suppress("DEPRECATION")
-                bottomInset = insets.systemWindowInsetBottom
-            }
-            view.setPadding(dp(12), topInset + dp(6), dp(12), bottomInset + dp(8))
-            insets
-        }
-    }
-
-    private fun buildTopHeaderRow(): View {
-        val row = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-        }
-
-        val leftCol = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-        }
-
-        val brandLine = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-        }
-
-        val ledDot = View(this).apply {
-            background = roundedBg("#FF8C00", "#FFAE42", dp(4), dp(1))
-        }
-        brandLine.addView(ledDot, LinearLayout.LayoutParams(dp(7), dp(16)).apply {
-            marginEnd = dp(7)
-        })
-
-        val titleK = TextView(this).apply {
-            text = "K-2049 "
-            setTextColor(Color.WHITE)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 17f)
-            typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
-            isSingleLine = true
-        }
-        val slash = TextView(this).apply {
-            text = "// "
-            setTextColor(Color.parseColor("#FF8C00"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
-            typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
-            isSingleLine = true
-        }
-        val spinnerLabel = TextView(this).apply {
-            text = "SPINNER AUDIO"
-            setTextColor(Color.parseColor("#E5EEF5"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f)
-            typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
-            letterSpacing = 0.05f
-            isSingleLine = true
-            ellipsize = TextUtils.TruncateAt.END
-        }
-        brandLine.addView(titleK)
-        brandLine.addView(slash)
-        brandLine.addView(spinnerLabel)
-
-        val subHud = TextView(this).apply {
-            text = "LOCAL AI // JOI OFFLINE • HD CATALOG"
-            setTextColor(Color.parseColor("#18C8C8"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.5f)
-            typeface = Typeface.MONOSPACE
-            letterSpacing = 0.07f
-            isSingleLine = true
-            ellipsize = TextUtils.TruncateAt.END
-        }
-
-        leftCol.addView(brandLine)
-        leftCol.addView(subHud)
-
-        row.addView(leftCol, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-
-        muteSpeakerBtn = TextView(this).apply {
-            text = "🔊"
-            gravity = Gravity.CENTER
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
-            background = roundedBg("#101720", "#3D2B14", dp(18), dp(1))
-            setOnClickListener {
-                toggleJoiMute()
-            }
-        }
-        row.addView(muteSpeakerBtn, LinearLayout.LayoutParams(dp(36), dp(36)).apply {
-            marginEnd = dp(6)
-        })
-
-        val noirBox = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            background = roundedBg("#0E141B", "#3A2A16", dp(12), dp(1))
-            setPadding(dp(8), dp(4), dp(6), dp(4))
-        }
-
-        val noirLabels = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-        }
-        val noirTop = TextView(this).apply {
-            text = "JOI TŁO"
-            setTextColor(Color.WHITE)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
-            typeface = Typeface.DEFAULT_BOLD
-            isSingleLine = true
-        }
-        noirSubLabel = TextView(this).apply {
-            text = "WYŁ."
-            setTextColor(Color.parseColor("#7D8B99"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 8.5f)
-            typeface = Typeface.MONOSPACE
-            isSingleLine = true
-        }
-        noirLabels.addView(noirTop)
-        noirLabels.addView(noirSubLabel)
-
-        noirSwitch = Switch(this).apply {
-            setOnCheckedChangeListener { _, isChecked ->
-                toggleVoiceGuardService(isChecked)
-            }
-        }
-
-        noirBox.addView(noirLabels, LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.WRAP_CONTENT,
-            ViewGroup.LayoutParams.WRAP_CONTENT
-        ).apply { marginEnd = dp(4) })
-        noirBox.addView(noirSwitch)
-
-        row.addView(noirBox)
-        return row
-    }
-
-    private fun buildCompactVoightKampffCard(): View {
-        val card = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            background = roundedBg("#0C1016", "#4A2E10", dp(14), dp(1))
-            setPadding(dp(10), dp(7), dp(10), dp(8))
-        }
-
-        val topBar = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-        }
-
-        val vkLabel = TextView(this).apply {
-            text = "VOIGHT-KAMPFF // JOI OFFLINE"
-            setTextColor(Color.parseColor("#E68A1E"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
-            typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
-            letterSpacing = 0.06f
-            isSingleLine = true
-        }
-        topBar.addView(vkLabel, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-
-        joiStateBadge = TextView(this).apply {
-            text = "STANDBY"
-            setTextColor(Color.parseColor("#6E7B8B"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.5f)
-            typeface = Typeface.MONOSPACE
-            setPadding(dp(6), 0, dp(6), 0)
-        }
-        topBar.addView(joiStateBadge)
-
-        scopeCollapseBtn = TextView(this).apply {
-            text = "▴"
-            setTextColor(Color.parseColor("#9BA8B5"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-            setPadding(dp(6), 0, dp(2), 0)
-            setOnClickListener {
-                scopeCollapsed = !scopeCollapsed
-                scopeBodyContainer.visibility = if (scopeCollapsed) View.GONE else View.VISIBLE
-                text = if (scopeCollapsed) "▾" else "▴"
-                scopeView.setAnimating(!scopeCollapsed)
-            }
-        }
-        topBar.addView(scopeCollapseBtn)
-        card.addView(topBar)
-
-        scopeBodyContainer = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-        }
-
-        scopeView = CompactVoightKampffView(this)
-        scopeBodyContainer.addView(
-            scopeView,
-            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(34)).apply {
-                topMargin = dp(5)
-                bottomMargin = dp(5)
-            }
-        )
-
-        joiMessageText = TextView(this).apply {
-            text = "Hologram Joi gotowy. Kliknij MÓW lub wybierz z katalogu HD."
-            setTextColor(Color.parseColor("#CBD5E1"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
-            isSingleLine = true
-            ellipsize = TextUtils.TruncateAt.END
-        }
-        scopeBodyContainer.addView(joiMessageText, LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT,
-            ViewGroup.LayoutParams.WRAP_CONTENT
-        ).apply { bottomMargin = dp(6) })
-
-        val actionRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-        }
-
-        val micBtn = TextView(this).apply {
-            text = "🎙️ MÓW"
-            gravity = Gravity.CENTER
-            setTextColor(Color.parseColor("#FF981A"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-            typeface = Typeface.DEFAULT_BOLD
-            background = roundedBg("#1A130C", "#B8650B", dp(10), dp(1))
-            setPadding(dp(12), 0, dp(12), 0)
-            setOnClickListener {
-                triggerJoiMicSession()
-            }
-        }
-        actionRow.addView(micBtn, LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.WRAP_CONTENT,
-            dp(34)
-        ).apply { marginEnd = dp(8) })
-
-        joiInput = EditText(this).apply {
-            hint = "Polecenie dla Joi lub nazwa..."
-            setHintTextColor(Color.parseColor("#6A7685"))
-            setTextColor(Color.WHITE)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-            isSingleLine = true
-            inputType = InputType.TYPE_CLASS_TEXT
-            imeOptions = EditorInfo.IME_ACTION_SEND
-            background = roundedBg("#0A0F15", "#2D3947", dp(10), dp(1))
-            setPadding(dp(10), 0, dp(10), 0)
-            setOnEditorActionListener { _, actionId, event ->
-                val isEnter = event != null && event.keyCode == KeyEvent.KEYCODE_ENTER && event.action == KeyEvent.ACTION_DOWN
-                if (actionId == EditorInfo.IME_ACTION_SEND || actionId == EditorInfo.IME_ACTION_DONE || isEnter) {
-                    val cmd = text?.toString()?.trim().orEmpty()
-                    if (cmd.isNotEmpty()) {
-                        setText("")
-                        hideKeyboard(this)
-                        submitTextCommandToJoi(cmd)
-                    }
-                    true
-                } else {
-                    false
-                }
-            }
-        }
-        actionRow.addView(joiInput, LinearLayout.LayoutParams(0, dp(34), 1f))
-
-        scopeBodyContainer.addView(actionRow)
-        card.addView(scopeBodyContainer)
-        return card
-    }
-
-    private fun buildCatalogHeaderAndFilters(): View {
-        val wrap = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-        }
-
-        val titleRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-        }
-
-        sectionTitleLabel = TextView(this).apply {
-            text = "KATALOG RADIA // POLSKA HD"
-            setTextColor(Color.parseColor("#8CA0B3"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
-            typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
-            letterSpacing = 0.09f
-            isSingleLine = true
-            ellipsize = TextUtils.TruncateAt.END
-        }
-        titleRow.addView(sectionTitleLabel, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-
-        sectionCountLabel = TextView(this).apply {
-            text = ""
-            setTextColor(Color.parseColor("#FF8C00"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
-            typeface = Typeface.MONOSPACE
-            setPadding(dp(6), 0, dp(6), 0)
-        }
-        titleRow.addView(sectionCountLabel)
-
-        val refreshBtn = TextView(this).apply {
-            text = "↻"
-            setTextColor(Color.parseColor("#9FB1C4"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
-            setPadding(dp(6), 0, dp(2), 0)
-            setOnClickListener {
-                reloadCurrentView()
-            }
-        }
-        titleRow.addView(refreshBtn)
-        wrap.addView(titleRow)
-
-        chipScroll = HorizontalScrollView(this).apply {
+        // 3. Pasek pigułek kategorii (jak w czystych aplikacjach streamingowych, w palecie CRT)
+        categoryScroll = HorizontalScrollView(this).apply {
             isHorizontalScrollBarEnabled = false
+            setPadding(dp(12), dp(4), dp(12), dp(8))
+            clipToPadding = false
         }
-        chipRowLayout = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            setPadding(0, dp(5), 0, dp(5))
-        }
-        chipScroll.addView(chipRowLayout)
-        wrap.addView(chipScroll)
-
-        val searchBox = LinearLayout(this).apply {
+        categoryRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            background = roundedBg("#0B1117", "#23303D", dp(10), dp(1))
-            setPadding(dp(10), 0, dp(6), 0)
         }
+        categoryScroll.addView(categoryRow)
+        mainColumn.addView(categoryScroll)
 
-        val lensIcon = TextView(this).apply {
-            text = "🔍"
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
-            setPadding(0, 0, dp(6), 0)
-        }
-        searchBox.addView(lensIcon)
+        // 4. Pasek wyszukiwania (widoczny tylko w zakładce Szukaj)
+        searchInputWrap = buildSearchBar()
+        searchInputWrap.visibility = View.GONE
+        mainColumn.addView(searchInputWrap)
 
-        catalogFilterInput = EditText(this).apply {
-            hint = "Filtruj listę lub szukaj stacji / podcastu online..."
-            setHintTextColor(Color.parseColor("#5F6E7E"))
-            setTextColor(Color.WHITE)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-            isSingleLine = true
-            background = null
-            imeOptions = EditorInfo.IME_ACTION_SEARCH
-            setPadding(0, 0, 0, 0)
-            addTextChangedListener(object : TextWatcher {
-                override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
-                override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
-                override fun afterTextChanged(s: Editable?) {
-                    val q = s?.toString()?.trim().orEmpty()
-                    catalogClearBtn.visibility = if (q.isNotEmpty()) View.VISIBLE else View.GONE
-                    onFilterOrSearchQueryChanged(q)
-                }
-            })
-            setOnEditorActionListener { _, actionId, _ ->
-                if (actionId == EditorInfo.IME_ACTION_SEARCH) {
-                    hideKeyboard(this)
-                    val q = text?.toString()?.trim().orEmpty()
-                    if (q.length >= 2) executeLiveCatalogSearch(q)
-                    true
-                } else {
-                    false
-                }
-            }
-        }
-        searchBox.addView(catalogFilterInput, LinearLayout.LayoutParams(0, dp(34), 1f))
-
-        catalogClearBtn = TextView(this).apply {
-            text = "✕"
-            visibility = View.GONE
-            setTextColor(Color.parseColor("#9BA8B5"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
-            setPadding(dp(8), dp(4), dp(8), dp(4))
-            setOnClickListener {
-                catalogFilterInput.setText("")
-                hideKeyboard(catalogFilterInput)
-            }
-        }
-        searchBox.addView(catalogClearBtn)
-        wrap.addView(searchBox)
-
-        backBanner = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            visibility = View.GONE
-            background = roundedBg("#16120D", "#8F510D", dp(10), dp(1))
-            setPadding(dp(10), dp(6), dp(10), dp(6))
-            setOnClickListener {
-                closeSubFolderAndRestoreCategory()
-            }
-        }
-        val backArrow = TextView(this).apply {
-            text = "← WRÓĆ  //  "
-            setTextColor(Color.parseColor("#FF981A"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
-            typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
-        }
-        backBannerTitle = TextView(this).apply {
-            text = ""
-            setTextColor(Color.WHITE)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-            typeface = Typeface.DEFAULT_BOLD
-            isSingleLine = true
-            ellipsize = TextUtils.TruncateAt.END
-        }
-        backBanner.addView(backArrow)
-        backBanner.addView(backBannerTitle, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-
-        wrap.addView(backBanner, LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT,
-            ViewGroup.LayoutParams.WRAP_CONTENT
-        ).apply { topMargin = dp(5) })
-
-        return wrap
-    }
-
-    private fun buildCenterCatalogViewport(): View {
-        val container = FrameLayout(this).apply {
-            setPadding(0, dp(6), 0, 0)
-        }
-
-        gridAdapter = HdCatalogGridAdapter()
-        stationGridView = GridView(this).apply {
-            numColumns = 2
-            horizontalSpacing = dp(8)
-            verticalSpacing = dp(8)
-            stretchMode = GridView.STRETCH_COLUMN_WIDTH
+        // 5. Główna przestrzeń katalogu / listy odcinków
+        contentFrame = FrameLayout(this)
+        contentScroll = ScrollView(this).apply {
+            isVerticalScrollBarEnabled = false
             clipToPadding = false
-            selector = GradientDrawable().apply { setColor(Color.TRANSPARENT) }
-            adapter = gridAdapter
-            setOnItemClickListener { _, _, position, _ ->
-                val item = visibleItems.getOrNull(position) ?: return@setOnItemClickListener
-                handleCatalogItemClicked(item)
-            }
+            setPadding(dp(12), dp(2), dp(12), dp(18))
         }
-        container.addView(
-            stationGridView,
-            FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.MATCH_PARENT
-            )
-        )
-
-        listAdapter = HdEpisodeListAdapter()
-        episodeListView = ListView(this).apply {
-            divider = null
-            dividerHeight = dp(6)
-            clipToPadding = false
-            visibility = View.GONE
-            selector = GradientDrawable().apply { setColor(Color.TRANSPARENT) }
-            adapter = listAdapter
-            setOnItemClickListener { _, _, position, _ ->
-                val item = visibleItems.getOrNull(position) ?: return@setOnItemClickListener
-                handleCatalogItemClicked(item)
-            }
+        contentListContainer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
         }
-        container.addView(
-            episodeListView,
+        contentScroll.addView(contentListContainer)
+        contentFrame.addView(
+            contentScroll,
             FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT
@@ -766,1464 +289,2049 @@ class MainActivity : Activity() {
         loadingSpinner = ProgressBar(this).apply {
             visibility = View.GONE
         }
-        container.addView(
+        contentFrame.addView(
             loadingSpinner,
             FrameLayout.LayoutParams(dp(36), dp(36), Gravity.CENTER)
         )
 
-        emptyStateText = TextView(this).apply {
-            text = "Brak pozycji w tym widoku."
-            setTextColor(Color.parseColor("#7D8C9C"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
-            typeface = Typeface.MONOSPACE
-            gravity = Gravity.CENTER
-            visibility = View.GONE
-            setPadding(dp(20), dp(20), dp(20), dp(20))
-        }
-        container.addView(
-            emptyStateText,
+        mainColumn.addView(
+            contentFrame,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
+        )
+
+        // 6. Dolne okienko aktualnie słuchanego radia/podcastu z linią czasu (zamiast GAIN)
+        miniPlayerCard = buildMiniPlayerBar()
+        mainColumn.addView(miniPlayerCard)
+
+        // 7. Przejrzysty dolny pasek 3 zakładek (Radio / Podcasty / Szukaj)
+        mainColumn.addView(buildBottomNavBar())
+
+        rootFrame.addView(
+            mainColumn,
             FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                Gravity.CENTER
+                ViewGroup.LayoutParams.MATCH_PARENT
             )
         )
 
-        return container
+        // 8. Pełnoekranowy podgląd radia / podcastu z osią czasu i pełnym opisem
+        fullPlayerOverlay = buildFullPlayerOverlay()
+        fullPlayerOverlay.visibility = View.GONE
+        rootFrame.addView(
+            fullPlayerOverlay,
+            FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+        )
+
+        // Bezpieczne wcięcia ekranu (górny pasek statusu + dolne przyciski systemowe)
+        rootFrame.setOnApplyWindowInsetsListener { _, insets ->
+            val topInset = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                insets.getInsets(WindowInsets.Type.statusBars()).top
+            } else {
+                @Suppress("DEPRECATION")
+                insets.systemWindowInsetTop
+            }
+            val botInset = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                insets.getInsets(WindowInsets.Type.navigationBars()).bottom
+            } else {
+                @Suppress("DEPRECATION")
+                insets.systemWindowInsetBottom
+            }
+            mainColumn.setPadding(0, topInset, 0, botInset)
+            fullPlayerOverlay.setPadding(0, topInset, 0, botInset)
+            insets
+        }
+
+        setContentView(rootFrame)
     }
 
-    private fun buildBottomGainDeck(): View {
-        val deck = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            background = roundedBg("#0C1016", "#6B3F0E", dp(15), dp(1))
-            setPadding(dp(10), dp(7), dp(10), dp(8))
-        }
-
-        val nowRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-        }
-
-        nowPlayingLogo = ImageView(this).apply {
-            scaleType = ImageView.ScaleType.FIT_CENTER
-            setImageBitmap(HdBrandBadgeRenderer.renderBadge("SPINNER", "K-2049", dp(34)))
-        }
-        nowRow.addView(nowPlayingLogo, LinearLayout.LayoutParams(dp(34), dp(34)).apply {
-            marginEnd = dp(8)
-        })
-
-        val metaCol = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-        }
-        nowPlayingTitle = TextView(this).apply {
-            text = "Wybierz stację lub podcast"
-            setTextColor(Color.WHITE)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
-            typeface = Typeface.DEFAULT_BOLD
-            isSingleLine = true
-            ellipsize = TextUtils.TruncateAt.END
-        }
-        nowPlayingSub = TextView(this).apply {
-            text = "SPINNER K-2049 // GOTOWY"
-            setTextColor(Color.parseColor("#FF981A"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
-            typeface = Typeface.MONOSPACE
-            isSingleLine = true
-            ellipsize = TextUtils.TruncateAt.END
-        }
-        metaCol.addView(nowPlayingTitle)
-        metaCol.addView(nowPlayingSub)
-        nowRow.addView(metaCol, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-
-        skipBackBtn = TextView(this).apply {
-            text = "-15s"
-            visibility = View.GONE
-            setTextColor(Color.parseColor("#CBD5E1"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
-            typeface = Typeface.MONOSPACE
-            background = roundedBg("#131B24", "#2D3C4E", dp(8), dp(1))
-            setPadding(dp(7), dp(4), dp(7), dp(4))
-            setOnClickListener {
-                val b = mediaBrowser ?: return@setOnClickListener
-                b.seekTo(max(0L, b.currentPosition - 15_000L))
-            }
-        }
-        nowRow.addView(skipBackBtn, LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.WRAP_CONTENT,
-            ViewGroup.LayoutParams.WRAP_CONTENT
-        ).apply { marginEnd = dp(4) })
-
-        skipFwdBtn = TextView(this).apply {
-            text = "+30s"
-            visibility = View.GONE
-            setTextColor(Color.parseColor("#CBD5E1"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
-            typeface = Typeface.MONOSPACE
-            background = roundedBg("#131B24", "#2D3C4E", dp(8), dp(1))
-            setPadding(dp(7), dp(4), dp(7), dp(4))
-            setOnClickListener {
-                val b = mediaBrowser ?: return@setOnClickListener
-                b.seekTo(b.currentPosition + 30_000L)
-            }
-        }
-        nowRow.addView(skipFwdBtn, LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.WRAP_CONTENT,
-            ViewGroup.LayoutParams.WRAP_CONTENT
-        ).apply { marginEnd = dp(4) })
-
-        favNowBtn = TextView(this).apply {
-            text = "★"
-            setTextColor(Color.parseColor("#FFB020"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
-            gravity = Gravity.CENTER
-            background = roundedBg("#141B24", "#3B2D1A", dp(8), dp(1))
-            setPadding(dp(8), dp(2), dp(8), dp(2))
-            setOnClickListener {
-                toggleFavoriteOnActiveSession()
-            }
-        }
-        nowRow.addView(favNowBtn)
-        deck.addView(nowRow)
-
-        val ctrlRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-        }
-
-        playPauseBtn = TextView(this).apply {
-            text = "► PLAY"
-            gravity = Gravity.CENTER
-            setTextColor(Color.WHITE)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
-            typeface = Typeface.DEFAULT_BOLD
-            background = roundedBg("#291A09", "#DF7E0D", dp(11), dp(1))
-            setPadding(dp(14), 0, dp(14), 0)
-            setOnClickListener {
-                togglePlayback()
-            }
-        }
-        ctrlRow.addView(playPauseBtn, LinearLayout.LayoutParams(
-            dp(96),
-            dp(36)
-        ).apply { marginEnd = dp(10) })
-
-        val gainText = TextView(this).apply {
-            text = "GAIN"
-            setTextColor(Color.parseColor("#6E7D8E"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
-            typeface = Typeface.MONOSPACE
-        }
-        ctrlRow.addView(gainText)
-
-        gainSeekBar = SeekBar(this).apply {
-            max = 100
-            progress = 85
-            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
-                override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
-                    gainPercentText.text = "$progress%"
-                    if (fromUser) {
-                        applyGainToSystemVolume(progress)
-                    }
-                }
-                override fun onStartTrackingTouch(seekBar: SeekBar?) {}
-                override fun onStopTrackingTouch(seekBar: SeekBar?) {}
-            })
-        }
-        ctrlRow.addView(gainSeekBar, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-
-        gainPercentText = TextView(this).apply {
-            text = "85%"
-            setTextColor(Color.parseColor("#FF8C00"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
-            typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
-        }
-        ctrlRow.addView(gainPercentText)
-
-        deck.addView(ctrlRow, LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT,
-            ViewGroup.LayoutParams.WRAP_CONTENT
-        ).apply { topMargin = dp(6) })
-
-        return deck
-    }
-
-    private fun buildBottomSectionTabs(): View {
+    private fun buildTopHeader(): LinearLayout {
         val bar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(16), dp(10), dp(14), dp(6))
+        }
+
+        val dot = View(this).apply {
+            background = roundedShape("#FF8C00", dp(5), null, 0)
+        }
+        bar.addView(dot, LinearLayout.LayoutParams(dp(8), dp(18)).apply { rightMargin = dp(10) })
+
+        val brandWrap = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+        val title = TextView(this).apply {
+            text = "K-2049"
+            setTextColor(Color.WHITE)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 19f)
+            typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+            letterSpacing = 0.08f
+        }
+        val sub = TextView(this).apply {
+            text = "RADIO • PODCASTY • JOI AI"
+            setTextColor(Color.parseColor("#4DD0E1"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.5f)
+            typeface = Typeface.MONOSPACE
+            letterSpacing = 0.10f
+        }
+        brandWrap.addView(title)
+        brandWrap.addView(sub)
+        bar.addView(brandWrap, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+
+        // Kompaktowy przełącznik nasłuchu w tle
+        bgGuardPill = TextView(this).apply {
+            setPadding(dp(11), dp(6), dp(11), dp(6))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
             gravity = Gravity.CENTER
+            setOnClickListener { toggleBackgroundGuard() }
         }
+        bar.addView(
+            bgGuardPill,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                rightMargin = dp(10)
+            }
+        )
 
-        tabRadiosBtn = createBottomTabButton("STACJE FM") {
-            switchPrimarySection(PrimarySection.RADIOS)
+        // Autorska ikona soczewki Joi — kliknięcie otwiera oscyloskop i uruchamia mikrofon
+        topJoiLensBtn = JoiHologramLensView(this).apply {
+            contentDescription = "Joi Mów"
+            setOnClickListener { onJoiIconPressed() }
         }
-        tabPodcastsBtn = createBottomTabButton("PODCASTY") {
-            switchPrimarySection(PrimarySection.PODCASTS)
-        }
-        tabSearchBtn = createBottomTabButton("SZUKAJ HD") {
-            switchPrimarySection(PrimarySection.GLOBAL_SEARCH)
-        }
+        bar.addView(topJoiLensBtn, LinearLayout.LayoutParams(dp(42), dp(42)))
 
-        bar.addView(tabRadiosBtn, LinearLayout.LayoutParams(0, dp(38), 1f).apply { marginEnd = dp(6) })
-        bar.addView(tabPodcastsBtn, LinearLayout.LayoutParams(0, dp(38), 1f).apply { marginEnd = dp(6) })
-        bar.addView(tabSearchBtn, LinearLayout.LayoutParams(0, dp(38), 1f))
         return bar
     }
 
-    private fun createBottomTabButton(label: String, onClick: () -> Unit): TextView {
-        return TextView(this).apply {
-            text = label
-            gravity = Gravity.CENTER
+    private fun buildJoiCollapsibleHud(): LinearLayout {
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = roundedShape("#0E151C", dp(16), "#FF8C00", dp(1))
+            setPadding(dp(14), dp(10), dp(14), dp(12))
+            val lp = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+            lp.setMargins(dp(12), dp(2), dp(12), dp(8))
+            layoutParams = lp
+        }
+
+        val header = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val title = TextView(this).apply {
+            text = "JOI // NASŁUCH GŁOSOWY"
+            setTextColor(Color.parseColor("#FF8C00"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+            letterSpacing = 0.08f
+        }
+        header.addView(title, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+
+        val speakAgainBtn = TextView(this).apply {
+            text = "PONÓW"
+            setTextColor(Color.parseColor("#4DD0E1"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+            setPadding(dp(10), dp(4), dp(10), dp(4))
+            setOnClickListener { triggerJoiListeningNow() }
+        }
+        header.addView(speakAgainBtn)
+
+        val closeBtn = TextView(this).apply {
+            text = "✕"
+            setTextColor(Color.parseColor("#94A3B8"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+            setPadding(dp(10), dp(2), dp(4), dp(2))
+            setOnClickListener { hideJoiOverlay() }
+        }
+        header.addView(closeBtn)
+        card.addView(header)
+
+        joiScopeView = VoightKampffWaveView(this)
+        card.addView(
+            joiScopeView,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(42)).apply {
+                topMargin = dp(6)
+                bottomMargin = dp(6)
+            }
+        )
+
+        joiStatusLabel = TextView(this).apply {
+            text = "Słucham polecenia (np. stacja, podcast, przewiń o 5 minut, głośniej)..."
+            setTextColor(Color.parseColor("#E2E8F0"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            maxLines = 2
+            ellipsize = TextUtils.TruncateAt.END
+        }
+        card.addView(joiStatusLabel)
+
+        val inputRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(8), 0, 0)
+        }
+        joiPromptInput = EditText(this).apply {
+            hint = "Lub wpisz polecenie dla Joi..."
+            setHintTextColor(Color.parseColor("#64748B"))
+            setTextColor(Color.WHITE)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            setSingleLine(true)
+            imeOptions = EditorInfo.IME_ACTION_SEND
+            background = roundedShape("#090E13", dp(10), "#263340", dp(1))
+            setPadding(dp(12), dp(8), dp(12), dp(8))
+            setOnEditorActionListener { _, actionId, event ->
+                val enter = event != null && event.keyCode == KeyEvent.KEYCODE_ENTER && event.action == KeyEvent.ACTION_DOWN
+                if (actionId == EditorInfo.IME_ACTION_SEND || actionId == EditorInfo.IME_ACTION_DONE || enter) {
+                    submitTextToJoi()
+                    true
+                } else {
+                    false
+                }
+            }
+        }
+        inputRow.addView(joiPromptInput, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+
+        val sendBtn = TextView(this).apply {
+            text = "WYŚLIJ"
+            setTextColor(Color.parseColor("#080C10"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+            background = roundedShape("#FF8C00", dp(10), null, 0)
+            setPadding(dp(14), dp(9), dp(14), dp(9))
+            setOnClickListener { submitTextToJoi() }
+        }
+        inputRow.addView(
+            sendBtn,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                leftMargin = dp(8)
+            }
+        )
+        card.addView(inputRow)
+
+        return card
+    }
+
+    private fun buildSearchBar(): LinearLayout {
+        val wrap = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = roundedShape("#101720", dp(14), "#293847", dp(1))
+            setPadding(dp(14), dp(4), dp(10), dp(4))
+            val lp = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+            lp.setMargins(dp(12), dp(2), dp(12), dp(10))
+            layoutParams = lp
+        }
+
+        val lensIcon = TextView(this).apply {
+            text = "⌕"
+            setTextColor(Color.parseColor("#FF8C00"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 18f)
+        }
+        wrap.addView(lensIcon, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+            rightMargin = dp(8)
+        })
+
+        searchEdit = EditText(this).apply {
+            hint = "Szukaj stacji radiowej lub podcastu..."
+            setHintTextColor(Color.parseColor("#64748B"))
+            setTextColor(Color.WHITE)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+            setSingleLine(true)
+            imeOptions = EditorInfo.IME_ACTION_SEARCH
+            background = null
+            setPadding(0, dp(8), 0, dp(8))
+            setOnEditorActionListener { _, actionId, event ->
+                val isEnter = event != null && event.keyCode == KeyEvent.KEYCODE_ENTER && event.action == KeyEvent.ACTION_DOWN
+                if (actionId == EditorInfo.IME_ACTION_SEARCH || isEnter) {
+                    performCatalogSearch(text.toString())
+                    hideKeyboard(this)
+                    true
+                } else {
+                    false
+                }
+            }
+        }
+        wrap.addView(searchEdit, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+
+        val goBtn = TextView(this).apply {
+            text = "SZUKAJ"
+            setTextColor(Color.parseColor("#FF8C00"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
             typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
-            letterSpacing = 0.06f
+            setPadding(dp(10), dp(6), dp(8), dp(6))
+            setOnClickListener {
+                performCatalogSearch(searchEdit.text.toString())
+                hideKeyboard(searchEdit)
+            }
+        }
+        wrap.addView(goBtn)
+        return wrap
+    }
+
+    // ========================================================================
+    // MINI-ODTWARZACZ Z LINIĄ CZASU NA DOLE EKRANU (ZAMIAST SUWAKA GAIN)
+    // ========================================================================
+
+    private fun buildMiniPlayerBar(): LinearLayout {
+        val outer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = roundedShape("#121A23", dp(14), "#2B3A4A", dp(1))
+            val lp = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+            lp.setMargins(dp(10), dp(2), dp(10), dp(6))
+            layoutParams = lp
+            isClickable = true
+            setOnClickListener { openFullPlayer() }
+        }
+
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(10), dp(8), dp(10), dp(7))
+        }
+
+        miniCoverView = ImageView(this).apply {
+            scaleType = ImageView.ScaleType.CENTER_CROP
+            background = roundedShape("#1A2430", dp(8), null, 0)
+            clipToOutline = true
+        }
+        row.addView(miniCoverView, LinearLayout.LayoutParams(dp(44), dp(44)).apply {
+            rightMargin = dp(11)
+        })
+
+        val textCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+        miniTitleView = TextView(this).apply {
+            text = "Wybierz stację lub podcast"
+            setTextColor(Color.WHITE)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
+            typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
+            setSingleLine(true)
+            ellipsize = TextUtils.TruncateAt.END
+        }
+        miniSubtitleView = TextView(this).apply {
+            text = "Dotknij, aby otworzyć podgląd odtwarzacza"
+            setTextColor(Color.parseColor("#94A3B8"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            setSingleLine(true)
+            ellipsize = TextUtils.TruncateAt.END
+        }
+        textCol.addView(miniTitleView)
+        textCol.addView(miniSubtitleView)
+        row.addView(textCol, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+
+        miniFavBtn = TextView(this).apply {
+            text = "☆"
+            setTextColor(Color.parseColor("#94A3B8"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 20f)
+            gravity = Gravity.CENTER
+            setPadding(dp(8), dp(4), dp(8), dp(4))
+            setOnClickListener {
+                val fav = RadioCommander.toggleCurrentFavorite(this@MainActivity)
+                updateFavoriteStarIcons(fav)
+                if (selectedRadioCat == "fav" && activeTab == MainTab.RADIO) {
+                    loadRadioCategory("fav")
+                } else if (selectedPodcastCat == "fav" && activeTab == MainTab.PODCASTS && openedPodcastShow == null) {
+                    loadPodcastCategory("fav")
+                }
+            }
+        }
+        row.addView(miniFavBtn)
+
+        miniPlayBtn = PlayPauseCircleView(this, filledWhite = false).apply {
+            setOnClickListener {
+                RadioCommander.togglePlayPause(this@MainActivity)
+            }
+        }
+        row.addView(miniPlayBtn, LinearLayout.LayoutParams(dp(38), dp(38)).apply {
+            leftMargin = dp(4)
+        })
+
+        outer.addView(row)
+
+        // Linia czasu na dolnej krawędzi okienka odtwarzacza
+        miniTimelineBar = CrtMiniProgressView(this)
+        outer.addView(
+            miniTimelineBar,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(3)).apply {
+                leftMargin = dp(10)
+                rightMargin = dp(10)
+                bottomMargin = dp(1)
+            }
+        )
+
+        return outer
+    }
+
+    private fun buildBottomNavBar(): LinearLayout {
+        val nav = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+            setPadding(dp(10), dp(4), dp(10), dp(8))
+        }
+
+        navRadioTab = makeBottomNavItem("Radio") { switchMainTab(MainTab.RADIO) }
+        navPodcastTab = makeBottomNavItem("Podcasty") { switchMainTab(MainTab.PODCASTS) }
+        navSearchTab = makeBottomNavItem("Szukaj") { switchMainTab(MainTab.SEARCH) }
+
+        nav.addView(navRadioTab, LinearLayout.LayoutParams(0, dp(42), 1f).apply { rightMargin = dp(6) })
+        nav.addView(navPodcastTab, LinearLayout.LayoutParams(0, dp(42), 1f).apply { rightMargin = dp(6) })
+        nav.addView(navSearchTab, LinearLayout.LayoutParams(0, dp(42), 1f))
+        return nav
+    }
+
+    private fun makeBottomNavItem(label: String, onClick: () -> Unit): LinearLayout {
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+            isClickable = true
+            setOnClickListener { onClick() }
+        }
+        val tv = TextView(this).apply {
+            tag = "nav_label"
+            text = label
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+            letterSpacing = 0.05f
+        }
+        box.addView(tv)
+        return box
+    }
+
+    // ========================================================================
+    // PEŁNOEKRANOWY PODGLĄD ODTWARZACZA (LINIA CZASU + OPIS DLA PODCASTU I RADIA)
+    // ========================================================================
+
+    private fun buildFullPlayerOverlay(): FrameLayout {
+        val overlay = FrameLayout(this).apply {
+            setBackgroundColor(Color.parseColor("#080D12"))
+            isClickable = true
+            isFocusable = true
+        }
+        overlay.addView(
+            CrtBackdropView(this),
+            FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+        )
+
+        val col = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+
+        // Górny pasek pełnego ekranu: Zwiń (∨) | Nagłówek kanału | Ikona Joi
+        val topBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(12), dp(10), dp(14), dp(8))
+        }
+
+        val collapseBtn = TextView(this).apply {
+            text = "⌄"
+            setTextColor(Color.WHITE)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 26f)
+            gravity = Gravity.CENTER
+            setPadding(dp(10), 0, dp(12), dp(4))
+            setOnClickListener { closeFullPlayer() }
+        }
+        topBar.addView(collapseBtn)
+
+        val centerHead = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+        }
+        fullHeaderType = TextView(this).apply {
+            text = "ODTWARZANIE"
+            setTextColor(Color.parseColor("#94A3B8"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
+            typeface = Typeface.MONOSPACE
+            letterSpacing = 0.08f
+            gravity = Gravity.CENTER
+        }
+        fullHeaderChannel = TextView(this).apply {
+            text = "MajsterRadio"
+            setTextColor(Color.WHITE)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
+            setSingleLine(true)
+            ellipsize = TextUtils.TruncateAt.END
+            gravity = Gravity.CENTER
+        }
+        centerHead.addView(fullHeaderType)
+        centerHead.addView(fullHeaderChannel)
+        topBar.addView(centerHead, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+
+        fullJoiLensBtn = JoiHologramLensView(this).apply {
+            setOnClickListener {
+                closeFullPlayer()
+                onJoiIconPressed()
+            }
+        }
+        topBar.addView(fullJoiLensBtn, LinearLayout.LayoutParams(dp(40), dp(40)))
+        col.addView(topBar)
+
+        // Przewijane wnętrze: Duża okładka HD + Tytuł + Linia czasu + Sterowanie + Karta Opisu
+        val scroll = ScrollView(this).apply {
+            isVerticalScrollBarEnabled = false
+            clipToPadding = false
+            setPadding(dp(22), dp(6), dp(22), dp(28))
+        }
+        val body = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+        }
+
+        // Duża okładka HD (280dp)
+        val artFrame = FrameLayout(this).apply {
+            background = roundedShape("#111923", dp(18), "#263545", dp(1))
+            setPadding(dp(2), dp(2), dp(2), dp(2))
+        }
+        fullCoverView = ImageView(this).apply {
+            scaleType = ImageView.ScaleType.CENTER_CROP
+        }
+        artFrame.addView(fullCoverView, FrameLayout.LayoutParams(dp(276), dp(276)))
+        body.addView(
+            artFrame,
+            LinearLayout.LayoutParams(dp(280), dp(280)).apply {
+                topMargin = dp(8)
+                bottomMargin = dp(20)
+            }
+        )
+
+        // Tytuł odcinka/stacji + podtytuł + przycisk Ulubione (+)
+        val titleRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val titleStack = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+        fullTitleView = TextView(this).apply {
+            text = "Wybierz audycję"
+            setTextColor(Color.WHITE)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 20f)
+            typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
+            maxLines = 3
+            ellipsize = TextUtils.TruncateAt.END
+        }
+        fullSubView = TextView(this).apply {
+            text = "K-2049"
+            setTextColor(Color.parseColor("#94A3B8"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+            setPadding(0, dp(4), 0, 0)
+            maxLines = 2
+            ellipsize = TextUtils.TruncateAt.END
+        }
+        titleStack.addView(fullTitleView)
+        titleStack.addView(fullSubView)
+        titleRow.addView(titleStack, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+
+        fullFavBtn = TextView(this).apply {
+            text = "☆"
+            setTextColor(Color.WHITE)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 22f)
+            gravity = Gravity.CENTER
+            background = roundedShape("#15202B", dp(22), "#334455", dp(1))
+            setOnClickListener {
+                val fav = RadioCommander.toggleCurrentFavorite(this@MainActivity)
+                updateFavoriteStarIcons(fav)
+            }
+        }
+        titleRow.addView(fullFavBtn, LinearLayout.LayoutParams(dp(42), dp(42)).apply {
+            leftMargin = dp(12)
+        })
+        body.addView(
+            titleRow,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+        )
+
+        // Interaktywna Linia Czasu (SeekBar) + etykiety czasu
+        fullSeekBar = SeekBar(this).apply {
+            max = 1000
+            progress = 0
+            setPadding(0, dp(16), 0, dp(6))
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
+                    if (fromUser && RadioCommander.isPodcastMode) {
+                        val p = RadioCommander.player ?: return
+                        val dur = getEffectivePodcastDurationMs(p.duration)
+                        if (dur > 0L) {
+                            val previewMs = (dur * progress) / 1000L
+                            fullTimeLeft.text = formatClockTime(previewMs)
+                        }
+                    }
+                }
+
+                override fun onStartTrackingTouch(seekBar: SeekBar?) {
+                    userScrubbingTimeline = true
+                }
+
+                override fun onStopTrackingTouch(seekBar: SeekBar?) {
+                    userScrubbingTimeline = false
+                    val prog = seekBar?.progress ?: return
+                    val p = RadioCommander.player ?: return
+                    if (RadioCommander.isPodcastMode) {
+                        val dur = getEffectivePodcastDurationMs(p.duration)
+                        if (dur > 0L) {
+                            RadioCommander.seekToMs((dur * prog) / 1000L)
+                        }
+                    } else {
+                        val buf = p.bufferedPosition
+                        if (buf > 3000L) {
+                            RadioCommander.seekToMs((buf * prog) / 1000L)
+                        }
+                    }
+                }
+            })
+        }
+        body.addView(
+            fullSeekBar,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+        )
+
+        val timeLabelsRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        fullTimeLeft = TextView(this).apply {
+            text = "0:00"
+            setTextColor(Color.parseColor("#94A3B8"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            typeface = Typeface.MONOSPACE
+        }
+        fullTimeCenter = TextView(this).apply {
+            text = ""
+            setTextColor(Color.parseColor("#FF8C00"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            gravity = Gravity.CENTER
+            setOnClickListener {
+                if (!RadioCommander.isPodcastMode) {
+                    RadioCommander.jumpToRadioLiveEdge()
+                }
+            }
+        }
+        fullTimeRight = TextView(this).apply {
+            text = "LIVE"
+            setTextColor(Color.parseColor("#94A3B8"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            typeface = Typeface.MONOSPACE
+            gravity = Gravity.END
+            setOnClickListener {
+                if (!RadioCommander.isPodcastMode) {
+                    RadioCommander.jumpToRadioLiveEdge()
+                }
+            }
+        }
+        timeLabelsRow.addView(fullTimeLeft)
+        timeLabelsRow.addView(fullTimeCenter, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        timeLabelsRow.addView(fullTimeRight)
+        body.addView(
+            timeLabelsRow,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+        )
+
+        // Główny rząd przycisków transportu (1x | -15s / Poprz. | PLAY/PAUZA | +30s / Nast. | Wyłącznik czasowy)
+        val controlsRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(18), 0, dp(22))
+        }
+
+        fullSpeedOrLiveBtn = makeTransportSideButton("1.0x") {
+            if (RadioCommander.isPodcastMode) {
+                cyclePodcastSpeed()
+            } else {
+                RadioCommander.jumpToRadioLiveEdge()
+                Toast.makeText(this, "Przeskoczono do sygnału na żywo", Toast.LENGTH_SHORT).show()
+            }
+        }
+        fullPrevBtn = makeTransportStepButton("↺ 15") {
+            RadioCommander.prevStationOrSkip(this)
+        }
+        fullPlayCircle = PlayPauseCircleView(this, filledWhite = true).apply {
+            setOnClickListener { RadioCommander.togglePlayPause(this@MainActivity) }
+        }
+        fullNextBtn = makeTransportStepButton("30 ↻") {
+            RadioCommander.nextStationOrSkip(this)
+        }
+        fullSleepBtn = makeTransportSideButton("⏱ Wył.") {
+            cycleSleepTimer()
+        }
+
+        controlsRow.addView(fullSpeedOrLiveBtn, LinearLayout.LayoutParams(0, dp(42), 1f))
+        controlsRow.addView(fullPrevBtn, LinearLayout.LayoutParams(0, dp(48), 1.15f))
+        controlsRow.addView(fullPlayCircle, LinearLayout.LayoutParams(dp(68), dp(68)).apply {
+            leftMargin = dp(10)
+            rightMargin = dp(10)
+        })
+        controlsRow.addView(fullNextBtn, LinearLayout.LayoutParams(0, dp(48), 1.15f))
+        controlsRow.addView(fullSleepBtn, LinearLayout.LayoutParams(0, dp(42), 1f))
+        body.addView(
+            controlsRow,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+        )
+
+        // Dolna karta pełnego opisu odcinka / informacji i historii utworów stacji radiowej
+        val descCard = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = roundedShape("#111922", dp(16), "#243342", dp(1))
+            setPadding(dp(16), dp(14), dp(16), dp(18))
+        }
+        fullDescHeader = TextView(this).apply {
+            text = "O AUDYCJI"
+            setTextColor(Color.parseColor("#FF8C00"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+            letterSpacing = 0.08f
+        }
+        fullDescMeta = TextView(this).apply {
+            text = ""
+            setTextColor(Color.parseColor("#4DD0E1"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setPadding(0, dp(4), 0, dp(8))
+        }
+        fullDescBody = TextView(this).apply {
+            text = ""
+            setTextColor(Color.parseColor("#D8E2EC"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+            setLineSpacing(0f, 1.32f)
+        }
+        descCard.addView(fullDescHeader)
+        descCard.addView(fullDescMeta)
+        descCard.addView(fullDescBody)
+        body.addView(
+            descCard,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+        )
+
+        scroll.addView(body)
+        col.addView(scroll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+        overlay.addView(
+            col,
+            FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+        )
+        return overlay
+    }
+
+    private fun makeTransportSideButton(label: String, onClick: () -> Unit): TextView {
+        return TextView(this).apply {
+            text = label
+            setTextColor(Color.parseColor("#CBD5E1"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+            gravity = Gravity.CENTER
             setOnClickListener { onClick() }
         }
     }
 
-    private fun updateSectionTabVisuals() {
-        styleTabBtn(tabRadiosBtn, activeSection == PrimarySection.RADIOS)
-        styleTabBtn(tabPodcastsBtn, activeSection == PrimarySection.PODCASTS)
-        styleTabBtn(tabSearchBtn, activeSection == PrimarySection.GLOBAL_SEARCH)
+    private fun makeTransportStepButton(label: String, onClick: () -> Unit): TextView {
+        return TextView(this).apply {
+            text = label
+            setTextColor(Color.WHITE)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+            typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
+            gravity = Gravity.CENTER
+            setOnClickListener { onClick() }
+        }
     }
 
-    private fun styleTabBtn(btn: TextView, selected: Boolean) {
-        if (selected) {
-            btn.setTextColor(Color.parseColor("#FF9A1F"))
-            btn.background = roundedBg("#18120B", "#D9790B", dp(11), dp(1))
+    // ========================================================================
+    // NAWIGACJA PO ZAKŁADKACH I PRZEJRZYSTYCH KATEGORIACH
+    // ========================================================================
+
+    private fun switchMainTab(tab: MainTab) {
+        activeTab = tab
+        openedPodcastShow = null
+
+        styleBottomTab(navRadioTab, tab == MainTab.RADIO)
+        styleBottomTab(navPodcastTab, tab == MainTab.PODCASTS)
+        styleBottomTab(navSearchTab, tab == MainTab.SEARCH)
+
+        when (tab) {
+            MainTab.RADIO -> {
+                categoryScroll.visibility = View.VISIBLE
+                searchInputWrap.visibility = View.GONE
+                renderCategoryPills(OnlineCatalogRepository.radioCategories, selectedRadioCat) { catId ->
+                    selectedRadioCat = catId
+                    loadRadioCategory(catId)
+                }
+                loadRadioCategory(selectedRadioCat)
+            }
+            MainTab.PODCASTS -> {
+                categoryScroll.visibility = View.VISIBLE
+                searchInputWrap.visibility = View.GONE
+                renderCategoryPills(OnlineCatalogRepository.podcastCategories, selectedPodcastCat) { catId ->
+                    selectedPodcastCat = catId
+                    openedPodcastShow = null
+                    loadPodcastCategory(catId)
+                }
+                loadPodcastCategory(selectedPodcastCat)
+            }
+            MainTab.SEARCH -> {
+                categoryScroll.visibility = View.GONE
+                searchInputWrap.visibility = View.VISIBLE
+                val currentQ = searchEdit.text?.toString()?.trim().orEmpty()
+                if (currentQ.isNotBlank()) {
+                    performCatalogSearch(currentQ)
+                } else {
+                    renderSearchWelcomeHint()
+                }
+            }
+        }
+    }
+
+    private fun styleBottomTab(tabBox: LinearLayout, selected: Boolean) {
+        tabBox.background = if (selected) {
+            roundedShape("#1A2430", dp(12), "#FF8C00", dp(1))
         } else {
-            btn.setTextColor(Color.parseColor("#6E7D8C"))
-            btn.background = roundedBg("#0B1016", "#1D2733", dp(11), dp(1))
+            roundedShape("#0C1218", dp(12), "#1D2935", dp(1))
         }
+        val tv = tabBox.findViewWithTag<TextView>("nav_label")
+        tv?.setTextColor(if (selected) Color.WHITE else Color.parseColor("#8A9BA8"))
     }
 
-    // =========================================================================
-    // POŁĄCZENIE Z PLAYBACKSERVICE (MEDIABROWSER) + DYNAMICZNY KATALOG ONLINE
-    // =========================================================================
-
-    private fun connectMediaBrowser() {
-        val token = SessionToken(this, ComponentName(this, PlaybackService::class.java))
-        val future = MediaBrowser.Builder(this, token)
-            .setListener(object : MediaBrowser.Listener {
-                override fun onSearchResultChanged(
-                    browser: MediaBrowser,
-                    query: String,
-                    itemCount: Int,
-                    params: androidx.media3.session.MediaLibraryService.LibraryParams?
-                ) {
-                    fetchSearchResultsFromBrowser(browser, query)
-                }
-
-                override fun onChildrenChanged(
-                    browser: MediaBrowser,
-                    parentId: String,
-                    itemCount: Int,
-                    params: androidx.media3.session.MediaLibraryService.LibraryParams?
-                ) {
-                    uiHandler.post {
-                        val activeChip = if (activeSection == PrimarySection.RADIOS) selectedRadioChipId else selectedPodcastChipId
-                        if (parentId == activeChip || parentId == openedSubFolderId) {
-                            reloadCurrentView()
-                        }
-                    }
-                }
-            })
-            .buildAsync()
-
-        browserFuture = future
-        future.addListener({
-            try {
-                val browser = future.get()
-                mediaBrowser = browser
-                browser.addListener(playerListener)
-                isPlayerPlaying = browser.isPlaying
-                currentPlayingMediaId = browser.currentMediaItem?.mediaId.orEmpty()
-                scopeView.setAudioActive(isPlayerPlaying)
-                updateBottomDeckUi()
-                discoverLibraryStructure(browser)
-            } catch (_: Throwable) {
-                loadFallbackStaticCatalog()
-            }
-        }, ContextCompat.getMainExecutor(this))
-    }
-
-    private fun discoverLibraryStructure(browser: MediaBrowser) {
-        setLoading(true)
-        val rootFut = browser.getLibraryRoot(null)
-        rootFut.addListener({
-            try {
-                val rootRes = rootFut.get()
-                val rootId = rootRes.value?.mediaId ?: "ROOT"
-                val tabsFut = browser.getChildren(rootId, 0, 20, null)
-                tabsFut.addListener({
-                    try {
-                        val tabs = tabsFut.get().value.orEmpty()
-                        for (t in tabs) {
-                            val titleNorm = t.mediaMetadata.title?.toString()?.lowercase(Locale.ROOT).orEmpty()
-                            when {
-                                titleNorm.contains("ulub") -> rootFavRadiosId = t.mediaId
-                                titleNorm.contains("ostat") -> rootRecentRadiosId = t.mediaId
-                                titleNorm.contains("podcast") -> rootPodcastsId = t.mediaId
-                                titleNorm.contains("radio") || titleNorm.contains("stacj") -> rootAllRadiosId = t.mediaId
-                            }
-                        }
-                        buildRadioChipsAndDiscoverSubfolders(browser)
-                        buildPodcastChipsAndDiscoverSubfolders(browser)
-                    } catch (_: Throwable) {
-                        loadFallbackStaticCatalog()
-                    }
-                }, ContextCompat.getMainExecutor(this))
-            } catch (_: Throwable) {
-                loadFallbackStaticCatalog()
-            }
-        }, ContextCompat.getMainExecutor(this))
-    }
-
-    private fun buildRadioChipsAndDiscoverSubfolders(browser: MediaBrowser) {
-        radioCategoryChips.clear()
-        rootFavRadiosId?.let { radioCategoryChips.add(CategoryChip(it, "★ ULUBIONE")) }
-        rootRecentRadiosId?.let { radioCategoryChips.add(CategoryChip(it, "↺ OSTATNIO")) }
-
-        val allId = rootAllRadiosId
-        if (allId == null) {
-            finishInitialChipLoad()
-            return
-        }
-
-        val subFut = browser.getChildren(allId, 0, 60, null)
-        subFut.addListener({
-            try {
-                val children = subFut.get().value.orEmpty()
-                val subFolders = children.filter { it.mediaMetadata.isBrowsable == true }
-                if (subFolders.isNotEmpty()) {
-                    for (folder in subFolders) {
-                        val rawTitle = folder.mediaMetadata.title?.toString()?.trim().orEmpty()
-                        if (rawTitle.isNotEmpty()) {
-                            radioCategoryChips.add(CategoryChip(folder.mediaId, shortenChipTitle(rawTitle)))
-                        }
-                    }
-                } else {
-                    radioCategoryChips.add(CategoryChip(allId, "WSZYSTKIE STACJE"))
-                }
-            } catch (_: Throwable) {
-                radioCategoryChips.add(CategoryChip(allId, "WSZYSTKIE STACJE"))
-            }
-            if (selectedRadioChipId.isEmpty()) {
-                selectedRadioChipId = radioCategoryChips.firstOrNull {
-                    it.label.contains("TOP", ignoreCase = true)
-                }?.id ?: radioCategoryChips.firstOrNull()?.id.orEmpty()
-            }
-            finishInitialChipLoad()
-        }, ContextCompat.getMainExecutor(this))
-    }
-
-    private fun buildPodcastChipsAndDiscoverSubfolders(browser: MediaBrowser) {
-        podcastCategoryChips.clear()
-        val podRoot = rootPodcastsId ?: return
-
-        val podFut = browser.getChildren(podRoot, 0, 30, null)
-        podFut.addListener({
-            try {
-                val podMenus = podFut.get().value.orEmpty()
-                for (m in podMenus) {
-                    val t = m.mediaMetadata.title?.toString()?.lowercase(Locale.ROOT).orEmpty()
-                    when {
-                        t.contains("ulub") -> {
-                            podFavFolderId = m.mediaId
-                            podcastCategoryChips.add(CategoryChip(m.mediaId, "★ ULUBIONE"))
-                        }
-                        t.contains("ostat") || t.contains("wzn") -> {
-                            podRecentFolderId = m.mediaId
-                            podcastCategoryChips.add(CategoryChip(m.mediaId, "↺ WZNÓW ODCINKI"))
-                        }
-                        t.contains("katalog") -> {
-                            podCatalogFolderId = m.mediaId
-                        }
-                    }
-                }
-
-                val catId = podCatalogFolderId
-                if (catId != null) {
-                    val catChildrenFut = browser.getChildren(catId, 0, 40, null)
-                    catChildrenFut.addListener({
-                        try {
-                            val catChildren = catChildrenFut.get().value.orEmpty()
-                            val subFolders = catChildren.filter { it.mediaMetadata.isBrowsable == true }
-                            if (subFolders.isNotEmpty() && catChildren.any {
-                                    val n = it.mediaMetadata.title?.toString().orEmpty()
-                                    n.contains("Top", true) || n.contains("Nauka", true) || n.contains("Historia", true) || n.contains("Geopolityka", true)
-                                }
-                            ) {
-                                for (sf in subFolders) {
-                                    val label = sf.mediaMetadata.title?.toString()?.trim().orEmpty()
-                                    if (label.isNotEmpty()) {
-                                        podcastCategoryChips.add(CategoryChip(sf.mediaId, shortenChipTitle(label)))
-                                    }
-                                }
-                            } else {
-                                podcastCategoryChips.add(CategoryChip(catId, "PEŁNY KATALOG"))
-                            }
-                        } catch (_: Throwable) {
-                            podcastCategoryChips.add(CategoryChip(catId, "PEŁNY KATALOG"))
-                        }
-                        if (selectedPodcastChipId.isEmpty()) {
-                            selectedPodcastChipId = podcastCategoryChips.firstOrNull {
-                                it.label.contains("TOP", ignoreCase = true)
-                            }?.id ?: podcastCategoryChips.firstOrNull()?.id.orEmpty()
-                        }
-                        if (activeSection == PrimarySection.PODCASTS) {
-                            renderCategoryChips()
-                            loadCategoryItems(selectedPodcastChipId)
-                        }
-                    }, ContextCompat.getMainExecutor(this))
-                }
-            } catch (_: Throwable) {
-            }
-        }, ContextCompat.getMainExecutor(this))
-    }
-
-    private fun finishInitialChipLoad() {
-        renderCategoryChips()
-        if (selectedRadioChipId.isNotEmpty()) {
-            loadCategoryItems(selectedRadioChipId)
-        } else {
-            loadFallbackStaticCatalog()
-        }
-    }
-
-    private fun shortenChipTitle(raw: String): String {
-        val cleaned = raw
-            .replace(" — Ranking", "", ignoreCase = true)
-            .replace(" i Alternatywa", "", ignoreCase = true)
-            .replace(" / Złote Hity", "", ignoreCase = true)
-            .replace(" i Klubowe", "", ignoreCase = true)
-            .replace(" i Publicystyka", "", ignoreCase = true)
-            .replace(" i Klasyka", "", ignoreCase = true)
-            .replace("Stacje ", "", ignoreCase = true)
-            .trim()
-        return cleaned.uppercase(Locale.forLanguageTag("pl-PL"))
-    }
-
-    private fun switchPrimarySection(section: PrimarySection) {
-        activeSection = section
-        openedSubFolderId = null
-        openedSubFolderTitle = null
-        backBanner.visibility = View.GONE
-        updateSectionTabVisuals()
-
-        when (section) {
-            PrimarySection.RADIOS -> {
-                sectionTitleLabel.text = "KATALOG RADIA // POLSKA HD"
-                catalogFilterInput.hint = "Filtruj stacje lub wpisz nazwę stacji online..."
-                chipScroll.visibility = View.VISIBLE
-                renderCategoryChips()
-                if (selectedRadioChipId.isNotEmpty()) {
-                    loadCategoryItems(selectedRadioChipId)
-                }
-            }
-            PrimarySection.PODCASTS -> {
-                sectionTitleLabel.text = "KATALOG PODCASTÓW // POLSKA HD"
-                catalogFilterInput.hint = "Filtruj kanały lub szukaj podcastu..."
-                chipScroll.visibility = View.VISIBLE
-                renderCategoryChips()
-                if (selectedPodcastChipId.isNotEmpty()) {
-                    loadCategoryItems(selectedPodcastChipId)
-                }
-            }
-            PrimarySection.GLOBAL_SEARCH -> {
-                sectionTitleLabel.text = "WYSZUKIWARKA GLOBALNA // RADIO + PODCASTY"
-                catalogFilterInput.hint = "Wpisz np. ZET, RMF, Kryminatorium, Górczyk..."
-                chipScroll.visibility = View.GONE
-                val currentQ = catalogFilterInput.text?.toString()?.trim().orEmpty()
-                if (currentQ.length >= 2) {
-                    executeLiveCatalogSearch(currentQ)
-                } else {
-                    catalogFilterInput.requestFocus()
-                    showKeyboard(catalogFilterInput)
-                }
-            }
-        }
-    }
-
-    private fun renderCategoryChips() {
-        chipRowLayout.removeAllViews()
-        val chips = when (activeSection) {
-            PrimarySection.RADIOS -> radioCategoryChips
-            PrimarySection.PODCASTS -> podcastCategoryChips
-            PrimarySection.GLOBAL_SEARCH -> emptyList()
-        }
-        val activeId = if (activeSection == PrimarySection.RADIOS) selectedRadioChipId else selectedPodcastChipId
-
-        for (chip in chips) {
-            val isSelected = chip.id == activeId && openedSubFolderId == null
-            val pill = TextView(this).apply {
-                text = chip.label
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
-                typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
-                setPadding(dp(12), dp(6), dp(12), dp(6))
-                if (isSelected) {
-                    setTextColor(Color.parseColor("#FF9E26"))
-                    background = roundedBg("#1E150B", "#D9790B", dp(14), dp(1))
-                } else {
-                    setTextColor(Color.parseColor("#90A0B0"))
-                    background = roundedBg("#0D131A", "#222F3D", dp(14), dp(1))
-                }
-                setOnClickListener {
-                    openedSubFolderId = null
-                    openedSubFolderTitle = null
-                    backBanner.visibility = View.GONE
-                    if (activeSection == PrimarySection.RADIOS) {
-                        selectedRadioChipId = chip.id
-                    } else if (activeSection == PrimarySection.PODCASTS) {
-                        selectedPodcastChipId = chip.id
-                    }
-                    renderCategoryChips()
-                    loadCategoryItems(chip.id)
-                }
-            }
-            chipRowLayout.addView(pill, LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply { marginEnd = dp(6) })
-        }
-    }
-
-    private fun reloadCurrentView() {
-        val q = catalogFilterInput.text?.toString()?.trim().orEmpty()
-        if (activeSection == PrimarySection.GLOBAL_SEARCH && q.length >= 2) {
-            executeLiveCatalogSearch(q)
-            return
-        }
-        val subId = openedSubFolderId
-        if (subId != null) {
-            loadSubFolderItems(subId, openedSubFolderTitle.orEmpty())
-            return
-        }
-        val chipId = if (activeSection == PrimarySection.RADIOS) selectedRadioChipId else selectedPodcastChipId
-        if (chipId.isNotEmpty()) {
-            loadCategoryItems(chipId)
-        }
-    }
-
-    private fun loadCategoryItems(parentId: String) {
-        val browser = mediaBrowser
-        if (browser == null) {
-            loadFallbackStaticCatalog()
-            return
-        }
-        setLoading(true)
-        val fut = browser.getChildren(parentId, 0, 150, null)
-        fut.addListener({
-            try {
-                val res = fut.get()
-                val items = if (res.resultCode == LibraryResult.RESULT_SUCCESS) {
-                    res.value.orEmpty()
-                } else {
-                    emptyList()
-                }
-                allLoadedItems.clear()
-                allLoadedItems.addAll(items)
-                setLoading(false)
-                val useEpisodeList = (activeSection == PrimarySection.PODCASTS && parentId == podRecentFolderId)
-                applyLocalFilterAndDisplay(forceListMode = useEpisodeList)
-            } catch (_: Throwable) {
-                setLoading(false)
-                applyLocalFilterAndDisplay(forceListMode = false)
-            }
-        }, ContextCompat.getMainExecutor(this))
-    }
-
-    private fun loadSubFolderItems(folderId: String, folderTitle: String) {
-        val browser = mediaBrowser ?: return
-        openedSubFolderId = folderId
-        openedSubFolderTitle = folderTitle
-        backBannerTitle.text = folderTitle
-        backBanner.visibility = View.VISIBLE
-        renderCategoryChips()
-
-        setLoading(true)
-        val fut = browser.getChildren(folderId, 0, 150, null)
-        fut.addListener({
-            try {
-                val res = fut.get()
-                val items = if (res.resultCode == LibraryResult.RESULT_SUCCESS) {
-                    res.value.orEmpty()
-                } else {
-                    emptyList()
-                }
-                allLoadedItems.clear()
-                allLoadedItems.addAll(items)
-                setLoading(false)
-                val mostlyEpisodes = activeSection == PrimarySection.PODCASTS &&
-                    items.any { it.mediaMetadata.isPlayable == true }
-                applyLocalFilterAndDisplay(forceListMode = mostlyEpisodes)
-            } catch (_: Throwable) {
-                setLoading(false)
-            }
-        }, ContextCompat.getMainExecutor(this))
-    }
-
-    private fun closeSubFolderAndRestoreCategory() {
-        openedSubFolderId = null
-        openedSubFolderTitle = null
-        backBanner.visibility = View.GONE
-        renderCategoryChips()
-        val chipId = if (activeSection == PrimarySection.RADIOS) selectedRadioChipId else selectedPodcastChipId
-        if (chipId.isNotEmpty()) {
-            loadCategoryItems(chipId)
-        }
-    }
-
-    private fun onFilterOrSearchQueryChanged(query: String) {
-        searchDebounceRunnable?.let { uiHandler.removeCallbacks(it) }
-        if (query.isEmpty()) {
-            if (activeSection == PrimarySection.GLOBAL_SEARCH) {
-                allLoadedItems.clear()
-                applyLocalFilterAndDisplay(forceListMode = true)
-            } else {
-                applyLocalFilterAndDisplay(forceListMode = openedSubFolderId != null && activeSection == PrimarySection.PODCASTS)
-            }
-            return
-        }
-
-        applyLocalFilterAndDisplay(
-            forceListMode = (activeSection == PrimarySection.GLOBAL_SEARCH) ||
-                (openedSubFolderId != null && activeSection == PrimarySection.PODCASTS)
-        )
-
-        if (query.length >= 2 && (activeSection == PrimarySection.GLOBAL_SEARCH || visibleItems.size < 4)) {
-            val r = Runnable { executeLiveCatalogSearch(query) }
-            searchDebounceRunnable = r
-            uiHandler.postDelayed(r, 420L)
-        }
-    }
-
-    private fun executeLiveCatalogSearch(query: String) {
-        val browser = mediaBrowser ?: return
-        setLoading(true)
-        val searchFut = browser.search(query, null)
-        searchFut.addListener({
-            fetchSearchResultsFromBrowser(browser, query)
-        }, ContextCompat.getMainExecutor(this))
-    }
-
-    private fun fetchSearchResultsFromBrowser(browser: MediaBrowser, query: String) {
-        val resFut = browser.getSearchResult(query, 0, 80, null)
-        resFut.addListener({
-            try {
-                val res = resFut.get()
-                val items = res.value.orEmpty()
-                if (items.isNotEmpty()) {
-                    allLoadedItems.clear()
-                    allLoadedItems.addAll(items)
-                }
-                setLoading(false)
-                applyLocalFilterAndDisplay(
-                    forceListMode = activeSection == PrimarySection.GLOBAL_SEARCH,
-                    skipQueryFilter = true
-                )
-            } catch (_: Throwable) {
-                setLoading(false)
-            }
-        }, ContextCompat.getMainExecutor(this))
-    }
-
-    private fun applyLocalFilterAndDisplay(
-        forceListMode: Boolean,
-        skipQueryFilter: Boolean = false
+    private fun renderCategoryPills(
+        categories: List<CatalogCategoryDef>,
+        selectedId: String,
+        onSelect: (String) -> Unit
     ) {
-        val q = catalogFilterInput.text?.toString()?.trim()?.lowercase(Locale.forLanguageTag("pl-PL")).orEmpty()
-        visibleItems.clear()
-
-        if (q.isEmpty() || skipQueryFilter) {
-            visibleItems.addAll(allLoadedItems)
-        } else {
-            for (item in allLoadedItems) {
-                val t = item.mediaMetadata.title?.toString()?.lowercase(Locale.forLanguageTag("pl-PL")).orEmpty()
-                val sub = (item.mediaMetadata.subtitle ?: item.mediaMetadata.artist)?.toString()
-                    ?.lowercase(Locale.forLanguageTag("pl-PL")).orEmpty()
-                if (t.contains(q) || sub.contains(q)) {
-                    visibleItems.add(item)
+        categoryRow.removeAllViews()
+        for (cat in categories) {
+            val active = cat.id == selectedId
+            val pill = TextView(this).apply {
+                text = cat.title
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+                typeface = Typeface.create(Typeface.SANS_SERIF, if (active) Typeface.BOLD else Typeface.NORMAL)
+                setTextColor(if (active) Color.parseColor("#080C10") else Color.parseColor("#E2E8F0"))
+                background = if (active) {
+                    roundedShape("#FF8C00", dp(18), null, 0)
+                } else {
+                    roundedShape("#141D26", dp(18), "#263544", dp(1))
+                }
+                setPadding(dp(15), dp(7), dp(15), dp(7))
+                setOnClickListener {
+                    renderCategoryPills(categories, cat.id, onSelect)
+                    onSelect(cat.id)
                 }
             }
-        }
-
-        sectionCountLabel.text = if (visibleItems.isNotEmpty()) "${visibleItems.size} POZ." else ""
-
-        if (visibleItems.isEmpty()) {
-            stationGridView.visibility = View.GONE
-            episodeListView.visibility = View.GONE
-            emptyStateText.visibility = if (loadingSpinner.visibility == View.VISIBLE) View.GONE else View.VISIBLE
-        } else {
-            emptyStateText.visibility = View.GONE
-            if (forceListMode) {
-                stationGridView.visibility = View.GONE
-                episodeListView.visibility = View.VISIBLE
-                listAdapter.notifyDataSetChanged()
-            } else {
-                episodeListView.visibility = View.GONE
-                stationGridView.visibility = View.VISIBLE
-                gridAdapter.notifyDataSetChanged()
-            }
-        }
-    }
-
-    private fun loadFallbackStaticCatalog() {
-        setLoading(false)
-        allLoadedItems.clear()
-        for (r in Catalog.radios) {
-            val md = MediaMetadata.Builder()
-                .setTitle(r.name)
-                .setSubtitle(r.subtitle)
-                .setIsPlayable(true)
-                .setIsBrowsable(false)
-                .build()
-            allLoadedItems.add(
-                MediaItem.Builder()
-                    .setMediaId("radio:${r.code}")
-                    .setMediaMetadata(md)
-                    .build()
+            categoryRow.addView(
+                pill,
+                LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    rightMargin = dp(8)
+                }
             )
         }
-        applyLocalFilterAndDisplay(forceListMode = false)
     }
 
-    private fun handleCatalogItemClicked(item: MediaItem) {
-        val md = item.mediaMetadata
-        if (md.isBrowsable == true && md.isPlayable != true) {
-            loadSubFolderItems(item.mediaId, md.title?.toString() ?: "Katalog")
+    // ========================================================================
+    // WIDOKI RADIA (SIATKA KAFELKÓW Z LOGOTYPAMI HD — JAK NA ZRZUCIE WZORCOWYM)
+    // ========================================================================
+
+    private fun loadRadioCategory(catId: String) {
+        val gen = ++loadGeneration
+        loadingSpinner.visibility = View.VISIBLE
+        contentListContainer.removeAllViews()
+
+        bgExecutor.execute {
+            val stations = OnlineCatalogRepository.getRadiosForCategory(this, catId)
+            uiHandler.post {
+                if (gen != loadGeneration || activeTab != MainTab.RADIO) return@post
+                loadingSpinner.visibility = View.GONE
+                renderRadioGrid(stations)
+                contentScroll.scrollTo(0, 0)
+            }
+        }
+    }
+
+    private fun renderRadioGrid(stations: List<OnlineRadioStation>) {
+        contentListContainer.removeAllViews()
+        if (stations.isEmpty()) {
+            contentListContainer.addView(makeEmptyStateLabel("Brak stacji w tej zakładce."))
             return
         }
 
-        val browser = mediaBrowser ?: return
-        currentPlayingMediaId = item.mediaId
-        joiStateBadge.text = "PLAY"
-        joiMessageText.text = "Uruchamiam: ${md.title ?: item.mediaId}"
-
-        val playItem = MediaItem.Builder()
-            .setMediaId(item.mediaId)
-            .setMediaMetadata(md)
-            .build()
-
-        browser.setMediaItem(playItem)
-        browser.prepare()
-        browser.play()
-        updateBottomDeckUi()
-        gridAdapter.notifyDataSetChanged()
-        listAdapter.notifyDataSetChanged()
-    }
-
-    private fun togglePlayback() {
-        val browser = mediaBrowser ?: return
-        if (browser.isPlaying) {
-            browser.pause()
-        } else {
-            if (browser.currentMediaItem == null && visibleItems.isNotEmpty()) {
-                val firstPlayable = visibleItems.firstOrNull { it.mediaMetadata.isPlayable == true }
-                if (firstPlayable != null) {
-                    handleCatalogItemClicked(firstPlayable)
-                    return
-                }
+        var idx = 0
+        while (idx < stations.size) {
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
             }
-            browser.play()
+            val leftStation = stations.get(idx)
+            row.addView(
+                buildCompactRadioTile(leftStation),
+                LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                    rightMargin = dp(5)
+                    bottomMargin = dp(10)
+                }
+            )
+            val rightStation = stations.getOrNull(idx + 1)
+            if (rightStation != null) {
+                row.addView(
+                    buildCompactRadioTile(rightStation),
+                    LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                        leftMargin = dp(5)
+                        bottomMargin = dp(10)
+                    }
+                )
+            } else {
+                row.addView(
+                    View(this),
+                    LinearLayout.LayoutParams(0, 1, 1f).apply { leftMargin = dp(5) }
+                )
+            }
+            contentListContainer.addView(row)
+            idx += 2
         }
     }
 
-    private fun toggleFavoriteOnActiveSession() {
-        val browser = mediaBrowser ?: return
-        val cmd = SessionCommand("ACTION_TOGGLE_FAVORITE", Bundle.EMPTY)
-        val fut = browser.sendCustomCommand(cmd, Bundle.EMPTY)
-        fut.addListener({
-            joiMessageText.text = "Zaktualizowano listę ★ Ulubione."
-            val activeChip = if (activeSection == PrimarySection.RADIOS) selectedRadioChipId else selectedPodcastChipId
-            if (activeChip == rootFavRadiosId || activeChip == podFavFolderId) {
-                reloadCurrentView()
+    private fun buildCompactRadioTile(station: OnlineRadioStation): LinearLayout {
+        val isActive = !RadioCommander.isPodcastMode &&
+            RadioCommander.currentTitle.equals(station.name, ignoreCase = true)
+
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = roundedShape(
+                fillHex = "#111821",
+                radiusPx = dp(12),
+                strokeHex = if (isActive) "#FF8C00" else "#202D3A",
+                strokePx = dp(1)
+            )
+            setPadding(dp(8), dp(8), dp(10), dp(8))
+            setOnClickListener {
+                RadioCommander.playOnlineStation(this@MainActivity, station)
             }
-        }, ContextCompat.getMainExecutor(this))
+            setOnLongClickListener {
+                val fav = FavoritesAndRecentsStore.toggleFavoriteRadio(this@MainActivity, station)
+                val msg = if (fav) "Dodano do Ulubionych: ${station.name}" else "Usunięto z Ulubionych: ${station.name}"
+                Toast.makeText(this@MainActivity, msg, Toast.LENGTH_SHORT).show()
+                if (selectedRadioCat == "fav" && activeTab == MainTab.RADIO) {
+                    loadRadioCategory("fav")
+                }
+                true
+            }
+        }
+
+        val logoImg = ImageView(this).apply {
+            scaleType = ImageView.ScaleType.CENTER_CROP
+        }
+        HdCoverLoader.loadInto(
+            imageView = logoImg,
+            imageUrl = station.faviconUrl,
+            fallbackTitle = station.name,
+            isPodcast = false,
+            targetPx = dp(52)
+        )
+        card.addView(logoImg, LinearLayout.LayoutParams(dp(48), dp(48)).apply {
+            rightMargin = dp(10)
+        })
+
+        val textWrap = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+        val nameTv = TextView(this).apply {
+            text = station.name
+            setTextColor(Color.WHITE)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
+            typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
+            maxLines = 2
+            ellipsize = TextUtils.TruncateAt.END
+        }
+        val subTv = TextView(this).apply {
+            text = station.genreLabel.ifBlank { station.subtitle }
+            setTextColor(Color.parseColor("#8A9BA8"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
+            setSingleLine(true)
+            ellipsize = TextUtils.TruncateAt.END
+        }
+        textWrap.addView(nameTv)
+        textWrap.addView(subTv)
+        card.addView(textWrap, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+
+        return card
     }
 
-    private fun updateBottomDeckUi() {
-        val browser = mediaBrowser
-        val md = browser?.mediaMetadata
-        val item = browser?.currentMediaItem
+    // ========================================================================
+    // WIDOKI PODCASTÓW (KATALOG HD + KANAŁ Z OPISAMI ODCINKÓW JAK NA ZRZUCIE 2)
+    // ========================================================================
 
-        val title = md?.title?.toString()?.takeIf { it.isNotBlank() }
-            ?: item?.mediaMetadata?.title?.toString()?.takeIf { it.isNotBlank() }
-            ?: "Wybierz stację lub podcast"
+    private fun loadPodcastCategory(catId: String) {
+        val gen = ++loadGeneration
+        loadingSpinner.visibility = View.VISIBLE
+        contentListContainer.removeAllViews()
 
-        val subtitle = (md?.subtitle ?: md?.artist ?: md?.station)?.toString()?.takeIf { it.isNotBlank() }
-            ?: if (isPlayerPlaying) "NA ŻYWO // ODTWARZANIE" else "GOTOWY // SPINNER K-2049"
+        if (catId == "recent") {
+            val recent = PodcastHistoryStore.getRecentList(this, 30)
+            loadingSpinner.visibility = View.GONE
+            renderRecentEpisodesDirect(recent)
+            contentScroll.scrollTo(0, 0)
+            return
+        }
 
-        nowPlayingTitle.text = title
-        nowPlayingSub.text = subtitle
-        playPauseBtn.text = if (isPlayerPlaying) "❚❚ PAUZA" else "► PLAY"
+        bgExecutor.execute {
+            val shows = OnlineCatalogRepository.getPodcastsForCategory(this, catId)
+            uiHandler.post {
+                if (gen != loadGeneration || activeTab != MainTab.PODCASTS || openedPodcastShow != null) return@post
+                loadingSpinner.visibility = View.GONE
+                renderPodcastShowGrid(shows)
+                contentScroll.scrollTo(0, 0)
+            }
+        }
+    }
 
-        val mediaId = item?.mediaId.orEmpty()
-        val isPodcastTrack = mediaId.contains("pod", ignoreCase = true) ||
-            (browser != null && browser.duration > 60_000L && !browser.isCurrentMediaItemLive)
+    private fun renderPodcastShowGrid(shows: List<OnlinePodcastShow>) {
+        contentListContainer.removeAllViews()
+        if (shows.isEmpty()) {
+            contentListContainer.addView(makeEmptyStateLabel("Brak podcastów w tej zakładce."))
+            return
+        }
 
-        skipBackBtn.visibility = if (isPodcastTrack) View.VISIBLE else View.GONE
-        skipFwdBtn.visibility = if (isPodcastTrack) View.VISIBLE else View.GONE
+        var idx = 0
+        while (idx < shows.size) {
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+            }
+            val leftShow = shows.get(idx)
+            row.addView(
+                buildPodcastShowCard(leftShow),
+                LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                    rightMargin = dp(6)
+                    bottomMargin = dp(12)
+                }
+            )
+            val rightShow = shows.getOrNull(idx + 1)
+            if (rightShow != null) {
+                row.addView(
+                    buildPodcastShowCard(rightShow),
+                    LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                        leftMargin = dp(6)
+                        bottomMargin = dp(12)
+                    }
+                )
+            } else {
+                row.addView(
+                    View(this),
+                    LinearLayout.LayoutParams(0, 1, 1f).apply { leftMargin = dp(6) }
+                )
+            }
+            contentListContainer.addView(row)
+            idx += 2
+        }
+    }
 
-        HdArtworkEngine.bindArtwork(
-            imageView = nowPlayingLogo,
-            mediaId = mediaId.ifEmpty { "now:$title" },
-            title = title,
-            subtitle = subtitle,
-            artworkUri = md?.artworkUri ?: item?.mediaMetadata?.artworkUri,
-            isPodcast = isPodcastTrack,
-            targetPx = dp(40)
+    private fun buildPodcastShowCard(show: OnlinePodcastShow): LinearLayout {
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = roundedShape("#111821", dp(14), "#202D3A", dp(1))
+            setPadding(dp(10), dp(10), dp(10), dp(12))
+            setOnClickListener { openPodcastChannelDetail(show) }
+        }
+
+        val cover = ImageView(this).apply {
+            scaleType = ImageView.ScaleType.CENTER_CROP
+            adjustViewBounds = true
+        }
+        val artSide = (resources.displayMetrics.widthPixels / 2) - dp(34)
+        HdCoverLoader.loadInto(
+            imageView = cover,
+            imageUrl = show.artworkUrlHd,
+            fallbackTitle = show.name,
+            isPodcast = true,
+            targetPx = max(artSide, dp(140))
+        )
+        card.addView(cover, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, artSide))
+
+        val titleTv = TextView(this).apply {
+            text = show.name
+            setTextColor(Color.WHITE)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
+            typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
+            maxLines = 2
+            ellipsize = TextUtils.TruncateAt.END
+            setPadding(0, dp(8), 0, dp(2))
+        }
+        val authorTv = TextView(this).apply {
+            text = show.primaryGenre.ifBlank { show.artist }
+            setTextColor(Color.parseColor("#8A9BA8"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            setSingleLine(true)
+            ellipsize = TextUtils.TruncateAt.END
+        }
+        card.addView(titleTv)
+        card.addView(authorTv)
+        return card
+    }
+
+    private fun openPodcastChannelDetail(show: OnlinePodcastShow) {
+        openedPodcastShow = show
+        val gen = ++loadGeneration
+        contentListContainer.removeAllViews()
+        contentListContainer.addView(buildChannelDetailHeader(show))
+        loadingSpinner.visibility = View.VISIBLE
+        contentScroll.scrollTo(0, 0)
+
+        bgExecutor.execute {
+            val episodes = RadioCommander.fetchPodcastEpisodesByFeed(
+                podcastName = show.name,
+                rssUrls = if (show.feedUrl.isNotBlank()) listOf(show.feedUrl) else emptyList(),
+                itunesQuery = show.name,
+                fallbackArtworkUrl = show.artworkUrlHd
+            )
+            uiHandler.post {
+                if (gen != loadGeneration || openedPodcastShow?.id != show.id) return@post
+                loadingSpinner.visibility = View.GONE
+                openedShowEpisodes = episodes
+                if (episodes.isEmpty()) {
+                    contentListContainer.addView(makeEmptyStateLabel("Nie udało się pobrać listy odcinków RSS."))
+                } else {
+                    val countHeader = TextView(this).apply {
+                        text = "Wszystkie odcinki • Od najnowszych (${episodes.size})"
+                        setTextColor(Color.WHITE)
+                        setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+                        typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
+                        setPadding(dp(4), dp(12), dp(4), dp(8))
+                    }
+                    contentListContainer.addView(countHeader)
+                    for (ep in episodes) {
+                        contentListContainer.addView(buildRichEpisodeCard(ep, show))
+                    }
+                }
+            }
+        }
+    }
+
+    private fun buildChannelDetailHeader(show: OnlinePodcastShow): LinearLayout {
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = roundedShape("#101720", dp(16), "#233240", dp(1))
+            setPadding(dp(14), dp(12), dp(14), dp(14))
+        }
+
+        // Pasek powrotu
+        val topRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, 0, 0, dp(10))
+        }
+        val backBtn = TextView(this).apply {
+            text = "← Wróć"
+            setTextColor(Color.parseColor("#FF8C00"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
+            typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
+            setPadding(dp(4), dp(4), dp(14), dp(4))
+            setOnClickListener {
+                openedPodcastShow = null
+                loadPodcastCategory(selectedPodcastCat)
+            }
+        }
+        topRow.addView(backBtn)
+
+        val spacer = View(this)
+        topRow.addView(spacer, LinearLayout.LayoutParams(0, 1, 1f))
+
+        val followBtn = TextView(this).apply {
+            val updateFollowLabel = { isFav: Boolean ->
+                text = if (isFav) "★ Obserwujesz" else "Obserwuj"
+                setTextColor(if (isFav) Color.parseColor("#080C10") else Color.WHITE)
+                background = if (isFav) {
+                    roundedShape("#FF8C00", dp(18), null, 0)
+                } else {
+                    roundedShape("#18222E", dp(18), "#475569", dp(1))
+                }
+            }
+            updateFollowLabel(FavoritesAndRecentsStore.isFavoritePodcast(this@MainActivity, show.name))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
+            setPadding(dp(16), dp(7), dp(16), dp(7))
+            setOnClickListener {
+                val nowFav = FavoritesAndRecentsStore.toggleFavoritePodcast(this@MainActivity, show)
+                updateFollowLabel(nowFav)
+            }
+        }
+        topRow.addView(followBtn)
+        box.addView(topRow)
+
+        // Okładka HD kanału + nazwa i autor
+        val infoRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val cover = ImageView(this).apply {
+            scaleType = ImageView.ScaleType.CENTER_CROP
+        }
+        HdCoverLoader.loadInto(cover, show.artworkUrlHd, show.name, isPodcast = true, targetPx = dp(84))
+        infoRow.addView(cover, LinearLayout.LayoutParams(dp(78), dp(78)).apply { rightMargin = dp(14) })
+
+        val metaCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+        val titleTv = TextView(this).apply {
+            text = show.name
+            setTextColor(Color.WHITE)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 17f)
+            typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
+            maxLines = 2
+            ellipsize = TextUtils.TruncateAt.END
+        }
+        val artistTv = TextView(this).apply {
+            text = show.artist
+            setTextColor(Color.parseColor("#94A3B8"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            setPadding(0, dp(3), 0, 0)
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+        }
+        metaCol.addView(titleTv)
+        metaCol.addView(artistTv)
+        infoRow.addView(metaCol, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        box.addView(infoRow)
+
+        return box
+    }
+
+    // Karta odcinka wzorowana 1:1 na przesłanym zrzucie (miniatura + tytuł + krótki opis + czas + okrągły Play)
+    private fun buildRichEpisodeCard(ep: EpisodeItem, show: OnlinePodcastShow?): LinearLayout {
+        val isCurrentEp = RadioCommander.isPodcastMode && RadioCommander.currentEpisode?.audioUrl == ep.audioUrl
+        val saved = PodcastHistoryStore.getProgressForUrl(this, ep.audioUrl)
+
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = roundedShape(
+                fillHex = "#0F161E",
+                radiusPx = dp(14),
+                strokeHex = if (isCurrentEp) "#FF8C00" else "#1D2A36",
+                strokePx = dp(1)
+            )
+            setPadding(dp(12), dp(12), dp(12), dp(12))
+            val lp = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+            lp.bottomMargin = dp(10)
+            layoutParams = lp
+            setOnClickListener {
+                RadioCommander.playPodcastEpisode(this@MainActivity, null, ep, podcastShow = show)
+                openFullPlayer()
+            }
+        }
+
+        // Wiersz górny: Miniatura HD odcinka + Tytuł odcinka
+        val topRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val thumb = ImageView(this).apply {
+            scaleType = ImageView.ScaleType.CENTER_CROP
+        }
+        val bestArt = ep.imageUrl.ifBlank { show?.artworkUrlHd.orEmpty() }
+        HdCoverLoader.loadInto(thumb, bestArt, ep.podcastName, isPodcast = true, targetPx = dp(68))
+        topRow.addView(thumb, LinearLayout.LayoutParams(dp(64), dp(64)).apply { rightMargin = dp(12) })
+
+        val titleTv = TextView(this).apply {
+            text = ep.title
+            setTextColor(if (isCurrentEp) Color.parseColor("#FF8C00") else Color.WHITE)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+            typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
+            maxLines = 2
+            ellipsize = TextUtils.TruncateAt.END
+        }
+        topRow.addView(titleTv, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        card.addView(topRow)
+
+        // Środek: Krótki opis odcinka (2–3 czytelne linie)
+        val snippet = ep.shortDescription.ifBlank { ep.description }
+        if (snippet.isNotBlank()) {
+            val descTv = TextView(this).apply {
+                text = snippet
+                setTextColor(Color.parseColor("#9FB0C0"))
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+                maxLines = 2
+                ellipsize = TextUtils.TruncateAt.END
+                setLineSpacing(0f, 1.2f)
+                setPadding(0, dp(8), 0, dp(4))
+            }
+            card.addView(descTv)
+        }
+
+        // Dolny wiersz: Data • Czas trwania (+ postęp wznowienia) | Okrągły przycisk Play
+        val bottomRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(6), 0, 0)
+        }
+
+        val metaText = buildString {
+            if (ep.pubDate.isNotBlank()) append(ep.pubDate)
+            if (ep.durationLabel.isNotBlank()) {
+                if (isNotEmpty()) append(" • ")
+                append(ep.durationLabel)
+            }
+            if (saved != null && saved.positionMs > 5_000L) {
+                if (isNotEmpty()) append(" • ")
+                append("Wznów od ")
+                append(formatDurationPolish(saved.positionMs / 1000L))
+            }
+        }
+        val metaTv = TextView(this).apply {
+            text = metaText.ifBlank { ep.podcastName }
+            setTextColor(if (saved != null && saved.positionMs > 5_000L) Color.parseColor("#4DD0E1") else Color.parseColor("#CBD5E1"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+        }
+        bottomRow.addView(metaTv, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+
+        val playBtn = PlayPauseCircleView(this, filledWhite = true).apply {
+            setPlayingState(isCurrentEp && RadioCommander.isPlaying)
+            setOnClickListener {
+                if (isCurrentEp) {
+                    RadioCommander.togglePlayPause(this@MainActivity)
+                } else {
+                    RadioCommander.playPodcastEpisode(this@MainActivity, null, ep, podcastShow = show)
+                }
+            }
+        }
+        bottomRow.addView(playBtn, LinearLayout.LayoutParams(dp(36), dp(36)).apply {
+            leftMargin = dp(10)
+        })
+        card.addView(bottomRow)
+
+        // Cienki pasek postępu pod odcinkiem, jeśli był już słuchany
+        if (saved != null && saved.durationMs > 0L && saved.positionMs > 5_000L) {
+            val frac = (saved.positionMs.toFloat() / saved.durationMs.toFloat()).coerceIn(0.02f, 1f)
+            val bar = CrtMiniProgressView(this).apply {
+                setProgressFraction(frac, isLiveRadio = false)
+            }
+            card.addView(
+                bar,
+                LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(3)).apply {
+                    topMargin = dp(8)
+                }
+            )
+        }
+
+        return card
+    }
+
+    private fun renderRecentEpisodesDirect(recent: List<SavedProgress>) {
+        contentListContainer.removeAllViews()
+        if (recent.isEmpty()) {
+            contentListContainer.addView(makeEmptyStateLabel("Brak ostatnio słuchanych odcinków."))
+            return
+        }
+        for (prog in recent) {
+            val ep = EpisodeItem(
+                title = prog.episodeTitle,
+                audioUrl = prog.audioUrl,
+                pubDate = prog.pubDate,
+                pubEpochMs = prog.updatedAtMs,
+                podcastName = prog.podcastName,
+                description = prog.description,
+                shortDescription = prog.description,
+                durationSec = prog.durationMs / 1000L,
+                durationLabel = formatDurationPolish(prog.durationMs / 1000L),
+                imageUrl = prog.imageUrl
+            )
+            contentListContainer.addView(buildRichEpisodeCard(ep, null))
+        }
+    }
+
+    // ========================================================================
+    // WYSZUKIWARKA GLOBALNA (STACJE RADIOWE + PODCASTY)
+    // ========================================================================
+
+    private fun renderSearchWelcomeHint() {
+        contentListContainer.removeAllViews()
+        contentListContainer.addView(
+            makeEmptyStateLabel("Wpisz nazwę stacji radiowej, podcastu, temat lub miasto i naciśnij SZUKAJ.")
         )
     }
 
-    private fun setLoading(loading: Boolean) {
-        loadingSpinner.visibility = if (loading) View.VISIBLE else View.GONE
-        if (loading) {
-            emptyStateText.visibility = View.GONE
+    private fun performCatalogSearch(rawQuery: String) {
+        val q = rawQuery.trim()
+        if (q.isBlank()) return
+        val gen = ++loadGeneration
+        loadingSpinner.visibility = View.VISIBLE
+        contentListContainer.removeAllViews()
+
+        bgExecutor.execute {
+            val radios = OnlineCatalogRepository.searchRadiosOnline(q, limit = 16)
+            val podcasts = OnlineCatalogRepository.searchPodcastsOnline(q, limit = 16)
+            uiHandler.post {
+                if (gen != loadGeneration || activeTab != MainTab.SEARCH) return@post
+                loadingSpinner.visibility = View.GONE
+                contentListContainer.removeAllViews()
+
+                if (radios.isEmpty() && podcasts.isEmpty()) {
+                    contentListContainer.addView(makeEmptyStateLabel("Brak wyników dla: „$q”"))
+                    return@post
+                }
+
+                if (podcasts.isNotEmpty()) {
+                    contentListContainer.addView(makeSectionHeader("PODCASTY (${podcasts.size})"))
+                    var pIdx = 0
+                    while (pIdx < podcasts.size) {
+                        val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+                        val left = podcasts.get(pIdx)
+                        row.addView(
+                            buildPodcastShowCard(left),
+                            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                                rightMargin = dp(6)
+                                bottomMargin = dp(10)
+                            }
+                        )
+                        val right = podcasts.getOrNull(pIdx + 1)
+                        if (right != null) {
+                            row.addView(
+                                buildPodcastShowCard(right),
+                                LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                                    leftMargin = dp(6)
+                                    bottomMargin = dp(10)
+                                }
+                            )
+                        } else {
+                            row.addView(View(this), LinearLayout.LayoutParams(0, 1, 1f).apply { leftMargin = dp(6) })
+                        }
+                        contentListContainer.addView(row)
+                        pIdx += 2
+                    }
+                }
+
+                if (radios.isNotEmpty()) {
+                    contentListContainer.addView(makeSectionHeader("STACJE RADIOWE (${radios.size})"))
+                    var rIdx = 0
+                    while (rIdx < radios.size) {
+                        val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+                        val left = radios.get(rIdx)
+                        row.addView(
+                            buildCompactRadioTile(left),
+                            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                                rightMargin = dp(5)
+                                bottomMargin = dp(10)
+                            }
+                        )
+                        val right = radios.getOrNull(rIdx + 1)
+                        if (right != null) {
+                            row.addView(
+                                buildCompactRadioTile(right),
+                                LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                                    leftMargin = dp(5)
+                                    bottomMargin = dp(10)
+                                }
+                            )
+                        } else {
+                            row.addView(View(this), LinearLayout.LayoutParams(0, 1, 1f).apply { leftMargin = dp(5) })
+                        }
+                        contentListContainer.addView(row)
+                        rIdx += 2
+                    }
+                }
+                contentScroll.scrollTo(0, 0)
+            }
         }
     }
 
-    // =========================================================================
-    // INTEGRACJA Z JOI (MÓW / TEKST / WYCISZENIE / TRYB NOIR) + GŁOŚNOŚĆ GAIN
-    // =========================================================================
+    // ========================================================================
+    // AKTUALIZACJA STANU MINI-PLAYERA, OSI CZASU I PEŁNEGO EKRANU
+    // ========================================================================
 
-    private fun triggerJoiMicSession() {
+    private fun openFullPlayer() {
+        isFullPlayerVisible = true
+        fullPlayerOverlay.visibility = View.VISIBLE
+        refreshMiniAndFullPlayerState()
+    }
+
+    private fun closeFullPlayer() {
+        isFullPlayerVisible = false
+        fullPlayerOverlay.visibility = View.GONE
+    }
+
+    private fun refreshMiniAndFullPlayerState() {
+        val playing = RadioCommander.isPlaying
+        val podMode = RadioCommander.isPodcastMode
+        val title = RadioCommander.currentTitle
+        val subtitle = RadioCommander.currentSubtitle
+        val liveTrack = RadioCommander.currentLiveStreamTitle
+        val p = RadioCommander.player
+
+        miniPlayBtn.setPlayingState(playing)
+        fullPlayCircle.setPlayingState(playing)
+        miniTitleView.text = title
+
+        val fav = RadioCommander.isCurrentFavorite(this)
+        updateFavoriteStarIcons(fav)
+
+        // Obliczanie pozycji i czasu na osi czasu (dla Podcastów i dla Radia na żywo)
+        var progressFraction = 0f
+        if (podMode) {
+            val posMs = p?.currentPosition?.coerceAtLeast(0L) ?: 0L
+            val durMs = getEffectivePodcastDurationMs(p?.duration ?: 0L)
+            progressFraction = if (durMs > 0L) (posMs.toFloat() / durMs.toFloat()).coerceIn(0f, 1f) else 0f
+
+            val timePart = if (durMs > 0L) {
+                "${formatClockTime(posMs)} / ${formatClockTime(durMs)}"
+            } else {
+                formatClockTime(posMs)
+            }
+            miniSubtitleView.text = "$subtitle • $timePart"
+            miniTimelineBar.setProgressFraction(progressFraction, isLiveRadio = false)
+
+            if (isFullPlayerVisible) {
+                fullHeaderType.text = "ODTWARZANIE Z PODCASTU"
+                fullHeaderChannel.text = subtitle
+                fullTitleView.text = title
+                fullSubView.text = subtitle
+
+                if (!userScrubbingTimeline) {
+                    fullSeekBar.progress = (progressFraction * 1000f).toInt().coerceIn(0, 1000)
+                    fullTimeLeft.text = formatClockTime(posMs)
+                }
+                fullTimeCenter.text = RadioCommander.currentEpisode?.pubDate.orEmpty()
+                fullTimeRight.text = if (durMs > 0L) formatClockTime(durMs) else "--:--"
+
+                val spd = RadioCommander.getPlaybackSpeed()
+                fullSpeedOrLiveBtn.text = String.format(Locale.US, "%.2fx", spd).replace(".00x", "x").replace("0x", "x")
+                fullPrevBtn.text = "↺ 15"
+                fullNextBtn.text = "30 ↻"
+
+                fullDescHeader.text = "OPIS ODCINKA"
+                val ep = RadioCommander.currentEpisode
+                fullDescMeta.text = buildString {
+                    if (!ep?.pubDate.isNullOrBlank()) append(ep?.pubDate)
+                    if (!ep?.durationLabel.isNullOrBlank()) {
+                        if (isNotEmpty()) append(" • ")
+                        append(ep?.durationLabel)
+                    }
+                }
+                val bodyTxt = RadioCommander.currentDescription.ifBlank {
+                    "Brak dodatkowego opisu w kanale RSS dla tego odcinka."
+                }
+                if (fullDescBody.text.toString() != bodyTxt) {
+                    fullDescBody.text = bodyTxt
+                }
+            }
+        } else {
+            val sessionElapsedSec = if (RadioCommander.radioSessionStartedAtMs > 0L) {
+                max(0L, (System.currentTimeMillis() - RadioCommander.radioSessionStartedAtMs) / 1000L)
+            } else 0L
+            val liveSubtitle = if (liveTrack.isNotBlank()) {
+                "♪ $liveTrack"
+            } else {
+                "$subtitle • NA ŻYWO"
+            }
+            miniSubtitleView.text = liveSubtitle
+            miniTimelineBar.setProgressFraction(if (playing) 1f else 0.25f, isLiveRadio = true)
+
+            if (isFullPlayerVisible) {
+                fullHeaderType.text = "TRANSMISJA NA ŻYWO"
+                fullHeaderChannel.text = RadioCommander.currentRadioGenre.ifBlank { "Radio Internetowe" }
+                fullTitleView.text = title
+                fullSubView.text = if (liveTrack.isNotBlank()) "Teraz grane: $liveTrack" else subtitle
+
+                val posMs = p?.currentPosition?.coerceAtLeast(0L) ?: 0L
+                val bufMs = p?.bufferedPosition?.coerceAtLeast(posMs) ?: posMs
+                if (!userScrubbingTimeline) {
+                    val liveRatio = if (bufMs > 2000L) (posMs.toFloat() / bufMs.toFloat()).coerceIn(0f, 1f) else 1f
+                    fullSeekBar.progress = (liveRatio * 1000f).toInt()
+                }
+                fullTimeLeft.text = formatClockTime(sessionElapsedSec * 1000L)
+                fullTimeCenter.text = "${RadioCommander.currentStreamBitrateKbps} kbps"
+                fullTimeRight.text = "● NA ŻYWO"
+
+                fullSpeedOrLiveBtn.text = "● LIVE"
+                fullPrevBtn.text = "⏮ Stacja"
+                fullNextBtn.text = "Stacja ⏭"
+
+                fullDescHeader.text = "NA ANTENIE // O STACJI"
+                fullDescMeta.text = "${RadioCommander.currentRadioGenre} • Strumień ${RadioCommander.currentStreamBitrateKbps} kbps"
+
+                val recentTracks = RadioCommander.getRecentRadioTracks()
+                val radioBody = buildString {
+                    if (liveTrack.isNotBlank()) {
+                        append("Teraz na antenie:\n")
+                        append(liveTrack)
+                        append("\n\n")
+                    }
+                    if (recentTracks.size > 1) {
+                        append("Ostatnio grane utwory:\n")
+                        for (t in recentTracks.drop(1)) {
+                            append("• ")
+                            append(t)
+                            append("\n")
+                        }
+                        append("\n")
+                    }
+                    append(RadioCommander.currentDescription)
+                }.trim()
+                if (fullDescBody.text.toString() != radioBody) {
+                    fullDescBody.text = radioBody
+                }
+            }
+        }
+
+        // Wyłącznik czasowy
+        val sleepRem = RadioCommander.getSleepTimerRemainingSec()
+        if (isFullPlayerVisible) {
+            fullSleepBtn.text = if (sleepRem > 0L) {
+                "⏱ ${(sleepRem / 60L) + 1L}m"
+            } else {
+                "⏱ Sen"
+            }
+        }
+
+        // Odświeżenie okładki HD tylko przy zmianie audycji
+        val artKey = "$podMode|$title|${RadioCommander.currentArtworkUrl}"
+        if (artKey != lastRenderedArtworkKey) {
+            lastRenderedArtworkKey = artKey
+            HdCoverLoader.loadInto(
+                imageView = miniCoverView,
+                imageUrl = RadioCommander.currentArtworkUrl,
+                fallbackTitle = if (podMode) subtitle else title,
+                isPodcast = podMode,
+                targetPx = dp(56)
+            )
+            HdCoverLoader.loadInto(
+                imageView = fullCoverView,
+                imageUrl = RadioCommander.currentArtworkUrl,
+                fallbackTitle = if (podMode) subtitle else title,
+                isPodcast = podMode,
+                targetPx = dp(300)
+            )
+        }
+    }
+
+    private fun updateFavoriteStarIcons(isFav: Boolean) {
+        miniFavBtn.text = if (isFav) "★" else "☆"
+        miniFavBtn.setTextColor(if (isFav) Color.parseColor("#FF8C00") else Color.parseColor("#94A3B8"))
+        if (::fullFavBtn.isInitialized) {
+            fullFavBtn.text = if (isFav) "★" else "+"
+            fullFavBtn.setTextColor(if (isFav) Color.parseColor("#FF8C00") else Color.WHITE)
+        }
+    }
+
+    private fun cyclePodcastSpeed() {
+        val current = RadioCommander.getPlaybackSpeed()
+        val next = when {
+            current < 1.0f -> 1.0f
+            current < 1.20f -> 1.25f
+            current < 1.45f -> 1.5f
+            current < 1.70f -> 1.75f
+            current < 1.95f -> 2.0f
+            else -> 0.85f
+        }
+        RadioCommander.setPlaybackSpeed(next)
+        refreshMiniAndFullPlayerState()
+    }
+
+    private fun cycleSleepTimer() {
+        val rem = RadioCommander.getSleepTimerRemainingSec()
+        val nextMin = when {
+            rem <= 0L -> 15
+            rem <= 15L * 60L -> 30
+            rem <= 30L * 60L -> 45
+            rem <= 45L * 60L -> 60
+            else -> 0
+        }
+        RadioCommander.setSleepTimerMinutes(nextMin)
+        val msg = if (nextMin == 0) "Wyłącznik czasowy wyłączony" else "Wyłącznik czasowy: $nextMin min"
+        Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+        refreshMiniAndFullPlayerState()
+    }
+
+    private fun getEffectivePodcastDurationMs(playerDurationMs: Long): Long {
+        if (playerDurationMs > 0L && playerDurationMs < 24L * 3600_000L) {
+            return playerDurationMs
+        }
+        val epSec = RadioCommander.currentEpisode?.durationSec ?: 0L
+        return if (epSec > 0L) epSec * 1000L else 0L
+    }
+
+    // ========================================================================
+    // OBSŁUGA JOI — IKONA SOCZEWKI ORAZ UKRYTY NA CO DZIEŃ OSCYLOSKOP
+    // ========================================================================
+
+    private fun onJoiIconPressed() {
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
-            val perms = listOf(Manifest.permission.RECORD_AUDIO).toTypedArray()
-            requestPermissions(perms, 2049)
-            joiMessageText.text = "Przyznaj dostęp do mikrofonu i kliknij 🎙️ MÓW ponownie."
+            requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), 2049)
             return
         }
-
-        joiStateBadge.text = "NASŁUCH"
-        joiStateBadge.setTextColor(Color.parseColor("#00E5FF"))
-        joiMessageText.text = "Joi słucha... Powiedz stację, podcast lub komendę."
-        scopeView.boostPulse()
-
-        val invoked = JoiReflectiveBridge.invokeMicListen(this)
-        if (!invoked) {
-            joiMessageText.text = "Asystent Joi aktywowany — wypowiedz polecenie."
-        }
-
-        uiHandler.postDelayed({
-            joiStateBadge.text = "STANDBY"
-            joiStateBadge.setTextColor(Color.parseColor("#6E7B8B"))
-        }, 6200L)
-    }
-
-    private fun submitTextCommandToJoi(command: String) {
-        joiStateBadge.text = "ANALIZA"
-        joiStateBadge.setTextColor(Color.parseColor("#FF981A"))
-        joiMessageText.text = "» $command"
-        scopeView.boostPulse()
-
-        val norm = command.lowercase(Locale.forLanguageTag("pl-PL")).trim()
-        when {
-            norm == "stop" || norm == "pauza" || norm == "zatrzymaj" -> {
-                mediaBrowser?.pause()
-                joiMessageText.text = "Wstrzymano odtwarzanie."
-                return
-            }
-            norm == "start" || norm == "wznów" || norm == "graj" -> {
-                mediaBrowser?.play()
-                joiMessageText.text = "Wznowiono odtwarzanie."
-                return
-            }
-            norm.contains("następn") || norm == "dalej" -> {
-                mediaBrowser?.seekToNext()
-                return
-            }
-            norm.contains("poprzedn") -> {
-                mediaBrowser?.seekToPrevious()
-                return
-            }
-        }
-
-        val handledByJoi = JoiReflectiveBridge.invokeTextCommand(this, command)
-        if (!handledByJoi) {
-            switchPrimarySection(PrimarySection.GLOBAL_SEARCH)
-            catalogFilterInput.setText(command)
-            executeLiveCatalogSearch(command)
-        }
-
-        uiHandler.postDelayed({
-            joiStateBadge.text = "STANDBY"
-            joiStateBadge.setTextColor(Color.parseColor("#6E7B8B"))
-        }, 3000L)
-    }
-
-    private fun toggleJoiMute() {
-        val prefs = getSharedPreferences("majster_prefs", Context.MODE_PRIVATE)
-        val nowMuted = !prefs.getBoolean("joi_muted", false)
-        prefs.edit().putBoolean("joi_muted", nowMuted).apply()
-        JoiReflectiveBridge.invokeSetMuted(nowMuted)
-        syncMuteUi()
-        joiMessageText.text = if (nowMuted) "Głos Joi wyciszony (tryb cichy)." else "Głos Joi aktywny."
-    }
-
-    private fun syncMuteUi() {
-        val prefs = getSharedPreferences("majster_prefs", Context.MODE_PRIVATE)
-        val muted = prefs.getBoolean("joi_muted", false)
-        muteSpeakerBtn.text = if (muted) "🔇" else "🔊"
-        muteSpeakerBtn.background = if (muted) {
-            roundedBg("#261214", "#A83232", dp(18), dp(1))
+        if (!isJoiOverlayVisible) {
+            isJoiOverlayVisible = true
+            joiOverlayCard.visibility = View.VISIBLE
+            topJoiLensBtn.setListeningPulse(true)
+            triggerJoiListeningNow()
         } else {
-            roundedBg("#101720", "#3D2B14", dp(18), dp(1))
+            hideJoiOverlay()
         }
     }
 
-    private fun toggleVoiceGuardService(enable: Boolean) {
-        val prefs = getSharedPreferences("majster_prefs", Context.MODE_PRIVATE)
-        prefs.edit().putBoolean("voice_guard_enabled", enable).apply()
-        val svcIntent = Intent(this, VoiceGuardService::class.java)
-        try {
-            if (enable) {
-                if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
-                    val perms = listOf(Manifest.permission.RECORD_AUDIO).toTypedArray()
-                    requestPermissions(perms, 2050)
-                    noirSwitch.isChecked = false
-                    return
-                }
-                ContextCompat.startForegroundService(this, svcIntent)
-                noirSubLabel.text = "AKTYWNY"
-                noirSubLabel.setTextColor(Color.parseColor("#18C8C8"))
-            } else {
-                stopService(svcIntent)
-                noirSubLabel.text = "WYŁ."
-                noirSubLabel.setTextColor(Color.parseColor("#7D8B99"))
+    private fun triggerJoiListeningNow() {
+        joiStatusLabel.text = "Joi słucha... Powiedz stację, podcast lub komendę"
+        joiScopeView.setActiveEnergy(0.85f)
+        JoiBridge.startVoiceListen(this)
+    }
+
+    private fun hideJoiOverlay() {
+        isJoiOverlayVisible = false
+        joiOverlayCard.visibility = View.GONE
+        topJoiLensBtn.setListeningPulse(false)
+        hideKeyboard(joiPromptInput)
+    }
+
+    private fun submitTextToJoi() {
+        val cmd = joiPromptInput.text?.toString()?.trim().orEmpty()
+        if (cmd.isBlank()) return
+        joiPromptInput.setText("")
+        hideKeyboard(joiPromptInput)
+        joiStatusLabel.text = "Przetwarzam: „$cmd”..."
+        val handledByJoi = JoiBridge.sendTextCommand(this, cmd)
+        if (!handledByJoi) {
+            handleFallbackTextCommand(cmd)
+        }
+    }
+
+    private fun handleFallbackTextCommand(cmd: String) {
+        val low = cmd.lowercase(Locale.getDefault())
+        when {
+            low.contains("głośniej") || low.contains("glosniej") -> {
+                val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+                am.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_RAISE, AudioManager.FLAG_SHOW_UI)
+                joiStatusLabel.text = "Zwiększono głośność."
             }
+            low.contains("ciszej") -> {
+                val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+                am.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_LOWER, AudioManager.FLAG_SHOW_UI)
+                joiStatusLabel.text = "Zmniejszono głośność."
+            }
+            low.contains("pauza") || low.contains("zatrzymaj") || low == "stop" -> {
+                RadioCommander.pause()
+                joiStatusLabel.text = "Zatrzymano odtwarzanie."
+            }
+            low.contains("wznów") || low.contains("wznow") || low == "graj" -> {
+                RadioCommander.play(this)
+                joiStatusLabel.text = "Wznowiono odtwarzanie."
+            }
+            else -> {
+                RadioCommander.playOnlineRadioByQuery(this, cmd) { ok, matched ->
+                    uiHandler.post {
+                        joiStatusLabel.text = if (ok) "Włączam: $matched" else "Nie znaleziono: $cmd"
+                    }
+                }
+            }
+        }
+    }
+
+    private fun toggleBackgroundGuard() {
+        if (VoiceGuardService.isRunning) {
+            VoiceGuardService.stop(this)
+        } else {
+            if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+                requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), 2050)
+                return
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+            ) {
+                requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 2051)
+            }
+            VoiceGuardService.start(this)
+        }
+        uiHandler.postDelayed({ refreshGuardPillUi() }, 200L)
+    }
+
+    private fun refreshGuardPillUi() {
+        if (!::bgGuardPill.isInitialized) return
+        val on = VoiceGuardService.isRunning
+        bgGuardPill.text = if (on) "● TŁO AKTYWNE" else "○ TŁO"
+        bgGuardPill.setTextColor(if (on) Color.parseColor("#4DD0E1") else Color.parseColor("#94A3B8"))
+        bgGuardPill.background = roundedShape(
+            fillHex = if (on) "#10252E" else "#101720",
+            radiusPx = dp(16),
+            strokeHex = if (on) "#4DD0E1" else "#263544",
+            strokePx = dp(1)
+        )
+    }
+
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        val granted = grantResults.isNotEmpty() && grantResults.get(0) == PackageManager.PERMISSION_GRANTED
+        if (requestCode == 2049 && granted) {
+            onJoiIconPressed()
+        } else if (requestCode == 2050 && granted) {
+            VoiceGuardService.start(this)
+            uiHandler.postDelayed({ refreshGuardPillUi() }, 250L)
+        }
+    }
+
+    // ========================================================================
+    // POMOCNIKI FORMATOWANIA I KSZTAŁTÓW
+    // ========================================================================
+
+    private fun makeSectionHeader(title: String): TextView {
+        return TextView(this).apply {
+            text = title
+            setTextColor(Color.parseColor("#FF8C00"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+            letterSpacing = 0.08f
+            setPadding(dp(4), dp(10), dp(4), dp(8))
+        }
+    }
+
+    private fun makeEmptyStateLabel(msg: String): TextView {
+        return TextView(this).apply {
+            text = msg
+            setTextColor(Color.parseColor("#8A9BA8"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
+            gravity = Gravity.CENTER
+            setPadding(dp(24), dp(44), dp(24), dp(44))
+        }
+    }
+
+    private fun formatClockTime(ms: Long): String {
+        val totalSec = max(0L, ms / 1000L)
+        val h = totalSec / 3600L
+        val m = (totalSec % 3600L) / 60L
+        val s = totalSec % 60L
+        return if (h > 0L) {
+            String.format(Locale.US, "%d:%02d:%02d", h, m, s)
+        } else {
+            String.format(Locale.US, "%d:%02d", m, s)
+        }
+    }
+
+    private fun roundedShape(fillHex: String, radiusPx: Int, strokeHex: String?, strokePx: Int): GradientDrawable {
+        return GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = radiusPx.toFloat()
+            setColor(Color.parseColor(fillHex))
+            if (strokeHex != null && strokePx > 0) {
+                setStroke(strokePx, Color.parseColor(strokeHex))
+            }
+        }
+    }
+
+    private fun hideKeyboard(view: View) {
+        try {
+            val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
+            imm.hideSoftInputFromWindow(view.windowToken, 0)
         } catch (_: Throwable) {
         }
     }
-
-    private fun syncNoirSwitchState() {
-        val prefs = getSharedPreferences("majster_prefs", Context.MODE_PRIVATE)
-        val active = prefs.getBoolean("voice_guard_enabled", false)
-        noirSwitch.setOnCheckedChangeListener(null)
-        noirSwitch.isChecked = active
-        noirSubLabel.text = if (active) "AKTYWNY" else "WYŁ."
-        noirSubLabel.setTextColor(
-            if (active) Color.parseColor("#18C8C8") else Color.parseColor("#7D8B99")
-        )
-        noirSwitch.setOnCheckedChangeListener { _, isChecked ->
-            toggleVoiceGuardService(isChecked)
-        }
-    }
-
-    private fun syncSystemVolumeToGainBar() {
-        val am = getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
-        val maxVol = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
-        val curVol = am.getStreamVolume(AudioManager.STREAM_MUSIC)
-        val pct = ((curVol.toFloat() / maxVol.toFloat()) * 100f).roundToInt().coerceIn(0, 100)
-        gainSeekBar.progress = pct
-        gainPercentText.text = "$pct%"
-    }
-
-    private fun applyGainToSystemVolume(percent: Int) {
-        val am = getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
-        val maxVol = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
-        val target = ((percent / 100f) * maxVol).roundToInt().coerceIn(0, maxVol)
-        am.setStreamVolume(AudioManager.STREAM_MUSIC, target, 0)
-    }
-
-    // =========================================================================
-    // ADAPTERY SIATKI HD (2 KOLUMNY) I LISTY ODCINKÓW HD
-    // =========================================================================
-
-    private inner class HdCatalogGridAdapter : BaseAdapter() {
-        override fun getCount(): Int = visibleItems.size
-        override fun getItem(position: Int): Any = visibleItems.get(position)
-        override fun getItemId(position: Int): Long = position.toLong()
-
-        override fun getView(position: Int, convertView: View?, parent: ViewGroup?): View {
-            val holder: GridCardHolder
-            val cardView: LinearLayout
-
-            if (convertView == null) {
-                cardView = LinearLayout(this@MainActivity).apply {
-                    orientation = LinearLayout.HORIZONTAL
-                    gravity = Gravity.CENTER_VERTICAL
-                    setPadding(dp(9), dp(9), dp(9), dp(9))
-                    layoutParams = AbsListView.LayoutParams(
-                        ViewGroup.LayoutParams.MATCH_PARENT,
-                        dp(68)
-                    )
-                }
-
-                val logoImg = ImageView(this@MainActivity).apply {
-                    scaleType = ImageView.ScaleType.FIT_CENTER
-                }
-                cardView.addView(logoImg, LinearLayout.LayoutParams(dp(48), dp(48)).apply {
-                    marginEnd = dp(9)
-                })
-
-                val textCol = LinearLayout(this@MainActivity).apply {
-                    orientation = LinearLayout.VERTICAL
-                }
-                val titleTv = TextView(this@MainActivity).apply {
-                    setTextColor(Color.WHITE)
-                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
-                    typeface = Typeface.DEFAULT_BOLD
-                    maxLines = 2
-                    ellipsize = TextUtils.TruncateAt.END
-                }
-                val subTv = TextView(this@MainActivity).apply {
-                    setTextColor(Color.parseColor("#E0841B"))
-                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.5f)
-                    typeface = Typeface.MONOSPACE
-                    isSingleLine = true
-                    ellipsize = TextUtils.TruncateAt.END
-                }
-                textCol.addView(titleTv)
-                textCol.addView(subTv)
-                cardView.addView(textCol, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-
-                holder = GridCardHolder(cardView, logoImg, titleTv, subTv)
-                cardView.tag = holder
-            } else {
-                cardView = convertView as LinearLayout
-                holder = cardView.tag as GridCardHolder
-            }
-
-            val item = visibleItems.getOrNull(position) ?: return cardView
-            val md = item.mediaMetadata
-            val title = md.title?.toString()?.trim().orEmpty().ifEmpty { item.mediaId }
-            val sub = (md.subtitle ?: md.artist ?: md.station)?.toString()?.trim().orEmpty()
-                .ifEmpty { if (md.isBrowsable == true) "OTWÓRZ KANAŁ »" else "STRUMIEŃ HD" }
-
-            val isPlayingThis = item.mediaId == currentPlayingMediaId && currentPlayingMediaId.isNotEmpty()
-            cardView.background = if (isPlayingThis) {
-                roundedBg("#19140E", "#FF9419", dp(14), dp(1))
-            } else {
-                roundedBg("#0E131B", "#1E2A38", dp(14), dp(1))
-            }
-
-            holder.titleTv.text = title
-            holder.subTv.text = sub.uppercase(Locale.forLanguageTag("pl-PL"))
-            holder.subTv.setTextColor(
-                HdBrandBadgeRenderer.resolveAccentColor(title, isPlayingThis)
-            )
-
-            val isPodcastItem = activeSection == PrimarySection.PODCASTS ||
-                item.mediaId.contains("pod", ignoreCase = true)
-
-            HdArtworkEngine.bindArtwork(
-                imageView = holder.logoImg,
-                mediaId = item.mediaId,
-                title = title,
-                subtitle = sub,
-                artworkUri = md.artworkUri,
-                isPodcast = isPodcastItem,
-                targetPx = dp(56)
-            )
-
-            return cardView
-        }
-    }
-
-    private data class GridCardHolder(
-        val root: LinearLayout,
-        val logoImg: ImageView,
-        val titleTv: TextView,
-        val subTv: TextView
-    )
-
-    private inner class HdEpisodeListAdapter : BaseAdapter() {
-        override fun getCount(): Int = visibleItems.size
-        override fun getItem(position: Int): Any = visibleItems.get(position)
-        override fun getItemId(position: Int): Long = position.toLong()
-
-        override fun getView(position: Int, convertView: View?, parent: ViewGroup?): View {
-            val holder: ListRowHolder
-            val rowView: LinearLayout
-
-            if (convertView == null) {
-                rowView = LinearLayout(this@MainActivity).apply {
-                    orientation = LinearLayout.HORIZONTAL
-                    gravity = Gravity.CENTER_VERTICAL
-                    setPadding(dp(10), dp(9), dp(10), dp(9))
-                }
-
-                val coverImg = ImageView(this@MainActivity).apply {
-                    scaleType = ImageView.ScaleType.FIT_CENTER
-                }
-                rowView.addView(coverImg, LinearLayout.LayoutParams(dp(46), dp(46)).apply {
-                    marginEnd = dp(10)
-                })
-
-                val textCol = LinearLayout(this@MainActivity).apply {
-                    orientation = LinearLayout.VERTICAL
-                }
-                val titleTv = TextView(this@MainActivity).apply {
-                    setTextColor(Color.WHITE)
-                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
-                    typeface = Typeface.DEFAULT_BOLD
-                    maxLines = 2
-                    ellipsize = TextUtils.TruncateAt.END
-                }
-                val subTv = TextView(this@MainActivity).apply {
-                    setTextColor(Color.parseColor("#18C8C8"))
-                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
-                    typeface = Typeface.MONOSPACE
-                    isSingleLine = true
-                    ellipsize = TextUtils.TruncateAt.END
-                }
-                textCol.addView(titleTv)
-                textCol.addView(subTv)
-                rowView.addView(textCol, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-
-                val playBadge = TextView(this@MainActivity).apply {
-                    text = "►"
-                    setTextColor(Color.parseColor("#FF981A"))
-                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
-                    setPadding(dp(8), 0, dp(4), 0)
-                }
-                rowView.addView(playBadge)
-
-                holder = ListRowHolder(rowView, coverImg, titleTv, subTv, playBadge)
-                rowView.tag = holder
-            } else {
-                rowView = convertView as LinearLayout
-                holder = rowView.tag as ListRowHolder
-            }
-
-            val item = visibleItems.getOrNull(position) ?: return rowView
-            val md = item.mediaMetadata
-            val title = md.title?.toString()?.trim().orEmpty().ifEmpty { item.mediaId }
-            val sub = (md.subtitle ?: md.artist ?: md.description)?.toString()?.trim().orEmpty()
-                .ifEmpty { if (md.isBrowsable == true) "KANAŁ PODCASTU — OTWÓRZ ODCINKI" else "ODCINEK AUDIO" }
-
-            val isPlayingThis = item.mediaId == currentPlayingMediaId && currentPlayingMediaId.isNotEmpty()
-            rowView.background = if (isPlayingThis) {
-                roundedBg("#1A140D", "#FF9419", dp(12), dp(1))
-            } else {
-                roundedBg("#0D131A", "#1D2936", dp(12), dp(1))
-            }
-
-            holder.titleTv.text = title
-            holder.subTv.text = sub
-            holder.playBadge.text = if (md.isBrowsable == true && md.isPlayable != true) "»" else if (isPlayingThis) "❚❚" else "►"
-
-            val isPodcast = item.mediaId.contains("pod", ignoreCase = true) || activeSection == PrimarySection.PODCASTS
-            HdArtworkEngine.bindArtwork(
-                imageView = holder.coverImg,
-                mediaId = item.mediaId,
-                title = openedSubFolderTitle ?: title,
-                subtitle = sub,
-                artworkUri = md.artworkUri,
-                isPodcast = isPodcast,
-                targetPx = dp(54)
-            )
-
-            return rowView
-        }
-    }
-
-    private data class ListRowHolder(
-        val root: LinearLayout,
-        val coverImg: ImageView,
-        val titleTv: TextView,
-        val subTv: TextView,
-        val playBadge: TextView
-    )
-
-    // =========================================================================
-    // NARZĘDZIA POMOCNICZE UI
-    // =========================================================================
 
     private fun dp(value: Int): Int {
         return TypedValue.applyDimension(
             TypedValue.COMPLEX_UNIT_DIP,
             value.toFloat(),
             resources.displayMetrics
-        ).roundToInt()
-    }
-
-    private fun spaceV(heightPx: Int): View {
-        return View(this).apply {
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, heightPx)
-        }
-    }
-
-    private fun roundedBg(fillHex: String, strokeHex: String, radiusPx: Int, strokePx: Int): GradientDrawable {
-        return GradientDrawable().apply {
-            shape = GradientDrawable.RECTANGLE
-            cornerRadius = radiusPx.toFloat()
-            setColor(Color.parseColor(fillHex))
-            setStroke(strokePx, Color.parseColor(strokeHex))
-        }
-    }
-
-    private fun hideKeyboard(view: View) {
-        val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
-        imm?.hideSoftInputFromWindow(view.windowToken, 0)
-    }
-
-    private fun showKeyboard(view: View) {
-        val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
-        imm?.showSoftInput(view, InputMethodManager.SHOW_IMPLICIT)
+        ).toInt()
     }
 }
 
-// =============================================================================
-// BEZPIECZNY MOST DO JOIASSISTANT (BEZ INDEKSÓW W NAWIASACH KWADRATOWYCH)
-// =============================================================================
+// ============================================================================
+// BEZPIECZNY MOST DO JOIASSISTANT (ZERO RYZYKA BŁĘDU KOMPILACJI SYGNATUR)
+// ============================================================================
 
-private object JoiReflectiveBridge {
-    fun invokeMicListen(context: Context): Boolean {
-        val cls = JoiAssistant::class.java
-        val instance = runCatching { cls.getField("INSTANCE").get(null) }.getOrNull() ?: return false
-        val candidateNames = listOf(
-            "triggerHeadsetTouchListen",
-            "triggerManualListen",
-            "startManualListen",
-            "startListening",
-            "listenOnce",
-            "triggerVoiceSession"
-        )
-        for (name in candidateNames) {
-            for (m in cls.methods) {
-                val params = m.parameterTypes
-                val firstParam = params.getOrNull(0)
-                if (m.name == name && params.size == 1 &&
-                    firstParam != null && Context::class.java.isAssignableFrom(firstParam)
-                ) {
-                    return runCatching {
-                        m.invoke(instance, context)
-                        true
-                    }.getOrDefault(false)
-                }
-            }
-        }
-        return false
+private object JoiBridge {
+
+    fun startVoiceListen(ctx: Context) {
+        JoiAssistant.triggerHeadsetTouchListen(ctx)
     }
 
-    fun invokeTextCommand(context: Context, command: String): Boolean {
-        val cls = JoiAssistant::class.java
-        val instance = runCatching { cls.getField("INSTANCE").get(null) }.getOrNull() ?: return false
-        val candidateNames = listOf(
-            "handleTextCommand",
-            "processTextCommand",
-            "executeTextCommand",
-            "onUserTextCommand",
-            "handleCommand",
-            "submitCommand"
-        )
-        for (name in candidateNames) {
+    fun sendTextCommand(ctx: Context, command: String): Boolean {
+        return try {
+            val cls = JoiAssistant::class.java
+            val candidates = listOf("handleTextCommand", "processTextCommand", "executeTextCommand", "handleCommand", "onUserText")
             for (m in cls.methods) {
-                val p = m.parameterTypes
-                val firstParam = p.getOrNull(0)
-                val secondParam = p.getOrNull(1)
-                if (m.name == name && p.size == 2 &&
-                    firstParam != null && Context::class.java.isAssignableFrom(firstParam) &&
-                    secondParam == String::class.java
-                ) {
-                    return runCatching {
-                        m.invoke(instance, context, command)
-                        true
-                    }.getOrDefault(false)
+                if (candidates.contains(m.name)) {
+                    val pTypes = m.parameterTypes
+                    if (pTypes.size == 2 && Context::class.java.isAssignableFrom(pTypes.get(0)) && pTypes.get(1) == String::class.java) {
+                        m.invoke(JoiAssistant, ctx, command)
+                        return true
+                    } else if (pTypes.size == 1 && pTypes.get(0) == String::class.java) {
+                        m.invoke(JoiAssistant, command)
+                        return true
+                    }
                 }
             }
+            false
+        } catch (_: Throwable) {
+            false
         }
-        return false
     }
 
-    fun invokeSetMuted(muted: Boolean) {
-        val cls = JoiAssistant::class.java
-        val instance = runCatching { cls.getField("INSTANCE").get(null) }.getOrNull() ?: return
-        for (m in cls.methods) {
-            val firstParam = m.parameterTypes.getOrNull(0)
-            if ((m.name == "setMuted" || m.name == "setSilent") &&
-                m.parameterTypes.size == 1 &&
-                firstParam == Boolean::class.javaPrimitiveType
-            ) {
-                runCatching { m.invoke(instance, muted) }
-                return
+    fun isBusy(): Boolean {
+        return try {
+            val cls = JoiAssistant::class.java
+            for (m in cls.methods) {
+                if ((m.name == "isListening" || m.name == "isSpeaking" || m.name == "isBusy") && m.parameterTypes.isEmpty()) {
+                    val res = m.invoke(JoiAssistant)
+                    if (res is Boolean && res) return true
+                }
             }
+            false
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    fun readLastStatus(): String {
+        return try {
+            val cls = JoiAssistant::class.java
+            for (m in cls.methods) {
+                if ((m.name == "getLastTranscript" || m.name == "getStatusText" || m.name == "getLastReply") && m.parameterTypes.isEmpty()) {
+                    val v = m.invoke(JoiAssistant) as? String
+                    if (!v.isNullOrBlank()) return v
+                }
+            }
+            RadioCommander.statusMessage
+        } catch (_: Throwable) {
+            ""
         }
     }
 }
 
-// =============================================================================
-// SILNIK LOGOTYPÓW I OKŁADEK HD (600x600 APPLE/RADIO-BROWSER + WEKTOR HD)
-// =============================================================================
+// ============================================================================
+// SILNIK POBIERANIA I CACHOWANIA OKŁADEK HD (600x600 + WEKTORY STACJI RADIOWYCH)
+// ============================================================================
 
-private object HdArtworkEngine {
-    private val ioPool = Executors.newFixedThreadPool(4)
-    private val inFlightKeys = ConcurrentHashMap.newKeySet<String>()
-    private val discoveredUrlCache = ConcurrentHashMap<String, String>()
+private object HdCoverLoader {
+    private val netPool = Executors.newFixedThreadPool(4)
     private val mainHandler = Handler(Looper.getMainLooper())
-    private var diskDir: File? = null
+    private var cacheDir: File? = null
 
-    private val memoryCache = object : LruCache<String, Bitmap>(24 * 1024) {
+    private val ramCache = object : LruCache<String, Bitmap>(24 * 1024) {
         override fun sizeOf(key: String, value: Bitmap): Int {
-            return (value.byteCount / 1024).coerceAtLeast(1)
+            return max(1, value.byteCount / 1024)
         }
     }
 
-    fun init(context: Context) {
-        val dir = File(context.cacheDir, "majster_hd_logos_v2")
-        if (!dir.exists()) dir.mkdirs()
-        diskDir = dir
+    fun init(ctx: Context) {
+        if (cacheDir == null) {
+            val dir = File(ctx.applicationContext.cacheDir, "majster_hd_covers_v3")
+            if (!dir.exists()) dir.mkdirs()
+            cacheDir = dir
+        }
     }
 
-    fun bindArtwork(
+    fun loadInto(
         imageView: ImageView,
-        mediaId: String,
-        title: String,
-        subtitle: String,
-        artworkUri: Uri?,
+        imageUrl: String,
+        fallbackTitle: String,
         isPodcast: Boolean,
         targetPx: Int
     ) {
-        val renderSize = max(targetPx * 2, 168)
-        val cacheKey = "${hashKey(mediaId + "|" + title)}_$renderSize"
+        val safeSize = max(96, min(targetPx, 600))
+        val cleanUrl = upgradeArtworkUrl(imageUrl)
+        val cacheKey = "${safeSize}_${isPodcast}_${fallbackTitle}_$cleanUrl"
         imageView.tag = cacheKey
 
-        memoryCache.get(cacheKey)?.let { cached ->
+        ramCache.get(cacheKey)?.let { cached ->
             imageView.setImageBitmap(cached)
             return
         }
 
-        val hasKnownBrand = !isPodcast && HdBrandBadgeRenderer.isKnownPolishBrand(title)
-        val initialBadge = HdBrandBadgeRenderer.renderBadge(title, subtitle, renderSize)
-        imageView.setImageBitmap(initialBadge)
+        // Natychmiastowy ostry wektor HD stacji lub okładki zanim dociągnie sieć
+        val brandFallback = makeRoundedHdBitmap(
+            CarArtGenerator.renderBrandBitmap(fallbackTitle.ifBlank { "Majster" }, isPodcast, safeSize),
+            safeSize
+        )
+        imageView.setImageBitmap(brandFallback)
 
-        if (hasKnownBrand) {
-            memoryCache.put(cacheKey, initialBadge)
+        if (!cleanUrl.startsWith("http")) {
+            ramCache.put(cacheKey, brandFallback)
             return
         }
 
-        val httpUrl = extractUpgradedHttpUrl(artworkUri)
-        if (!inFlightKeys.add(cacheKey)) return
-
-        ioPool.execute {
-            try {
-                var rawBmp: Bitmap? = loadFromDisk(cacheKey)
-                if (rawBmp == null) {
-                    val resolvedUrl = httpUrl ?: lookupHdArtworkUrlOnline(title, isPodcast)
-                    if (!resolvedUrl.isNullOrBlank()) {
-                        val downloaded = downloadBitmap(resolvedUrl)
-                        if (downloaded != null && downloaded.width >= 96 && downloaded.height >= 96) {
-                            rawBmp = roundSquareHdBitmap(downloaded, renderSize)
-                            saveToDisk(cacheKey, rawBmp)
-                        }
-                    }
-                }
-
-                val finalBmp = rawBmp ?: initialBadge
-                memoryCache.put(cacheKey, finalBmp)
-
+        netPool.execute {
+            val downloaded = fetchOrReadDiskBitmap(cleanUrl, safeSize)
+            if (downloaded != null && downloaded.width >= 96 && downloaded.height >= 96) {
+                val rounded = makeRoundedHdBitmap(downloaded, safeSize)
+                ramCache.put(cacheKey, rounded)
                 mainHandler.post {
                     if (imageView.tag == cacheKey) {
-                        imageView.setImageBitmap(finalBmp)
+                        imageView.setImageBitmap(rounded)
                     }
                 }
+            } else {
+                ramCache.put(cacheKey, brandFallback)
+            }
+        }
+    }
+
+    private fun fetchOrReadDiskBitmap(url: String, targetPx: Int): Bitmap? {
+        val dir = cacheDir
+        val fileName = "hd_" + url.hashCode().toUInt().toString(16) + ".png"
+        val diskFile = if (dir != null) File(dir, fileName) else null
+
+        if (diskFile != null && diskFile.exists() && diskFile.length() > 250L) {
+            try {
+                val decoded = BitmapFactory.decodeFile(diskFile.absolutePath)
+                if (decoded != null) return decoded
             } catch (_: Throwable) {
-            } finally {
-                inFlightKeys.remove(cacheKey)
             }
         }
-    }
 
-    private fun extractUpgradedHttpUrl(uri: Uri?): String? {
-        val raw = uri?.toString()?.trim() ?: return null
-        if (!raw.startsWith("http://", true) && !raw.startsWith("https://", true)) return null
-        return raw
-            .replace("100x100bb", "600x600bb")
-            .replace("200x200bb", "600x600bb")
-            .replace("300x300bb", "600x600bb")
-    }
-
-    private fun lookupHdArtworkUrlOnline(title: String, isPodcast: Boolean): String? {
-        val cleanTitle = title.trim()
-        if (cleanTitle.length < 2) return null
-        val lookupKey = "${if (isPodcast) "P" else "R"}:${cleanTitle.lowercase(Locale.ROOT)}"
-        discoveredUrlCache.get(lookupKey)?.let { return it.ifEmpty { null } }
-
-        val found: String? = if (isPodcast) {
-            queryItunesHdCover(cleanTitle)
-        } else {
-            queryRadioBrowserFavicon(cleanTitle)
-        }
-        discoveredUrlCache.put(lookupKey, found.orEmpty())
-        return found
-    }
-
-    private fun queryItunesHdCover(query: String): String? {
+        var conn: HttpURLConnection? = null
         return try {
-            val enc = URLEncoder.encode(query, "UTF-8")
-            val url = URL("https://itunes.apple.com/search?term=$enc&country=PL&media=podcast&limit=1")
-            val conn = (url.openConnection() as HttpURLConnection).apply {
-                connectTimeout = 4500
-                readTimeout = 4500
-                setRequestProperty("User-Agent", "MajsterRadio/2.0")
-            }
-            val body = conn.inputStream.bufferedReader().use { it.readText() }
-            val results = JSONObject(body).optJSONArray("results")
-            if (results != null && results.length() > 0) {
-                val first = results.getJSONObject(0)
-                first.optString("artworkUrl600").ifBlank {
-                    first.optString("artworkUrl100").replace("100x100bb", "600x600bb")
-                }.takeIf { it.isNotBlank() }
-            } else null
-        } catch (_: Throwable) {
-            null
-        }
-    }
-
-    private fun queryRadioBrowserFavicon(stationName: String): String? {
-        return try {
-            val enc = URLEncoder.encode(stationName, "UTF-8")
-            val url = URL("https://de1.api.radio-browser.info/json/stations/byname/$enc?limit=3&hidebroken=true&order=clickcount&reverse=true")
-            val conn = (url.openConnection() as HttpURLConnection).apply {
-                connectTimeout = 4500
-                readTimeout = 4500
-                setRequestProperty("User-Agent", "MajsterRadio/2.0")
-            }
-            val body = conn.inputStream.bufferedReader().use { it.readText() }
-            val arr = JSONArray(body)
-            for (i in 0 until arr.length()) {
-                val fav = arr.getJSONObject(i).optString("favicon").trim()
-                if (fav.startsWith("https://", true) || fav.startsWith("http://", true)) {
-                    return fav
-                }
-            }
-            null
-        } catch (_: Throwable) {
-            null
-        }
-    }
-
-    private fun downloadBitmap(urlStr: String): Bitmap? {
-        return try {
-            val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
-                connectTimeout = 5000
-                readTimeout = 5000
+            conn = (URL(url).openConnection() as HttpURLConnection).apply {
+                connectTimeout = 5500
+                readTimeout = 5500
                 instanceFollowRedirects = true
-                setRequestProperty("User-Agent", "MajsterRadio/2.0")
+                setRequestProperty("User-Agent", "MajsterRadio/3.0 HD")
             }
-            val bytes = conn.inputStream.use { input ->
-                val out = ByteArrayOutputStream()
-                val buf = ByteArray(8192)
-                var total = 0
-                while (true) {
-                    val read = input.read(buf)
-                    if (read <= 0) break
-                    total += read
-                    if (total > 3 * 1024 * 1024) break
-                    out.write(buf, 0, read)
+            val rawBytes = conn.inputStream.use { it.readBytes() }
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size, bounds)
+            var sample = 1
+            while (bounds.outWidth / (sample * 2) >= targetPx && bounds.outHeight / (sample * 2) >= targetPx) {
+                sample *= 2
+            }
+            val decodeOpts = BitmapFactory.Options().apply {
+                inSampleSize = sample
+                inPreferredConfig = Bitmap.Config.ARGB_8888
+            }
+            val bmp = BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size, decodeOpts) ?: return null
+            if (diskFile != null && bmp.width >= 96) {
+                try {
+                    val fmt = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                        Bitmap.CompressFormat.WEBP_LOSSY
+                    } else {
+                        @Suppress("DEPRECATION")
+                        Bitmap.CompressFormat.WEBP
+                    }
+                    FileOutputStream(diskFile).use { out -> bmp.compress(fmt, 90, out) }
+                } catch (_: Throwable) {
                 }
-                out.toByteArray()
             }
-            BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+            bmp
         } catch (_: Throwable) {
             null
+        } finally {
+            try {
+                conn?.disconnect()
+            } catch (_: Throwable) {
+            }
         }
     }
 
-    private fun roundSquareHdBitmap(src: Bitmap, sizePx: Int): Bitmap {
+    private fun makeRoundedHdBitmap(src: Bitmap, sizePx: Int): Bitmap {
         val out = Bitmap.createBitmap(sizePx, sizePx, Bitmap.Config.ARGB_8888)
-        val canvas = Canvas(out)
+        val c = Canvas(out)
         val shader = BitmapShader(src, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP)
         val scale = max(sizePx.toFloat() / src.width.toFloat(), sizePx.toFloat() / src.height.toFloat())
         val dx = (sizePx - src.width * scale) * 0.5f
@@ -2233,498 +2341,47 @@ private object HdArtworkEngine {
             postTranslate(dx, dy)
         }
         shader.setLocalMatrix(matrix)
-
         val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG).apply {
             this.shader = shader
         }
-        val radius = sizePx * 0.22f
-        canvas.drawRoundRect(RectF(0f, 0f, sizePx.toFloat(), sizePx.toFloat()), radius, radius, paint)
+        val radius = sizePx * 0.12f
+        c.drawRoundRect(RectF(0f, 0f, sizePx.toFloat(), sizePx.toFloat()), radius, radius, paint)
         return out
     }
 
-    private fun loadFromDisk(key: String): Bitmap? {
-        val dir = diskDir ?: return null
-        val file = File(dir, "$key.png")
-        if (!file.exists()) return null
-        return runCatching { BitmapFactory.decodeFile(file.absolutePath) }.getOrNull()
-    }
-
-    private fun saveToDisk(key: String, bmp: Bitmap) {
-        val dir = diskDir ?: return
-        val file = File(dir, "$key.png")
-        runCatching {
-            FileOutputStream(file).use { fos ->
-                bmp.compress(Bitmap.CompressFormat.PNG, 100, fos)
-            }
-        }
-    }
-
-    private fun hashKey(raw: String): String {
-        val md = MessageDigest.getInstance("MD5").digest(raw.toByteArray(Charsets.UTF_8))
-        val sb = StringBuilder()
-        for (b in md.take(10)) {
-            sb.append(String.format("%02x", b))
-        }
-        return sb.toString()
+    private fun upgradeArtworkUrl(raw: String): String {
+        val t = raw.trim()
+        if (t.isBlank()) return ""
+        return t
+            .replace("100x100bb", "600x600bb")
+            .replace("200x200bb", "600x600bb")
+            .replace("170x170bb", "600x600bb")
     }
 }
 
-// =============================================================================
-// WEKTOROWY RENDERER ORYGINALNYCH LOGOTYPÓW POLSKICH STACJI W JAKOŚCI RETINA HD
-// =============================================================================
+// ============================================================================
+// AUTORSKIE WIDOKI NIESTANDARDOWE (IKONA SOCZEWKI JOI, OSCYLOSKOP, TŁO CRT)
+// ============================================================================
 
-private object HdBrandBadgeRenderer {
-
-    private data class StudioPalette(
-        val topColor: Int,
-        val bottomColor: Int,
-        val accentColor: Int
-    )
-
-    private val studioPalettes = listOf(
-        StudioPalette(Color.parseColor("#0F2942"), Color.parseColor("#081726"), Color.parseColor("#38BDF8")),
-        StudioPalette(Color.parseColor("#2E1538"), Color.parseColor("#160A1C"), Color.parseColor("#E879F9")),
-        StudioPalette(Color.parseColor("#331E0C"), Color.parseColor("#1A0F06"), Color.parseColor("#FF981A")),
-        StudioPalette(Color.parseColor("#0D2E2A"), Color.parseColor("#071A17"), Color.parseColor("#2DD4BF")),
-        StudioPalette(Color.parseColor("#331219"), Color.parseColor("#1A090D"), Color.parseColor("#FB7185"))
-    )
-
-    fun isKnownPolishBrand(name: String): Boolean {
-        val n = name.lowercase(Locale.forLanguageTag("pl-PL"))
-        return n.contains("radio zet") || n == "zet" ||
-            n.contains("eska") ||
-            n.contains("vox") ||
-            n.contains("melo") ||
-            n.contains("złote przeboje") || n.contains("zlote przeboje") ||
-            n.contains("radio plus") || n.startsWith("plus ") ||
-            n.contains("357") ||
-            n.contains("nowy świat") || n.contains("nowy swiat") || n == "rnś" ||
-            n.contains("tok fm") ||
-            n.contains("rmf") ||
-            n.contains("antyradio") ||
-            n.contains("kolor") ||
-            n.contains("fama") ||
-            n.contains("chillizet") ||
-            n.contains("jedynka") || n.contains("trójka") || n.contains("trojka") || n.contains("pr24")
-    }
-
-    fun resolveAccentColor(name: String, isPlaying: Boolean): Int {
-        if (isPlaying) return Color.parseColor("#FF9E26")
-        val n = name.lowercase(Locale.forLanguageTag("pl-PL"))
-        return when {
-            n.contains("zet") -> Color.parseColor("#E53935")
-            n.contains("vox") -> Color.parseColor("#38BDF8")
-            n.contains("melo") -> Color.parseColor("#A3E635")
-            n.contains("złote") || n.contains("zlote") -> Color.parseColor("#C084FC")
-            n.contains("rmf") -> Color.parseColor("#FACC15")
-            else -> Color.parseColor("#E0841B")
-        }
-    }
-
-    fun renderBadge(title: String, subtitle: String, sizePx: Int): Bitmap {
-        val s = sizePx.coerceAtLeast(96)
-        val f = s.toFloat()
-        val bmp = Bitmap.createBitmap(s, s, Bitmap.Config.ARGB_8888)
-        val c = Canvas(bmp)
-        val r = f * 0.22f
-        val rect = RectF(0f, 0f, f, f)
-        val n = title.lowercase(Locale.forLanguageTag("pl-PL"))
-
-        val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG)
-        val txtPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
-            textAlign = Paint.Align.CENTER
-        }
-
-        when {
-            n.contains("zet") && !n.contains("chilli") -> {
-                bgPaint.shader = LinearGradient(0f, 0f, 0f, f, Color.parseColor("#EF121F"), Color.parseColor("#C80815"), Shader.TileMode.CLAMP)
-                c.drawRoundRect(rect, r, r, bgPaint)
-                txtPaint.color = Color.WHITE
-                txtPaint.typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.NORMAL)
-                txtPaint.textSize = f * 0.17f
-                c.drawText("radio", f * 0.48f, f * 0.36f, txtPaint)
-
-                txtPaint.typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD_ITALIC)
-                txtPaint.textSize = f * 0.36f
-                c.drawText("ZET", f * 0.49f, f * 0.73f, txtPaint)
-            }
-
-            n.contains("eska") -> {
-                val isRock = n.contains("rock")
-                bgPaint.color = if (isRock) Color.parseColor("#181A1F") else Color.parseColor("#F4F7FA")
-                c.drawRoundRect(rect, r, r, bgPaint)
-
-                c.save()
-                c.rotate(-90f, f * 0.18f, f * 0.50f)
-                txtPaint.color = if (isRock) Color.parseColor("#CBD5E1") else Color.parseColor("#334155")
-                txtPaint.typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
-                txtPaint.textSize = f * 0.12f
-                c.drawText("RADIO", f * 0.18f, f * 0.54f, txtPaint)
-                c.restore()
-
-                txtPaint.color = if (isRock) Color.parseColor("#EF4444") else Color.parseColor("#0072CE")
-                txtPaint.typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
-                txtPaint.textSize = f * 0.31f
-                c.drawText("eska", f * 0.58f, f * 0.58f, txtPaint)
-
-                if (isRock) {
-                    txtPaint.color = Color.WHITE
-                    txtPaint.textSize = f * 0.15f
-                    c.drawText("ROCK", f * 0.58f, f * 0.78f, txtPaint)
-                } else {
-                    val accent = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#FF6B00") }
-                    c.drawRoundRect(RectF(f * 0.30f, f * 0.67f, f * 0.84f, f * 0.73f), f * 0.03f, f * 0.03f, accent)
-                }
-            }
-
-            n.contains("vox") -> {
-                bgPaint.shader = LinearGradient(0f, 0f, f, f, Color.parseColor("#0B78FF"), Color.parseColor("#0043B8"), Shader.TileMode.CLAMP)
-                c.drawRoundRect(rect, r, r, bgPaint)
-                txtPaint.color = Color.WHITE
-                txtPaint.typeface = Typeface.DEFAULT_BOLD
-                txtPaint.textSize = f * 0.14f
-                c.drawText("RADIO", f * 0.5f, f * 0.29f, txtPaint)
-                txtPaint.textSize = f * 0.34f
-                c.drawText("VOX", f * 0.5f, f * 0.62f, txtPaint)
-                txtPaint.color = Color.parseColor("#FF4DB8")
-                txtPaint.textSize = f * 0.14f
-                c.drawText("DANCE", f * 0.5f, f * 0.82f, txtPaint)
-            }
-
-            n.contains("melo") -> {
-                bgPaint.color = Color.parseColor("#C8F904")
-                c.drawRoundRect(rect, r, r, bgPaint)
-                txtPaint.color = Color.parseColor("#2E1A86")
-                txtPaint.typeface = Typeface.DEFAULT_BOLD
-                txtPaint.textSize = f * 0.28f
-                c.drawText("melo.", f * 0.5f, f * 0.58f, txtPaint)
-                val line = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#2E1A86") }
-                c.drawRoundRect(RectF(f * 0.22f, f * 0.66f, f * 0.78f, f * 0.71f), f * 0.02f, f * 0.02f, line)
-            }
-
-            n.contains("złote") || n.contains("zlote") -> {
-                bgPaint.shader = LinearGradient(0f, 0f, f, f, Color.parseColor("#7E12D4"), Color.parseColor("#510894"), Shader.TileMode.CLAMP)
-                c.drawRoundRect(rect, r, r, bgPaint)
-                txtPaint.color = Color.WHITE
-                txtPaint.typeface = Typeface.DEFAULT_BOLD
-                txtPaint.textSize = f * 0.16f
-                c.drawText("ZŁOTE", f * 0.5f, f * 0.45f, txtPaint)
-                txtPaint.textSize = f * 0.15f
-                c.drawText("PRZEBOJE", f * 0.5f, f * 0.66f, txtPaint)
-                txtPaint.color = Color.parseColor("#FF2E4C")
-                txtPaint.textSize = f * 0.15f
-                c.drawText("▶▶", f * 0.5f, f * 0.85f, txtPaint)
-            }
-
-            n.contains("plus") -> {
-                bgPaint.color = Color.parseColor("#F5ECE6")
-                c.drawRoundRect(rect, r, r, bgPaint)
-                txtPaint.color = Color.parseColor("#D61F26")
-                txtPaint.typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD_ITALIC)
-                txtPaint.textSize = f * 0.30f
-                c.drawText("Plus", f * 0.5f, f * 0.55f, txtPaint)
-                txtPaint.typeface = Typeface.DEFAULT_BOLD
-                txtPaint.textSize = f * 0.14f
-                c.drawText("RADIO", f * 0.5f, f * 0.76f, txtPaint)
-            }
-
-            n.contains("357") -> {
-                bgPaint.color = Color.parseColor("#FF6B00")
-                c.drawRoundRect(rect, r, r, bgPaint)
-                txtPaint.color = Color.WHITE
-                txtPaint.typeface = Typeface.DEFAULT_BOLD
-                txtPaint.textSize = f * 0.34f
-                c.drawText("357", f * 0.5f, f * 0.62f, txtPaint)
-            }
-
-            n.contains("nowy świat") || n.contains("nowy swiat") || n == "rnś" -> {
-                bgPaint.color = Color.parseColor("#111827")
-                c.drawRoundRect(rect, r, r, bgPaint)
-                val bar = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#E11D48") }
-                c.drawRoundRect(RectF(f * 0.18f, f * 0.72f, f * 0.82f, f * 0.79f), f * 0.03f, f * 0.03f, bar)
-                txtPaint.color = Color.WHITE
-                txtPaint.typeface = Typeface.DEFAULT_BOLD
-                txtPaint.textSize = f * 0.31f
-                c.drawText("RNŚ", f * 0.5f, f * 0.58f, txtPaint)
-            }
-
-            n.contains("rmf") -> {
-                bgPaint.color = Color.parseColor("#FFD100")
-                c.drawRoundRect(rect, r, r, bgPaint)
-                txtPaint.color = Color.parseColor("#00338D")
-                txtPaint.typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD_ITALIC)
-                txtPaint.textSize = f * 0.31f
-                c.drawText("RMF", f * 0.5f, f * 0.54f, txtPaint)
-                val subTag = when {
-                    n.contains("maxx") || n.contains("max") -> "MAXX"
-                    n.contains("classic") -> "CLASSIC"
-                    n.contains("24") -> "24"
-                    else -> "FM"
-                }
-                txtPaint.color = Color.parseColor("#D91920")
-                txtPaint.textSize = f * 0.17f
-                c.drawText(subTag, f * 0.5f, f * 0.78f, txtPaint)
-            }
-
-            n.contains("tok") -> {
-                bgPaint.color = Color.parseColor("#06374A")
-                c.drawRoundRect(rect, r, r, bgPaint)
-                txtPaint.color = Color.parseColor("#FACC15")
-                txtPaint.typeface = Typeface.DEFAULT_BOLD
-                txtPaint.textSize = f * 0.30f
-                c.drawText("TOK", f * 0.5f, f * 0.54f, txtPaint)
-                txtPaint.color = Color.WHITE
-                txtPaint.textSize = f * 0.18f
-                c.drawText("FM", f * 0.5f, f * 0.78f, txtPaint)
-            }
-
-            n.contains("antyradio") -> {
-                bgPaint.color = Color.parseColor("#141416")
-                c.drawRoundRect(rect, r, r, bgPaint)
-                txtPaint.color = Color.parseColor("#EF4444")
-                txtPaint.typeface = Typeface.DEFAULT_BOLD
-                txtPaint.textSize = f * 0.22f
-                c.drawText("ANTY", f * 0.5f, f * 0.48f, txtPaint)
-                txtPaint.color = Color.WHITE
-                txtPaint.textSize = f * 0.19f
-                c.drawText("RADIO", f * 0.5f, f * 0.72f, txtPaint)
-            }
-
-            else -> {
-                val pal = studioPalettes.get(abs(title.hashCode()) % studioPalettes.size)
-                bgPaint.shader = LinearGradient(
-                    0f,
-                    0f,
-                    f,
-                    f,
-                    pal.topColor,
-                    pal.bottomColor,
-                    Shader.TileMode.CLAMP
-                )
-                c.drawRoundRect(rect, r, r, bgPaint)
-
-                val stroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                    style = Paint.Style.STROKE
-                    strokeWidth = f * 0.03f
-                    color = pal.accentColor
-                    alpha = 150
-                }
-                c.drawRoundRect(
-                    RectF(f * 0.04f, f * 0.04f, f * 0.96f, f * 0.96f),
-                    r * 0.9f,
-                    r * 0.9f,
-                    stroke
-                )
-
-                val words = title.trim().split(Regex("\\s+")).filter { it.isNotEmpty() }
-                val firstWord = words.getOrNull(0).orEmpty()
-                val secondWord = words.getOrNull(1).orEmpty()
-                val monogram = when {
-                    firstWord.isNotEmpty() && secondWord.isNotEmpty() ->
-                        "${firstWord.first()}${secondWord.first()}".uppercase(Locale.forLanguageTag("pl-PL"))
-                    title.length >= 3 -> title.take(3).uppercase(Locale.forLanguageTag("pl-PL"))
-                    else -> title.uppercase(Locale.forLanguageTag("pl-PL"))
-                }
-
-                txtPaint.color = Color.WHITE
-                txtPaint.typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
-                txtPaint.textSize = f * 0.33f
-                c.drawText(monogram, f * 0.5f, f * 0.58f, txtPaint)
-
-                val shortSub = subtitle.take(8).uppercase(Locale.forLanguageTag("pl-PL"))
-                txtPaint.color = pal.accentColor
-                txtPaint.typeface = Typeface.MONOSPACE
-                txtPaint.textSize = f * 0.12f
-                c.drawText(shortSub, f * 0.5f, f * 0.81f, txtPaint)
-            }
-        }
-
-        return bmp
-    }
-}
-
-// =============================================================================
-// KOMPAKTOWY OSCYLOSKOP VOIGHT-KAMPFF (ZMNIEJSZONY PIONOWO, PODWÓJNA FALA CRT)
-// =============================================================================
-
-private class CompactVoightKampffView(context: Context) : View(context) {
-    private val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.parseColor("#06080C")
-    }
-    private val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+// Oryginalna holograficzna soczewka Joi K-2049 (z oddechem świetlnym)
+private class JoiHologramLensView(context: Context) : View(context) {
+    private val outerRingPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
-        strokeWidth = 2f
-        color = Color.parseColor("#1A2430")
     }
-    private val gridPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+    private val arcPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
-        strokeWidth = 1f
-        color = Color.parseColor("#111B24")
+        strokeCap = Paint.Cap.ROUND
     }
-    private val cyanWavePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        style = Paint.Style.STROKE
-        strokeWidth = 3.2f
-        color = Color.parseColor("#00D8E8")
-    }
-    private val amberWavePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        style = Paint.Style.STROKE
-        strokeWidth = 3.5f
-        color = Color.parseColor("#FF8C00")
+    private val corePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
     }
 
-    private val pathAmber = Path()
-    private val pathCyan = Path()
-    private val boxRect = RectF()
-
+    private var activeListening = false
     private var phase = 0f
-    private var boostEnergy = 0f
-    private var audioActive = false
-    private var animating = true
 
-    private val frameTick = object : Runnable {
-        override fun run() {
-            if (!animating) return
-            phase += if (audioActive || boostEnergy > 0.05f) 0.18f else 0.07f
-            boostEnergy *= 0.93f
-            invalidate()
-            postDelayed(this, 33L)
-        }
-    }
-
-    override fun onAttachedToWindow() {
-        super.onAttachedToWindow()
-        removeCallbacks(frameTick)
-        post(frameTick)
-    }
-
-    override fun onDetachedFromWindow() {
-        removeCallbacks(frameTick)
-        super.onDetachedFromWindow()
-    }
-
-    fun setAnimating(enabled: Boolean) {
-        animating = enabled
-        removeCallbacks(frameTick)
-        if (enabled) post(frameTick)
-    }
-
-    fun setAudioActive(active: Boolean) {
-        audioActive = active
-    }
-
-    fun boostPulse() {
-        boostEnergy = 1f
-    }
-
-    override fun onDraw(canvas: Canvas) {
-        super.onDraw(canvas)
-        val w = width.toFloat()
-        val h = height.toFloat()
-        if (w <= 4f || h <= 4f) return
-
-        val rad = h * 0.24f
-        boxRect.set(1f, 1f, w - 1f, h - 1f)
-        canvas.drawRoundRect(boxRect, rad, rad, bgPaint)
-
-        val cols = 10
-        for (i in 1 until cols) {
-            val x = (w / cols) * i
-            canvas.drawLine(x, 2f, x, h - 2f, gridPaint)
-        }
-        canvas.drawLine(2f, h * 0.5f, w - 2f, h * 0.5f, gridPaint)
-
-        val midY = h * 0.5f
-        val baseAmp = if (audioActive) h * 0.23f else h * 0.09f
-        val amp = min(h * 0.40f, baseAmp + boostEnergy * h * 0.24f)
-
-        pathCyan.reset()
-        pathAmber.reset()
-        val steps = 48
-        for (i in 0..steps) {
-            val t = i.toFloat() / steps.toFloat()
-            val x = 4f + t * (w - 8f)
-            val env = sin(t * Math.PI).toFloat()
-            val yCyan = midY + sin((t * 7.2f + phase * 1.15f).toDouble()).toFloat() * amp * 0.82f * env
-            val yAmber = midY + sin((t * 5.6f - phase).toDouble()).toFloat() * amp * env
-            if (i == 0) {
-                pathCyan.moveTo(x, yCyan)
-                pathAmber.moveTo(x, yAmber)
-            } else {
-                pathCyan.lineTo(x, yCyan)
-                pathAmber.lineTo(x, yAmber)
-            }
-        }
-
-        canvas.drawPath(pathCyan, cyanWavePaint)
-        canvas.drawPath(pathAmber, amberWavePaint)
-        canvas.drawRoundRect(boxRect, rad, rad, borderPaint)
-    }
-}
-
-// =============================================================================
-// TŁO CRT K-2049 (LINIE SKANOWANIA CRT + DELIKATNY DESZCZ BLADE RUNNER NOIR)
-// =============================================================================
-
-private class CrtNoirBackdropView(context: Context) : View(context) {
-    private val scanlinePaint = Paint().apply {
-        color = Color.argb(18, 0, 255, 230)
-        strokeWidth = 1f
-    }
-    private val rainPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.argb(26, 70, 210, 235)
-        strokeWidth = 1.4f
-    }
-    private var bgGradient: LinearGradient? = null
-    private val bgPaint = Paint()
-
-    private val dropsX = FloatArray(18) { ((it * 97) % 100) / 100f }
-    private val dropsY = FloatArray(18) { ((it * 53) % 100) / 100f }
-    private var animating = true
-
-    private val rainRunnable = object : Runnable {
-        override fun run() {
-            if (!animating) return
-            for (i in 0 until dropsY.size) {
-                val nextY = dropsY.get(i) + 0.018f
-                dropsY.set(i, if (nextY > 1.08f) -0.08f else nextY)
-            }
-            invalidate()
-            postDelayed(this, 65L)
-        }
-    }
-
-    override fun onAttachedToWindow() {
-        super.onAttachedToWindow()
-        removeCallbacks(rainRunnable)
-        post(rainRunnable)
-    }
-
-    override fun onDetachedFromWindow() {
-        removeCallbacks(rainRunnable)
-        super.onDetachedFromWindow()
-    }
-
-    fun setAnimating(enabled: Boolean) {
-        animating = enabled
-        removeCallbacks(rainRunnable)
-        if (enabled) post(rainRunnable)
-    }
-
-    override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
-        super.onSizeChanged(w, h, oldw, oldh)
-        if (w > 0 && h > 0) {
-            bgGradient = LinearGradient(
-                0f, 0f, w * 0.35f, h.toFloat(),
-                intArrayOf(
-                    Color.parseColor("#0A1318"),
-                    Color.parseColor("#071920"),
-                    Color.parseColor("#05090D")
-                ),
-                floatArrayOf(0f, 0.52f, 1f),
-                Shader.TileMode.CLAMP
-            )
-            bgPaint.shader = bgGradient
-        }
+    fun setListeningPulse(active: Boolean) {
+        activeListening = active
+        invalidate()
     }
 
     override fun onDraw(canvas: Canvas) {
@@ -2733,18 +2390,237 @@ private class CrtNoirBackdropView(context: Context) : View(context) {
         val h = height.toFloat()
         if (w <= 0f || h <= 0f) return
 
+        val cx = w * 0.5f
+        val cy = h * 0.5f
+        val r = min(w, h) * 0.44f
+
+        // Ciemne tło soczewki
+        corePaint.color = Color.parseColor(if (activeListening) "#1A2530" else "#101820")
+        canvas.drawCircle(cx, cy, r, corePaint)
+
+        // Zewnętrzny pierścień bursztynowy
+        outerRingPaint.strokeWidth = r * 0.10f
+        outerRingPaint.color = Color.parseColor(if (activeListening) "#FF8C00" else "#D97706")
+        canvas.drawCircle(cx, cy, r * 0.94f, outerRingPaint)
+
+        // Wewnętrzne łuki przesłony holograficznej (cyjan)
+        val arcRect = RectF(cx - r * 0.64f, cy - r * 0.64f, cx + r * 0.64f, cy + r * 0.64f)
+        arcPaint.strokeWidth = r * 0.09f
+        arcPaint.color = Color.parseColor("#4DD0E1")
+        val rot = phase * 38f
+        canvas.drawArc(arcRect, rot, 110f, false, arcPaint)
+        canvas.drawArc(arcRect, rot + 180f, 110f, false, arcPaint)
+
+        // Świetlisty rdzeń Joi
+        val pulseScale = if (activeListening) 0.28f + 0.07f * sin(phase * 3.0f) else 0.23f
+        corePaint.color = Color.parseColor(if (activeListening) "#4DD0E1" else "#FF8C00")
+        canvas.drawCircle(cx, cy, r * pulseScale, corePaint)
+
+        if (activeListening) {
+            phase += 0.09f
+            postInvalidateDelayed(36L)
+        }
+    }
+}
+
+// Kompaktowy oscyloskop Voight-Kampff (widoczny wyłącznie podczas wywołania Joi)
+private class VoightKampffWaveView(context: Context) : View(context) {
+    private val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.parseColor("#070B0F")
+        style = Paint.Style.FILL
+    }
+    private val gridPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.parseColor("#13202B")
+        strokeWidth = 1f
+        style = Paint.Style.STROKE
+    }
+    private val amberWave = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.parseColor("#FF8C00")
+        strokeWidth = 3.2f
+        style = Paint.Style.STROKE
+    }
+    private val cyanWave = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.parseColor("#00E5FF")
+        strokeWidth = 2.6f
+        style = Paint.Style.STROKE
+    }
+    private val pathAmber = Path()
+    private val pathCyan = Path()
+    private var phase = 0f
+    private var energy = 0.45f
+
+    fun setActiveEnergy(level: Float) {
+        energy = level.coerceIn(0.12f, 1.0f)
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        super.onDraw(canvas)
+        val w = width.toFloat()
+        val h = height.toFloat()
+        if (w <= 4f || h <= 4f) return
+
+        val r = h * 0.22f
+        canvas.drawRoundRect(RectF(0f, 0f, w, h), r, r, bgPaint)
+        canvas.drawLine(0f, h * 0.5f, w, h * 0.5f, gridPaint)
+
+        pathAmber.reset()
+        pathCyan.reset()
+        val midY = h * 0.5f
+        val maxAmp = h * 0.36f * energy
+        val steps = 48
+
+        for (i in 0..steps) {
+            val t = i.toFloat() / steps.toFloat()
+            val x = t * w
+            val envelope = sin(t * Math.PI).toFloat()
+            val y1 = midY + sin((t * 10.0f) + phase) * maxAmp * envelope
+            val y2 = midY + cos((t * 8.0f) - phase * 1.3f) * (maxAmp * 0.78f) * envelope
+            if (i == 0) {
+                pathAmber.moveTo(x, y1)
+                pathCyan.moveTo(x, y2)
+            } else {
+                pathAmber.lineTo(x, y1)
+                pathCyan.lineTo(x, y2)
+            }
+        }
+        canvas.drawPath(pathCyan, cyanWave)
+        canvas.drawPath(pathAmber, amberWave)
+
+        if (isShown) {
+            phase += 0.18f
+            postInvalidateDelayed(36L)
+        }
+    }
+}
+
+// Okrągły, czysty przycisk Play / Pauza (jak na zrzutach wzorcowych)
+private class PlayPauseCircleView(
+    context: Context,
+    private val filledWhite: Boolean
+) : View(context) {
+
+    private val circlePaint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val iconPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val triPath = Path()
+    private var isPlaying = false
+
+    fun setPlayingState(playing: Boolean) {
+        if (isPlaying != playing) {
+            isPlaying = playing
+            invalidate()
+        }
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        super.onDraw(canvas)
+        val w = width.toFloat()
+        val h = height.toFloat()
+        val cx = w * 0.5f
+        val cy = h * 0.5f
+        val r = min(w, h) * 0.48f
+
+        if (filledWhite) {
+            circlePaint.style = Paint.Style.FILL
+            circlePaint.color = Color.WHITE
+            canvas.drawCircle(cx, cy, r, circlePaint)
+            iconPaint.color = Color.parseColor("#080C10")
+        } else {
+            circlePaint.style = Paint.Style.FILL
+            circlePaint.color = Color.parseColor("#FF8C00")
+            canvas.drawCircle(cx, cy, r, circlePaint)
+            iconPaint.color = Color.parseColor("#080C10")
+        }
+        iconPaint.style = Paint.Style.FILL
+
+        if (isPlaying) {
+            val barW = r * 0.22f
+            val barH = r * 0.74f
+            val gap = r * 0.16f
+            canvas.drawRoundRect(
+                RectF(cx - gap - barW, cy - barH * 0.5f, cx - gap, cy + barH * 0.5f),
+                3f, 3f, iconPaint
+            )
+            canvas.drawRoundRect(
+                RectF(cx + gap, cy - barH * 0.5f, cx + gap + barW, cy + barH * 0.5f),
+                3f, 3f, iconPaint
+            )
+        } else {
+            val sz = r * 0.44f
+            triPath.reset()
+            triPath.moveTo(cx - sz * 0.65f, cy - sz)
+            triPath.lineTo(cx + sz * 1.05f, cy)
+            triPath.lineTo(cx - sz * 0.65f, cy + sz)
+            triPath.close()
+            canvas.drawPath(triPath, iconPaint)
+        }
+    }
+}
+
+// Cienka linia czasu na dole Mini-Playera i kart odcinków
+private class CrtMiniProgressView(context: Context) : View(context) {
+    private val trackPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.parseColor("#243240")
+        style = Paint.Style.FILL
+    }
+    private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.parseColor("#FF8C00")
+        style = Paint.Style.FILL
+    }
+    private var fraction = 0f
+    private var liveMode = false
+
+    fun setProgressFraction(value: Float, isLiveRadio: Boolean) {
+        fraction = value.coerceIn(0f, 1f)
+        liveMode = isLiveRadio
+        invalidate()
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        super.onDraw(canvas)
+        val w = width.toFloat()
+        val h = height.toFloat()
+        if (w <= 0f || h <= 0f) return
+        val rr = h * 0.5f
+        canvas.drawRoundRect(RectF(0f, 0f, w, h), rr, rr, trackPaint)
+        fillPaint.color = Color.parseColor(if (liveMode) "#4DD0E1" else "#FF8C00")
+        val fw = w * fraction
+        if (fw > 1f) {
+            canvas.drawRoundRect(RectF(0f, 0f, fw, h), rr, rr, fillPaint)
+        }
+    }
+}
+
+// Subtelne tło CRT z liniami skanowania (zachowuje klimat K-2049 bez przytłaczania treści)
+private class CrtBackdropView(context: Context) : View(context) {
+    private val bgPaint = Paint()
+    private val scanlinePaint = Paint().apply {
+        color = Color.argb(14, 77, 208, 225)
+        strokeWidth = 1f
+    }
+    private var cachedH = -1
+
+    override fun onDraw(canvas: Canvas) {
+        super.onDraw(canvas)
+        val w = width.toFloat()
+        val h = height.toFloat()
+        if (w <= 0f || h <= 0f) return
+
+        if (height != cachedH) {
+            cachedH = height
+            bgPaint.shader = LinearGradient(
+                0f, 0f, 0f, h,
+                Color.parseColor("#091319"),
+                Color.parseColor("#05080C"),
+                Shader.TileMode.CLAMP
+            )
+        }
         canvas.drawRect(0f, 0f, w, h, bgPaint)
 
-        for (i in 0 until dropsX.size) {
-            val x = dropsX.get(i) * w
-            val y = dropsY.get(i) * h
-            canvas.drawLine(x, y, x - 8f, y + 36f, rainPaint)
-        }
-
-        var sy = 0f
-        while (sy < h) {
-            canvas.drawLine(0f, sy, w, sy, scanlinePaint)
-            sy += 6f
+        var y = 0f
+        val step = 7f
+        while (y < h) {
+            canvas.drawLine(0f, y, w, y, scanlinePaint)
+            y += step
         }
     }
 }
