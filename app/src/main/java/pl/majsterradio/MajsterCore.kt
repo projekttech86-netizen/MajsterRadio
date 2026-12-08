@@ -14,6 +14,7 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.LinearGradient
 import android.graphics.Paint
+import android.graphics.Path
 import android.graphics.RadialGradient
 import android.graphics.RectF
 import android.graphics.Shader
@@ -53,10 +54,13 @@ import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.session.CommandButton
 import androidx.media3.session.LibraryResult
 import androidx.media3.session.MediaController
 import androidx.media3.session.MediaLibraryService
 import androidx.media3.session.MediaSession
+import androidx.media3.session.SessionCommand
+import androidx.media3.session.SessionResult
 import androidx.media3.session.SessionToken
 import com.google.common.collect.ImmutableList
 import com.google.common.util.concurrent.Futures
@@ -80,10 +84,11 @@ import java.io.StringReader
 import java.net.URLEncoder
 import java.text.Normalizer
 import java.util.Locale
-import java.util.Random
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
+import kotlin.math.cos
 import kotlin.math.roundToInt
+import kotlin.math.sin
 import kotlin.math.sqrt
 
 data class RadioPreset(
@@ -129,11 +134,25 @@ data class SavedProgress(
     val updatedAt: Long
 )
 
+data class RecentRadioEntry(
+    val name: String,
+    val subtitle: String,
+    val streamUrl: String,
+    val isCatalogPreset: Boolean,
+    val playedAt: Long
+)
+
+data class OnlineRadioHit(
+    val name: String,
+    val streamUrl: String,
+    val subtitle: String
+)
+
 object Catalog {
     val radios = listOf(
         RadioPreset(
             "Radio Eska", "eska", "ESKA", "#FF5E00", "#FFFFFF",
-            "HITY NA CZASIE", "#FF8A00", "Radio Eska Warszawa",
+            "eska.pl, Warszawa, PL", "#FF8A00", "Radio Eska Warszawa",
             listOf(
                 "https://ic1.smcdn.pl/2380-1.mp3",
                 "https://ic2.smcdn.pl/2380-1.mp3",
@@ -143,7 +162,7 @@ object Catalog {
         ),
         RadioPreset(
             "Radio ZET", "ZET", "ZET", "#E30613", "#FFFFFF",
-            "SIŁA MUZYKI", "#FF5252", "Radio ZET",
+            "radiozet.pl, Warszawa, PL", "#FF5252", "Radio ZET",
             listOf(
                 "https://zt.cdn.eurozet.pl/zet-net.mp3",
                 "https://n-15-12.dcs.redcdn.pl/sc/o2/Eurozet/live/audio.livx",
@@ -153,7 +172,7 @@ object Catalog {
         ),
         RadioPreset(
             "VOX FM", "VOX", "VOX", "#FF9800", "#FFFFFF",
-            "W RYTMIE HITÓW", "#00DCEB", "VOX FM",
+            "voxfm.pl, W rytmie hitów", "#00DCEB", "VOX FM",
             listOf(
                 "https://ic1.smcdn.pl/3990-1.mp3",
                 "https://ic2.smcdn.pl/3990-1.mp3",
@@ -163,7 +182,7 @@ object Catalog {
         ),
         RadioPreset(
             "Meloradio", "melo", "MELO", "#9C27B0", "#FFD54F",
-            "ŁAGODNE PRZEBOJE", "#AEEA00", "Meloradio",
+            "meloradio.pl, Łagodne przeboje", "#AEEA00", "Meloradio",
             listOf(
                 "https://ml.cdn.eurozet.pl/mel-net.mp3",
                 "https://n-4-2.dcs.redcdn.pl/sc/o2/Eurozet/live/meloradio.livx"
@@ -172,7 +191,7 @@ object Catalog {
         ),
         RadioPreset(
             "Złote Przeboje", "ZŁOTE", "ZLOTE", "#FFB300", "#1A1200",
-            "NAJWIĘKSZE KLASYKI", "#FFD54F", "Złote Przeboje",
+            "zloteprzeboje.pl, Warszawa, PL", "#FFD54F", "Złote Przeboje",
             listOf(
                 "https://radiostream.pl/tuba9-1.mp3",
                 "https://radiostream.pl/tuba8920-1.mp3",
@@ -182,7 +201,7 @@ object Catalog {
         ),
         RadioPreset(
             "Radio 357", "357", "BOX", "#1D130B", "#FF8A00",
-            "TERMINAL WALLACE • AUTORSKIE", "#FF8A00", "Radio 357",
+            "radio357.pl, Audycje autorskie", "#FF8A00", "Radio 357",
             listOf(
                 "https://stream.rcs.revma.com/ye5kghkgcm0uv",
                 "https://n17a-eu.rcs.revma.com/ye5kghkgcm0uv"
@@ -191,7 +210,7 @@ object Catalog {
         ),
         RadioPreset(
             "Radio Nowy Świat", "RNŚ", "BOX", "#0B1D26", "#00DCEB",
-            "TERMINAL WALLACE • LIVE", "#00DCEB", "Radio Nowy Świat",
+            "nowyswiat.online, Warszawa, PL", "#00DCEB", "Radio Nowy Świat",
             listOf(
                 "https://stream.rcs.revma.com/ypqt40u0x1zuv",
                 "https://n07a-eu.rcs.revma.com/ypqt40u0x1zuv"
@@ -200,7 +219,7 @@ object Catalog {
         ),
         RadioPreset(
             "TOK FM", "TOK", "BOX", "#0D3746", "#40C4FF",
-            "PIERWSZE RADIO INFORMACYJNE", "#00DCEB", "TOK FM",
+            "tokfm.pl, Pierwsze Radio Informacyjne", "#00DCEB", "TOK FM",
             listOf(
                 "https://radiostream.pl/tuba10-1.mp3",
                 "https://fm.tuba.pl/play/10/2/radio-tok-fm"
@@ -209,7 +228,7 @@ object Catalog {
         ),
         RadioPreset(
             "Plus Warszawa", "Plus+", "PLUS", "#FFD600", "#0B1B3D",
-            "PRZEBOJE ZAWSZE MŁODE", "#FFD740", "Radio Plus Warszawa",
+            "radioplus.pl, Warszawa 96,5 FM", "#FFD740", "Radio Plus Warszawa",
             listOf(
                 "https://ic1.smcdn.pl/4000-1.mp3",
                 "https://ic2.smcdn.pl/4000-1.mp3",
@@ -219,7 +238,7 @@ object Catalog {
         ),
         RadioPreset(
             "Radio Kolor", "103", "KOLOR", "#00ACC1", "#FFFFFF",
-            "BARWNE BRZMIENIE 103 FM", "#00E5FF", "Radio Kolor 103",
+            "radiokolor.pl, Warszawa 103 FM", "#00E5FF", "Radio Kolor 103",
             listOf(
                 "https://stream.radiokolor.pl:8000/kolor128.mp3",
                 "http://stream.radiokolor.pl:8000/kolor128.mp3"
@@ -228,7 +247,7 @@ object Catalog {
         ),
         RadioPreset(
             "Radio FaMa", "FaMa", "FAMA", "#1E88E5", "#FFEB3B",
-            "MUZYCZNA ENERGIA", "#40C4FF", "Radio FaMa",
+            "radiofama.com.pl, Muzyczna energia", "#40C4FF", "Radio FaMa",
             listOf(
                 "https://stream2.nadaje.com:8076/;stream.mp3",
                 "http://stream2.nadaje.com:8076/;"
@@ -240,68 +259,236 @@ object Catalog {
     val podcasts = listOf(
         PodcastPreset(
             "Astrofaza", "ASTRO", "FAZA", "#0E293B", "#07131D", "#00DCEB",
-            "TERMINAL WALLACE • KOSMOS",
+            "Kosmos i astrofizyka • Piotr Kosek",
             listOf("https://anchor.fm/s/4b58f7dc/podcast/rss"),
             "Astrofaza",
             listOf("astrofaza", "astro faza", "kosmos")
         ),
         PodcastPreset(
             "Radio Naukowe", "NAUKA", "2049", "#2C1029", "#130712", "#FF4081",
-            "TERMINAL WALLACE • NAUKA",
+            "Rozmowy z naukowcami • Karolina Głowacka",
             listOf("https://radionaukowe.pl/feed/podcast/"),
             "Radio Naukowe Karolina Głowacka",
             listOf("radio naukowe", "naukowe", "glowacka")
         ),
         PodcastPreset(
             "Dział Zagraniczny", "DZ", "REPORT", "#331A08", "#140903", "#FF9100",
-            "TERMINAL WALLACE • ŚWIAT",
+            "Reportaże ze świata • Maciej Okraszewski",
             listOf("https://anchor.fm/s/127b1050/podcast/rss"),
             "Dział Zagraniczny",
             listOf("dzial zagraniczny", "zagraniczny", "okraszewski")
         ),
         PodcastPreset(
             "Przemek Górczyk", "PRZEMEK", "GÓRCZYK", "#2E1509", "#120804", "#FFAB40",
-            "TERMINAL WALLACE • ROZMOWY",
+            "Długie rozmowy i wywiady",
             listOf("https://anchor.fm/s/12627b3c/podcast/rss"),
             "Przemek Górczyk Podcast",
             listOf("przemek", "gorczyk", "przemek gorczyk")
         ),
         PodcastPreset(
             "Nauka. To Lubię", "NAUKA", "TO LUBIĘ", "#0A223D", "#050F1C", "#40C4FF",
-            "TERMINAL WALLACE • ROŻEK",
+            "Popularyzacja nauki • dr Tomasz Rożek",
             listOf(),
             "Nauka To Lubię Tomasz Rożek",
             listOf("nauka to lubie", "rozek", "tomasz rozek")
         ),
         PodcastPreset(
             "Szewko • Na Wschód", "NA", "WSCHÓD", "#331018", "#140609", "#FF5252",
-            "TERMINAL WALLACE • GEOPOLITYKA",
+            "Geopolityka i Bliski Wschód • dr W. Szewko",
             listOf(),
             "Wojciech Szewko Na Wschód od Bliskiego Wschodu",
             listOf("szewko", "na wschod", "wojciech szewko", "bliskiego wschodu")
         ),
         PodcastPreset(
             "Wojciech Cejrowski", "WC", "STUDIO", "#2B2208", "#141003", "#FFD740",
-            "TERMINAL WALLACE • DZIKI ZACHÓD",
+            "Studio Dziki Zachód • Przegląd prasy",
             listOf(),
             "Wojciech Cejrowski Radiowy Przegląd Prasy",
             listOf("cejrowski", "wojciech cejrowski", "dziki zachod")
         ),
         PodcastPreset(
             "SCE TV • Woźniak", "SCE", "TV", "#122B1D", "#07140D", "#69F0AE",
-            "TERMINAL WALLACE • ENERGIA",
+            "Geopolityka i surowce • Piotr Woźniak",
             listOf(),
             "Piotr Woźniak geopolityka energia",
             listOf("sce", "sce tv", "piotr wozniak", "wozniak")
         ),
         PodcastPreset(
             "Cyprian Majcher", "CYPRIAN", "MAJCHER", "#261433", "#100817", "#EA80FC",
-            "TERMINAL WALLACE • WYWIADY",
+            "Rozmowy o technologii i świecie",
             listOf(),
             "Cyprian Majcher Podcast",
             listOf("cyprian", "majcher", "cyprian majcher")
         )
     )
+}
+
+// Magazyn Ulubionych (osobno dla Radia i Podcastow) oraz Ostatnio sluchanych stacji radiowych
+object FavoritesAndRecentsStore {
+    private const val PREF_NAME = "majster_auto_fav_recents"
+    private const val KEY_FAV_RADIOS = "fav_radios_v1"
+    private const val KEY_FAV_PODCASTS = "fav_podcasts_v1"
+    private const val KEY_RECENT_RADIOS = "recent_radios_v1"
+
+    private val defaultFavoriteRadios = listOf(
+        "Plus Warszawa",
+        "Radio ZET",
+        "Złote Przeboje",
+        "Radio Eska",
+        "Radio 357",
+        "Radio Nowy Świat"
+    )
+
+    private val defaultFavoritePodcasts = listOf(
+        "Przemek Górczyk",
+        "Astrofaza",
+        "Dział Zagraniczny",
+        "Szewko • Na Wschód",
+        "Radio Naukowe"
+    )
+
+    fun getFavoriteRadioNames(context: Context): List<String> {
+        val prefs = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+        val raw = prefs.getString(KEY_FAV_RADIOS, null) ?: return defaultFavoriteRadios
+        return parseStringList(raw).ifEmpty { defaultFavoriteRadios }
+    }
+
+    fun isRadioFavorite(context: Context, radioName: String): Boolean =
+        getFavoriteRadioNames(context).any { it.equals(radioName, ignoreCase = true) }
+
+    fun toggleFavoriteRadio(context: Context, radioName: String): Boolean {
+        val current = getFavoriteRadioNames(context).toMutableList()
+        val existingIdx = current.indexOfFirst { it.equals(radioName, ignoreCase = true) }
+        val nowFav = if (existingIdx >= 0) {
+            current.removeAt(existingIdx)
+            false
+        } else {
+            current.add(0, radioName)
+            true
+        }
+        saveStringList(context, KEY_FAV_RADIOS, current)
+        return nowFav
+    }
+
+    fun getFavoritePodcastNames(context: Context): List<String> {
+        val prefs = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+        val raw = prefs.getString(KEY_FAV_PODCASTS, null) ?: return defaultFavoritePodcasts
+        return parseStringList(raw).ifEmpty { defaultFavoritePodcasts }
+    }
+
+    fun isPodcastFavorite(context: Context, podcastName: String): Boolean =
+        getFavoritePodcastsList(context).any { it.name.equals(podcastName, ignoreCase = true) }
+
+    fun getFavoritePodcastsList(context: Context): List<PodcastPreset> {
+        val names = getFavoritePodcastNames(context)
+        val out = mutableListOf<PodcastPreset>()
+        for (n in names) {
+            Catalog.podcasts.firstOrNull { it.name.equals(n, ignoreCase = true) }?.let { out.add(it) }
+        }
+        return out
+    }
+
+    fun toggleFavoritePodcast(context: Context, podcastName: String): Boolean {
+        val current = getFavoritePodcastNames(context).toMutableList()
+        val existingIdx = current.indexOfFirst { it.equals(podcastName, ignoreCase = true) }
+        val nowFav = if (existingIdx >= 0) {
+            current.removeAt(existingIdx)
+            false
+        } else {
+            current.add(0, podcastName)
+            true
+        }
+        saveStringList(context, KEY_FAV_PODCASTS, current)
+        return nowFav
+    }
+
+    fun recordRecentRadio(context: Context, name: String, subtitle: String, streamUrl: String, isCatalogPreset: Boolean) {
+        if (name.isBlank()) return
+        val prefs = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+        val existing = getRecentRadiosRaw(context).toMutableList()
+        existing.removeAll { it.name.equals(name, ignoreCase = true) }
+        existing.add(
+            0,
+            RecentRadioEntry(
+                name = name,
+                subtitle = subtitle,
+                streamUrl = streamUrl,
+                isCatalogPreset = isCatalogPreset,
+                playedAt = System.currentTimeMillis()
+            )
+        )
+        val arr = JSONArray()
+        existing.take(20).forEach { r ->
+            arr.put(JSONObject().apply {
+                put("name", r.name)
+                put("subtitle", r.subtitle)
+                put("streamUrl", r.streamUrl)
+                put("isCatalogPreset", r.isCatalogPreset)
+                put("playedAt", r.playedAt)
+            })
+        }
+        prefs.edit().putString(KEY_RECENT_RADIOS, arr.toString()).apply()
+    }
+
+    fun getRecentRadios(context: Context): List<RecentRadioEntry> {
+        val saved = getRecentRadiosRaw(context)
+        if (saved.isNotEmpty()) return saved
+        return Catalog.radios.take(6).mapIndexed { idx, r ->
+            RecentRadioEntry(
+                name = r.name,
+                subtitle = r.subtitle,
+                streamUrl = r.directUrls.firstOrNull().orEmpty(),
+                isCatalogPreset = true,
+                playedAt = System.currentTimeMillis() - idx * 60_000L
+            )
+        }
+    }
+
+    private fun getRecentRadiosRaw(context: Context): List<RecentRadioEntry> {
+        val prefs = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+        val raw = prefs.getString(KEY_RECENT_RADIOS, null) ?: return emptyList()
+        val out = mutableListOf<RecentRadioEntry>()
+        try {
+            val arr = JSONArray(raw)
+            for (i in 0 until arr.length()) {
+                val o = arr.getJSONObject(i)
+                val name = o.optString("name").trim()
+                if (name.isNotBlank()) {
+                    out.add(
+                        RecentRadioEntry(
+                            name = name,
+                            subtitle = o.optString("subtitle"),
+                            streamUrl = o.optString("streamUrl"),
+                            isCatalogPreset = o.optBoolean("isCatalogPreset", true),
+                            playedAt = o.optLong("playedAt", 0L)
+                        )
+                    )
+                }
+            }
+        } catch (_: Exception) {}
+        return out
+    }
+
+    private fun parseStringList(raw: String): List<String> {
+        val out = mutableListOf<String>()
+        try {
+            val arr = JSONArray(raw)
+            for (i in 0 until arr.length()) {
+                val s = arr.optString(i).trim()
+                if (s.isNotBlank()) out.add(s)
+            }
+        } catch (_: Exception) {}
+        return out
+    }
+
+    private fun saveStringList(context: Context, key: String, items: List<String>) {
+        val arr = JSONArray()
+        items.distinct().forEach { arr.put(it) }
+        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putString(key, arr.toString())
+            .apply()
+    }
 }
 
 object PodcastHistoryStore {
@@ -359,129 +546,471 @@ object PodcastHistoryStore {
     }
 }
 
-// Generator grafik Blade Runner K-2049 dla Android Auto (lekka kompresja WebP chroniaca limit 1 MB Bindera)
+// Generator oryginalnych, kontrastowych logotypow stacji radiowych i podcastow oraz przezroczystych ikon zakladek dla Android Auto
 object CarArtGenerator {
     private val cache = ConcurrentHashMap<String, ByteArray>()
 
+    const val ICON_STAR = "ICON_STAR"
+    const val ICON_RECENT = "ICON_RECENT"
+    const val ICON_RADIO = "ICON_RADIO"
+    const val ICON_PODCAST = "ICON_PODCAST"
+    const val ICON_CATALOG = "ICON_CATALOG"
+
+    // Ikony zakladek i podmenu rysowane biala linia na w 100% PRZEZROCZYSTYM tle PNG (zero bialych kwadratow w Android Auto!)
+    fun getTabIconPngBytes(iconType: String): ByteArray {
+        val cacheKey = "TAB_ICON_V3_$iconType"
+        cache.get(cacheKey)?.let { return it }
+
+        val size = 144
+        val f = size.toFloat()
+        val bmp = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
+        bmp.eraseColor(Color.TRANSPARENT)
+        val c = Canvas(bmp)
+
+        val stroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.WHITE
+            style = Paint.Style.STROKE
+            strokeWidth = f * 0.072f
+            strokeCap = Paint.Cap.ROUND
+            strokeJoin = Paint.Join.ROUND
+        }
+        val fill = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.WHITE
+            style = Paint.Style.FILL
+        }
+
+        when (iconType) {
+            ICON_STAR -> {
+                // Gwiazdka (Ulubione) — identycznie jak na zdjeciu wzorcowym Android Auto
+                val path = Path()
+                val cx = f * 0.5f
+                val cy = f * 0.52f
+                val outerR = f * 0.36f
+                val innerR = f * 0.155f
+                for (i in 0 until 10) {
+                    val angle = Math.toRadians((-90.0 + i * 36.0))
+                    val r = if (i % 2 == 0) outerR else innerR
+                    val x = (cx + cos(angle) * r).toFloat()
+                    val y = (cy + sin(angle) * r).toFloat()
+                    if (i == 0) path.moveTo(x, y) else path.lineTo(x, y)
+                }
+                path.close()
+                c.drawPath(path, stroke)
+            }
+            ICON_RECENT -> {
+                // Zegar historii ze strzalka cofania (Ostatnio) — jak na zdjeciu wzorcowym
+                val cx = f * 0.5f
+                val cy = f * 0.52f
+                val r = f * 0.33f
+                val oval = RectF(cx - r, cy - r, cx + r, cy + r)
+                c.drawArc(oval, -55f, 305f, false, stroke)
+
+                // Grot strzalki na gorze z lewej
+                val arrowX = (cx + cos(Math.toRadians(-110.0)) * r).toFloat()
+                val arrowY = (cy + sin(Math.toRadians(-110.0)) * r).toFloat()
+                c.drawLine(arrowX, arrowY, arrowX - f * 0.02f, arrowY - f * 0.13f, stroke)
+                c.drawLine(arrowX, arrowY, arrowX + f * 0.13f, arrowY - f * 0.01f, stroke)
+
+                // Wskazowki zegara
+                c.drawLine(cx, cy, cx, cy - r * 0.52f, stroke)
+                c.drawLine(cx, cy, cx + r * 0.42f, cy + r * 0.22f, stroke)
+            }
+            ICON_RADIO -> {
+                // Odbiornik radiowy FM z antena
+                val body = RectF(f * 0.17f, f * 0.38f, f * 0.83f, f * 0.80f)
+                c.drawRoundRect(body, f * 0.08f, f * 0.08f, stroke)
+                // Antena ukosna u gory
+                c.drawLine(f * 0.28f, f * 0.38f, f * 0.68f, f * 0.18f, stroke)
+                c.drawCircle(f * 0.70f, f * 0.17f, f * 0.038f, fill)
+                // Pokretlo tunera i linie glosnika
+                c.drawCircle(f * 0.65f, f * 0.59f, f * 0.09f, stroke)
+                c.drawLine(f * 0.28f, f * 0.52f, f * 0.45f, f * 0.52f, stroke)
+                c.drawLine(f * 0.28f, f * 0.66f, f * 0.45f, f * 0.66f, stroke)
+            }
+            ICON_PODCAST -> {
+                // Mikrofon studyjny z falami (Podcasty)
+                val capsule = RectF(f * 0.39f, f * 0.18f, f * 0.61f, f * 0.54f)
+                c.drawRoundRect(capsule, f * 0.11f, f * 0.11f, stroke)
+                val holder = RectF(f * 0.29f, f * 0.28f, f * 0.71f, f * 0.64f)
+                c.drawArc(holder, 0f, 180f, false, stroke)
+                c.drawLine(f * 0.5f, f * 0.64f, f * 0.5f, f * 0.80f, stroke)
+                c.drawLine(f * 0.36f, f * 0.80f, f * 0.64f, f * 0.80f, stroke)
+                // Boczne fale radiowe
+                val waveL = RectF(f * 0.16f, f * 0.22f, f * 0.42f, f * 0.54f)
+                c.drawArc(waveL, 135f, 90f, false, stroke)
+                val waveR = RectF(f * 0.58f, f * 0.22f, f * 0.84f, f * 0.54f)
+                c.drawArc(waveR, -45f, 90f, false, stroke)
+            }
+            else -> {
+                // Katalog (siatka 2x2 kafelkow)
+                val gap = f * 0.06f
+                val m = f * 0.20f
+                val half = f * 0.5f
+                val r = f * 0.06f
+                c.drawRoundRect(RectF(m, m, half - gap, half - gap), r, r, stroke)
+                c.drawRoundRect(RectF(half + gap, m, f - m, half - gap), r, r, stroke)
+                c.drawRoundRect(RectF(m, half + gap, half - gap, f - m), r, r, stroke)
+                c.drawRoundRect(RectF(half + gap, half + gap, f - m, f - m), r, r, stroke)
+            }
+        }
+
+        val bos = ByteArrayOutputStream()
+        bmp.compress(Bitmap.CompressFormat.PNG, 100, bos)
+        bmp.recycle()
+        val bytes = bos.toByteArray()
+        cache.put(cacheKey, bytes)
+        return bytes
+    }
+
+    // Oryginalne, wyraziste logotypy stacji radiowych (wzorowane 1:1 na zdjeciach z auta i BrandBadgeView)
+    fun getRadioLogoBytes(preset: RadioPreset): ByteArray =
+        getPngBytes("BRAND_R_V3_${preset.name}", preset.code, "FM", preset.badgeBgHex, preset.badgeFgHex, preset.subtitleHex)
+
+    fun getPodcastLogoBytes(preset: PodcastPreset): ByteArray =
+        getPngBytes("BRAND_P_V3_${preset.name}", preset.topLine, preset.botLine, preset.badgeBgStart, preset.badgeBgEnd, preset.accentHex)
+
     fun getPngBytes(key: String, top: String, bot: String, bg1Hex: String, bg2Hex: String, accentHex: String): ByteArray {
         cache.get(key)?.let { return it }
-        val size = 384
-        val fSize = size.toFloat()
-        val s = fSize / 480f
+
+        val size = 320
+        val w = size.toFloat()
+        val h = size.toFloat()
         val bmp = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
         val c = Canvas(bmp)
-        val p = Paint(Paint.ANTI_ALIAS_FLAG)
-        val accentColor = runCatching { Color.parseColor(accentHex) }.getOrDefault(Color.parseColor("#FF8A00"))
-        val bgTopColor = runCatching { Color.parseColor(bg1Hex) }.getOrDefault(Color.parseColor("#18100A"))
-
-        p.shader = LinearGradient(
-            0f, 0f, 0f, fSize,
-            intArrayOf(
-                Color.parseColor("#1D1108"),
-                Color.parseColor("#080B10"),
-                Color.parseColor("#072D36")
-            ),
-            floatArrayOf(0f, 0.52f, 1f),
-            Shader.TileMode.CLAMP
-        )
-        c.drawRoundRect(RectF(0f, 0f, fSize, fSize), 52f * s, 52f * s, p)
-        p.shader = null
-
-        p.shader = RadialGradient(
-            fSize * 0.5f, fSize * 0.45f, fSize * 0.52f,
-            Color.argb(85, Color.red(bgTopColor), Color.green(bgTopColor), Color.blue(bgTopColor)),
-            Color.TRANSPARENT,
-            Shader.TileMode.CLAMP
-        )
-        c.drawRect(0f, 0f, fSize, fSize, p)
-        p.shader = null
-
-        val rnd = Random(key.hashCode().toLong())
-        p.style = Paint.Style.FILL
-        for (i in 0 until 14) {
-            val bx = rnd.nextFloat() * fSize
-            val by = rnd.nextFloat() * fSize
-            val br = (8f + rnd.nextFloat() * 22f) * s
-            val isAmber = i % 2 == 0
-            p.color = if (isAmber) Color.argb(36, 255, 138, 0) else Color.argb(34, 0, 220, 235)
-            c.drawCircle(bx, by, br, p)
+        val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+        val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            textAlign = Paint.Align.CENTER
+            isFakeBoldText = true
         }
-
-        p.style = Paint.Style.STROKE
-        for (i in 0 until 38) {
-            val rx = rnd.nextFloat() * (fSize + 80f * s) - 40f * s
-            val ry = rnd.nextFloat() * fSize
-            val len = (34f + rnd.nextFloat() * 68f) * s
-            p.strokeWidth = (if (i % 4 == 0) 2.6f else 1.6f) * s
-            p.color = if (i % 5 == 0) Color.argb(85, 255, 145, 0) else Color.argb(95, 0, 220, 235)
-            c.drawLine(rx, ry, rx - len * 0.23f, ry + len, p)
+        val subPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            textAlign = Paint.Align.CENTER
         }
+        val shapePaint = Paint(Paint.ANTI_ALIAS_FLAG)
+        val fullRect = RectF(0f, 0f, w, h)
+        val radius = w * 0.14f
 
-        val cardMargin = 34f * s
-        val cardRect = RectF(cardMargin, cardMargin, fSize - cardMargin, fSize - cardMargin)
-        p.style = Paint.Style.FILL
-        p.color = Color.argb(155, 10, 14, 20)
-        c.drawRoundRect(cardRect, 40f * s, 40f * s, p)
+        val normKey = key.lowercase(Locale.ROOT)
+        val normTop = top.lowercase(Locale.ROOT)
 
-        p.style = Paint.Style.STROKE
-        p.strokeWidth = 4.5f * s
-        p.color = Color.argb(190, Color.red(accentColor), Color.green(accentColor), Color.blue(accentColor))
-        c.drawRoundRect(cardRect, 40f * s, 40f * s, p)
+        when {
+            // 1. PLUS WARSZAWA 96,5 FM — jasny kremowy kafelek z czerwonym logo Plus 96,5 FM (jak na Zdjeciu 2!)
+            normKey.contains("plus") || normTop.contains("plus") -> {
+                bgPaint.shader = LinearGradient(0f, 0f, w, h, Color.parseColor("#F8F1EC"), Color.parseColor("#EDE2DA"), Shader.TileMode.CLAMP)
+                c.drawRoundRect(fullRect, radius, radius, bgPaint)
 
-        p.strokeWidth = 6f * s
-        p.color = Color.parseColor("#FF8A00")
-        val cl = 32f * s
-        val m = 20f * s
-        c.drawLine(m, m, m + cl, m, p)
-        c.drawLine(m, m, m, m + cl, p)
-        c.drawLine(fSize - m - cl, m, fSize - m, m, p)
-        c.drawLine(fSize - m, m, fSize - m, m + cl, p)
-        c.drawLine(m, fSize - m, m + cl, fSize - m, p)
-        c.drawLine(m, fSize - m - cl, m, fSize - m, p)
-        c.drawLine(fSize - m - cl, fSize - m, fSize - m, fSize - m, p)
-        c.drawLine(fSize - m, fSize - m - cl, fSize - m, fSize - m, p)
+                // Czerwony krzyzyk "P/+" po lewej + "lus" + "96,5 FM"
+                textPaint.color = Color.parseColor("#C61A1A")
+                textPaint.typeface = Typeface.create("sans-serif-black", Typeface.BOLD_ITALIC)
+                textPaint.textAlign = Paint.Align.LEFT
+                textPaint.textSize = h * 0.22f
+                c.drawText("Plus", w * 0.11f, h * 0.49f, textPaint)
 
-        p.style = Paint.Style.FILL
-        p.textAlign = Paint.Align.CENTER
-        p.typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
-        p.color = Color.parseColor("#00DCEB")
-        p.textSize = 22f * s
-        c.drawText("K-2049 // SPINNER", fSize / 2f, 92f * s, p)
+                subPaint.color = Color.parseColor("#D32F2F")
+                subPaint.typeface = Typeface.create("sans-serif", Typeface.BOLD)
+                subPaint.textAlign = Paint.Align.LEFT
+                subPaint.textSize = h * 0.085f
+                c.drawText("radio", w * 0.21f, h * 0.58f, subPaint)
 
-        p.typeface = Typeface.create("sans-serif-black", Typeface.BOLD)
-        p.color = Color.WHITE
-        if (bot.isBlank() || bot == "FM") {
-            p.textSize = (when {
-                top.length <= 3 -> 136f
-                top.length <= 5 -> 98f
-                else -> 72f
-            }) * s
-            c.drawText(top.take(8), fSize / 2f, fSize * 0.56f, p)
-            p.typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
-            p.color = accentColor
-            p.textSize = 32f * s
-            c.drawText("OFF-WORLD • LIVE", fSize / 2f, fSize * 0.78f, p)
-        } else {
-            p.textSize = (if (top.length <= 5) 82f else 62f) * s
-            c.drawText(top.take(9), fSize / 2f, fSize * 0.48f, p)
-            p.color = accentColor
-            p.textSize = 58f * s
-            c.drawText(bot.take(9), fSize / 2f, fSize * 0.67f, p)
-            p.typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
-            p.color = Color.parseColor("#94A3B8")
-            p.textSize = 24f * s
-            c.drawText("TERMINAL WALLACE", fSize / 2f, fSize * 0.82f, p)
-        }
+                textPaint.textSize = h * 0.155f
+                c.drawText("96,5", w * 0.51f, h * 0.50f, textPaint)
+                subPaint.textSize = h * 0.09f
+                c.drawText("FM", w * 0.81f, h * 0.50f, subPaint)
 
-        p.style = Paint.Style.FILL
-        var sy = 0f
-        val step = 6f * s
-        while (sy < fSize) {
-            p.color = Color.argb(82, 0, 0, 0)
-            c.drawRect(0f, sy, fSize, sy + 2.2f * s, p)
-            p.color = Color.argb(14, 0, 220, 235)
-            c.drawRect(0f, sy + 2.2f * s, fSize, sy + 3.2f * s, p)
-            sy += step
+                subPaint.textAlign = Paint.Align.CENTER
+                subPaint.color = Color.parseColor("#6D4C41")
+                subPaint.typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+                subPaint.textSize = h * 0.062f
+                c.drawText("PRZEBOJE Z NUTĄ NOSTALGII", w * 0.5f, h * 0.70f, subPaint)
+            }
+
+            // 2. RADIO ZET — jasne tlo z dynamicznym czerwonym logotypem ZET i napisem "radio" u gory (jak na Zdjeciu 2!)
+            normKey.contains("radio zet") || normTop == "zet" -> {
+                bgPaint.shader = LinearGradient(0f, 0f, w, h, Color.parseColor("#FAF5F5"), Color.parseColor("#EFE6E6"), Shader.TileMode.CLAMP)
+                c.drawRoundRect(fullRect, radius, radius, bgPaint)
+
+                subPaint.color = Color.parseColor("#E30613")
+                subPaint.typeface = Typeface.create("sans-serif", Typeface.BOLD)
+                subPaint.textSize = h * 0.105f
+                c.drawText("radio", w * 0.67f, h * 0.35f, subPaint)
+
+                textPaint.color = Color.parseColor("#E30613")
+                textPaint.typeface = Typeface.create("sans-serif-black", Typeface.BOLD_ITALIC)
+                textPaint.textSize = h * 0.36f
+                c.drawText("ZET", w * 0.49f, h * 0.66f, textPaint)
+
+                // Charakterystyczne dynamiczne podkreslenie ZET
+                shapePaint.color = Color.parseColor("#E30613")
+                shapePaint.style = Paint.Style.STROKE
+                shapePaint.strokeWidth = h * 0.032f
+                shapePaint.strokeCap = Paint.Cap.ROUND
+                c.drawLine(w * 0.16f, h * 0.73f, w * 0.84f, h * 0.68f, shapePaint)
+            }
+
+            // 3. RADIO ZLOTE PRZEBOJE — intensywny fiolet z bialym napisem i czerwonym znakiem play (jak na Zdjeciu 2 i 4!)
+            normKey.contains("złote") || normKey.contains("zlote") || normTop.contains("złote") || normTop.contains("zlote") -> {
+                bgPaint.shader = LinearGradient(0f, 0f, w, h, Color.parseColor("#7B1FA2"), Color.parseColor("#4A0072"), Shader.TileMode.CLAMP)
+                c.drawRoundRect(fullRect, radius, radius, bgPaint)
+
+                subPaint.color = Color.WHITE
+                subPaint.typeface = Typeface.create("sans-serif", Typeface.BOLD)
+                subPaint.textAlign = Paint.Align.LEFT
+                subPaint.textSize = h * 0.075f
+                c.drawText("RADIO", w * 0.10f, h * 0.46f, subPaint)
+
+                textPaint.color = Color.WHITE
+                textPaint.typeface = Typeface.create("sans-serif-black", Typeface.BOLD)
+                textPaint.textAlign = Paint.Align.LEFT
+                textPaint.textSize = h * 0.145f
+                c.drawText("ZŁOTE", w * 0.34f, h * 0.46f, textPaint)
+                c.drawText("PRZEBOJE", w * 0.10f, h * 0.61f, textPaint)
+
+                // Czerwony podwojny trojkat/strzalka po prawej stronie
+                shapePaint.style = Paint.Style.FILL
+                shapePaint.color = Color.parseColor("#FF1744")
+                val p1 = Path().apply {
+                    moveTo(w * 0.77f, h * 0.37f)
+                    lineTo(w * 0.87f, h * 0.49f)
+                    lineTo(w * 0.77f, h * 0.61f)
+                    close()
+                }
+                val p2 = Path().apply {
+                    moveTo(w * 0.85f, h * 0.37f)
+                    lineTo(w * 0.95f, h * 0.49f)
+                    lineTo(w * 0.85f, h * 0.61f)
+                    close()
+                }
+                c.drawPath(p1, shapePaint)
+                c.drawPath(p2, shapePaint)
+            }
+
+            // 4. RADIO ESKA — biala kapsula, pionowy napis RADIO, niebieskie "eska" i pomaranczowa kreska
+            normKey.contains("eska") || normTop == "eska" -> {
+                bgPaint.shader = LinearGradient(0f, 0f, w, h, Color.parseColor("#FFFFFF"), Color.parseColor("#E8EEF5"), Shader.TileMode.CLAMP)
+                c.drawRoundRect(fullRect, radius, radius, bgPaint)
+
+                shapePaint.style = Paint.Style.FILL
+                shapePaint.color = Color.parseColor("#FF6D00")
+                c.drawRoundRect(RectF(w * 0.30f, h * 0.63f, w * 0.84f, h * 0.68f), h * 0.025f, h * 0.025f, shapePaint)
+
+                textPaint.color = Color.parseColor("#0066CC")
+                textPaint.typeface = Typeface.create("sans-serif-black", Typeface.BOLD)
+                textPaint.textSize = h * 0.30f
+                c.drawText("eska", w * 0.57f, h * 0.57f, textPaint)
+
+                c.save()
+                c.rotate(-90f, w * 0.19f, h * 0.50f)
+                subPaint.color = Color.parseColor("#1E293B")
+                subPaint.typeface = Typeface.DEFAULT_BOLD
+                subPaint.textSize = h * 0.11f
+                c.drawText("RADIO", w * 0.19f, h * 0.54f, subPaint)
+                c.restore()
+            }
+
+            // 5. VOX FM — intensywny blekitny gradient, biale VOX i rozowy akcent DANCE / FM
+            normKey.contains("vox") || normTop == "vox" -> {
+                bgPaint.shader = LinearGradient(0f, 0f, w, h, Color.parseColor("#0078FF"), Color.parseColor("#0033A8"), Shader.TileMode.CLAMP)
+                c.drawRoundRect(fullRect, radius, radius, bgPaint)
+
+                subPaint.color = Color.WHITE
+                subPaint.typeface = Typeface.DEFAULT_BOLD
+                subPaint.textSize = h * 0.115f
+                c.drawText("RADIO", w * 0.5f, h * 0.29f, subPaint)
+
+                textPaint.color = Color.WHITE
+                textPaint.typeface = Typeface.create("sans-serif-black", Typeface.BOLD)
+                textPaint.textSize = h * 0.32f
+                c.drawText("VOX", w * 0.5f, h * 0.59f, textPaint)
+
+                shapePaint.style = Paint.Style.FILL
+                shapePaint.color = Color.parseColor("#FF1E8A")
+                c.drawRoundRect(RectF(w * 0.22f, h * 0.68f, w * 0.78f, h * 0.82f), h * 0.07f, h * 0.07f, shapePaint)
+                subPaint.color = Color.WHITE
+                subPaint.textSize = h * 0.095f
+                c.drawText("FM • HITY", w * 0.5f, h * 0.78f, subPaint)
+            }
+
+            // 6. MELORADIO — limonkowe tlo i fioletowo-granatowy logotyp "melo."
+            normKey.contains("melo") || normTop == "melo" -> {
+                bgPaint.shader = LinearGradient(0f, 0f, w, h, Color.parseColor("#DCFF00"), Color.parseColor("#AEEA00"), Shader.TileMode.CLAMP)
+                c.drawRoundRect(fullRect, radius, radius, bgPaint)
+
+                textPaint.color = Color.parseColor("#3527B0")
+                textPaint.typeface = Typeface.create("sans-serif-black", Typeface.BOLD)
+                textPaint.textSize = h * 0.29f
+                c.drawText("melo.", w * 0.5f, h * 0.56f, textPaint)
+
+                shapePaint.style = Paint.Style.FILL
+                shapePaint.color = Color.parseColor("#3527B0")
+                c.drawRoundRect(RectF(w * 0.20f, h * 0.64f, w * 0.80f, h * 0.685f), h * 0.02f, h * 0.02f, shapePaint)
+            }
+
+            // 7. RADIO 357 — charakterystyczna pomaranczowa kostka 357
+            normKey.contains("357") || normTop == "357" -> {
+                bgPaint.shader = LinearGradient(0f, 0f, w, h, Color.parseColor("#FF6B00"), Color.parseColor("#D84315"), Shader.TileMode.CLAMP)
+                c.drawRoundRect(fullRect, radius, radius, bgPaint)
+
+                subPaint.color = Color.parseColor("#FFF3E0")
+                subPaint.typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+                subPaint.letterSpacing = 0.16f
+                subPaint.textSize = h * 0.10f
+                c.drawText("RADIO", w * 0.5f, h * 0.30f, subPaint)
+
+                textPaint.color = Color.WHITE
+                textPaint.typeface = Typeface.create("sans-serif-black", Typeface.BOLD)
+                textPaint.textSize = h * 0.36f
+                c.drawText("357", w * 0.5f, h * 0.67f, textPaint)
+            }
+
+            // 8. RADIO NOWY SWIAT — elegancka biel/granat z czerwonym znakiem RNS
+            normKey.contains("nowy świat") || normKey.contains("nowy swiat") || normTop == "rnś" -> {
+                bgPaint.shader = LinearGradient(0f, 0f, w, h, Color.parseColor("#0F172A"), Color.parseColor("#1E293B"), Shader.TileMode.CLAMP)
+                c.drawRoundRect(fullRect, radius, radius, bgPaint)
+
+                shapePaint.style = Paint.Style.FILL
+                shapePaint.color = Color.parseColor("#E11D48")
+                c.drawCircle(w * 0.5f, h * 0.43f, w * 0.26f, shapePaint)
+
+                textPaint.color = Color.WHITE
+                textPaint.typeface = Typeface.create("sans-serif-black", Typeface.BOLD)
+                textPaint.textSize = h * 0.20f
+                c.drawText("RNŚ", w * 0.5f, h * 0.50f, textPaint)
+
+                subPaint.color = Color.parseColor("#F8FAFC")
+                subPaint.typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+                subPaint.textSize = h * 0.085f
+                c.drawText("NOWY ŚWIAT", w * 0.5f, h * 0.83f, subPaint)
+            }
+
+            // 9. TOK FM — granatowo-morski kafelek z zoltym kolem TOK i dopiskiem FM
+            normKey.contains("tok") || normTop == "tok" -> {
+                bgPaint.shader = LinearGradient(0f, 0f, w, h, Color.parseColor("#004D66"), Color.parseColor("#002938"), Shader.TileMode.CLAMP)
+                c.drawRoundRect(fullRect, radius, radius, bgPaint)
+
+                shapePaint.style = Paint.Style.FILL
+                shapePaint.color = Color.parseColor("#FFD600")
+                c.drawCircle(w * 0.44f, h * 0.50f, w * 0.27f, shapePaint)
+
+                textPaint.color = Color.parseColor("#002938")
+                textPaint.typeface = Typeface.create("sans-serif-black", Typeface.BOLD)
+                textPaint.textSize = h * 0.19f
+                c.drawText("TOK", w * 0.44f, h * 0.57f, textPaint)
+
+                textPaint.color = Color.WHITE
+                textPaint.textSize = h * 0.15f
+                c.drawText("FM", w * 0.81f, h * 0.56f, textPaint)
+            }
+
+            // 10. RADIO KOLOR 103 FM — turkusowo-malinowy logotyp 103 FM
+            normKey.contains("kolor") || normTop == "103" -> {
+                bgPaint.shader = LinearGradient(0f, 0f, w, h, Color.parseColor("#00B8D4"), Color.parseColor("#006064"), Shader.TileMode.CLAMP)
+                c.drawRoundRect(fullRect, radius, radius, bgPaint)
+
+                shapePaint.style = Paint.Style.FILL
+                shapePaint.color = Color.parseColor("#FF4081")
+                c.drawRoundRect(RectF(w * 0.16f, h * 0.20f, w * 0.84f, h * 0.36f), h * 0.08f, h * 0.08f, shapePaint)
+
+                subPaint.color = Color.WHITE
+                subPaint.typeface = Typeface.DEFAULT_BOLD
+                subPaint.textSize = h * 0.095f
+                c.drawText("RADIO KOLOR", w * 0.5f, h * 0.31f, subPaint)
+
+                textPaint.color = Color.WHITE
+                textPaint.typeface = Typeface.create("sans-serif-black", Typeface.BOLD)
+                textPaint.textSize = h * 0.31f
+                c.drawText("103", w * 0.5f, h * 0.65f, textPaint)
+
+                subPaint.color = Color.parseColor("#FFEB3B")
+                subPaint.textSize = h * 0.11f
+                c.drawText("FM WARSZAWA", w * 0.5f, h * 0.82f, subPaint)
+            }
+
+            // 11. RADIO FAMA — intensywny niebieski z zoltym logotypem FaMa
+            normKey.contains("fama") || normTop == "fama" -> {
+                bgPaint.shader = LinearGradient(0f, 0f, w, h, Color.parseColor("#1E88E5"), Color.parseColor("#0D47A1"), Shader.TileMode.CLAMP)
+                c.drawRoundRect(fullRect, radius, radius, bgPaint)
+
+                subPaint.color = Color.WHITE
+                subPaint.typeface = Typeface.DEFAULT_BOLD
+                subPaint.textSize = h * 0.105f
+                c.drawText("RADIO", w * 0.5f, h * 0.32f, subPaint)
+
+                textPaint.color = Color.parseColor("#FFEB3B")
+                textPaint.typeface = Typeface.create("sans-serif-black", Typeface.BOLD_ITALIC)
+                textPaint.textSize = h * 0.28f
+                c.drawText("FaMa", w * 0.5f, h * 0.63f, textPaint)
+            }
+
+            // 12. OKLADKI KANALOW PODCASTOWYCH — indywidualne okladki studyjne dla kazdego programu
+            normKey.startsWith("brand_p_") || normKey.startsWith("p_") || normKey.startsWith("hist_") -> {
+                val c1 = runCatching { Color.parseColor(bg1Hex) }.getOrDefault(Color.parseColor("#1E293B"))
+                val c2 = runCatching { Color.parseColor(bg2Hex) }.getOrDefault(Color.parseColor("#0F172A"))
+                val acc = runCatching { Color.parseColor(accentHex) }.getOrDefault(Color.parseColor("#FF8A00"))
+
+                // Rozjasniamy gorny odcien, aby kafelki w aucie byly wyrazne i nasycone w dzien i w nocy
+                val brightTop = Color.rgb(
+                    (Color.red(c1) + (Color.red(acc) * 0.35f).toInt()).coerceAtMost(255),
+                    (Color.green(c1) + (Color.green(acc) * 0.35f).toInt()).coerceAtMost(255),
+                    (Color.blue(c1) + (Color.blue(acc) * 0.35f).toInt()).coerceAtMost(255)
+                )
+                bgPaint.shader = LinearGradient(0f, 0f, w, h, brightTop, c2, Shader.TileMode.CLAMP)
+                c.drawRoundRect(fullRect, radius, radius, bgPaint)
+
+                // Dekoracyjny okrag studyjny w tle
+                shapePaint.shader = RadialGradient(
+                    w * 0.80f, h * 0.20f, w * 0.58f,
+                    Color.argb(95, Color.red(acc), Color.green(acc), Color.blue(acc)),
+                    Color.TRANSPARENT,
+                    Shader.TileMode.CLAMP
+                )
+                c.drawRoundRect(fullRect, radius, radius, shapePaint)
+                shapePaint.shader = null
+
+                // Gorna plakietka PODCAST
+                shapePaint.style = Paint.Style.FILL
+                shapePaint.color = acc
+                c.drawRoundRect(RectF(w * 0.12f, h * 0.12f, w * 0.56f, h * 0.24f), h * 0.06f, h * 0.06f, shapePaint)
+                subPaint.color = Color.parseColor("#0B0F17")
+                subPaint.typeface = Typeface.create("sans-serif-black", Typeface.BOLD)
+                subPaint.textSize = h * 0.068f
+                c.drawText("PODCAST", w * 0.34f, h * 0.205f, subPaint)
+
+                // Duza, czytelna typografia tytulu kanalu wyrownana do lewej (styl Spotify / Apple Podcasts)
+                textPaint.textAlign = Paint.Align.LEFT
+                textPaint.color = Color.WHITE
+                textPaint.typeface = Typeface.create("sans-serif-black", Typeface.BOLD)
+                textPaint.textSize = if (top.length <= 5) h * 0.21f else h * 0.155f
+                c.drawText(top.take(10), w * 0.12f, h * 0.54f, textPaint)
+
+                textPaint.color = acc
+                textPaint.textSize = if (bot.length <= 6) h * 0.175f else h * 0.135f
+                c.drawText(bot.take(11), w * 0.12f, h * 0.74f, textPaint)
+
+                // Dolny pasek akcentu
+                shapePaint.color = Color.argb(190, Color.red(acc), Color.green(acc), Color.blue(acc))
+                c.drawRoundRect(RectF(w * 0.12f, h * 0.84f, w * 0.88f, h * 0.875f), h * 0.02f, h * 0.02f, shapePaint)
+            }
+
+            // 13. Domyslna karta stacji online (np. z wyszukiwarki Radio-Browser)
+            else -> {
+                val acc = runCatching { Color.parseColor(accentHex) }.getOrDefault(Color.parseColor("#00DCEB"))
+                bgPaint.shader = LinearGradient(0f, 0f, w, h, Color.parseColor("#1E293B"), Color.parseColor("#0F172A"), Shader.TileMode.CLAMP)
+                c.drawRoundRect(fullRect, radius, radius, bgPaint)
+
+                shapePaint.style = Paint.Style.STROKE
+                shapePaint.strokeWidth = h * 0.03f
+                shapePaint.color = acc
+                c.drawRoundRect(RectF(w * 0.06f, h * 0.06f, w * 0.94f, h * 0.94f), radius * 0.8f, radius * 0.8f, shapePaint)
+
+                textPaint.color = Color.WHITE
+                textPaint.typeface = Typeface.create("sans-serif-black", Typeface.BOLD)
+                textPaint.textSize = if (top.length <= 4) h * 0.28f else h * 0.19f
+                c.drawText(top.take(8), w * 0.5f, h * 0.54f, textPaint)
+
+                subPaint.color = acc
+                subPaint.typeface = Typeface.DEFAULT_BOLD
+                subPaint.textSize = h * 0.105f
+                c.drawText(bot.ifBlank { "RADIO LIVE" }.take(12), w * 0.5f, h * 0.76f, subPaint)
+            }
         }
 
         val bos = ByteArrayOutputStream()
@@ -491,7 +1020,7 @@ object CarArtGenerator {
         } else {
             Bitmap.CompressFormat.WEBP
         }
-        bmp.compress(format, 80, bos)
+        bmp.compress(format, 86, bos)
         bmp.recycle()
         val bytes = bos.toByteArray()
         cache.put(key, bytes)
@@ -634,14 +1163,12 @@ object RadioCommander {
     private var currentArtBytes: ByteArray? = null
     private var isDucked: Boolean = false
 
-    // Stan automatycznego powrotu dzwieku na sluchawki Bluetooth A2DP po komendzie glosowej Joi
     @Volatile private var btVoiceSessionInProgress: Boolean = false
     @Volatile private var resumePlaybackAfterBtVoice: Boolean = false
     @Volatile private var explicitPauseDuringBtVoice: Boolean = false
     private var btRestoreJob: Job? = null
     private var audioDeviceCallbackRegistered: Boolean = false
 
-    // Stan automatycznego wznawiania po powrocie zasiegu w lesie
     @Volatile private var waitingForNetworkRecovery: Boolean = false
     @Volatile private var lastActiveRadioPreset: RadioPreset? = null
     @Volatile private var lastCustomRadioQuery: String? = null
@@ -651,6 +1178,7 @@ object RadioCommander {
 
     var onStateChanged: (() -> Unit)? = null
     var onProgressTick: ((Long, Long) -> Unit)? = null
+    var onAutoCatalogChanged: (() -> Unit)? = null
 
     private val progressSaveRunnable = object : Runnable {
         override fun run() {
@@ -704,7 +1232,6 @@ object RadioCommander {
         }
     }
 
-    // Zwraca aktywne wyjscie sluchawek Bluetooth stereo (A2DP / BLE), jesli sa podlaczone
     fun findConnectedBluetoothAudioOutput(ctx: Context? = appContext): AudioDeviceInfo? {
         val c = ctx ?: return null
         if (isCarUiMode(c)) return null
@@ -814,8 +1341,6 @@ object RadioCommander {
         }
     }
 
-    // Wywolywane przed otwarciem mikrofonu sluchawek Bluetooth (SCO), aby ExoPlayer
-    // nie utrwalil sciezki glosnika telefonu w trakcie zawieszenia profilu A2DP
     fun notifyBtVoiceSessionStarting() {
         val ctx = appContext ?: return
         if (findConnectedBluetoothAudioOutput(ctx) == null) return
@@ -853,14 +1378,12 @@ object RadioCommander {
         }
     }
 
-    // Automatyczny cykl przywracania strumienia na sluchawki Bluetooth A2DP (odpowiednik recznej Pauzy i Startu)
     @OptIn(UnstableApi::class)
     private fun scheduleBluetoothA2dpRestoreIfNeeded() {
         if (!btVoiceSessionInProgress) return
         val ctx = appContext ?: return
         btRestoreJob?.cancel()
         btRestoreJob = scope.launch {
-            // Czekamy chwile, aby blok finally w JoiAssistant zdazyl zamknac gniazdo SCO
             delay(180L)
             if (JoiAssistant.isBusyListeningOrSpeaking) return@launch
 
@@ -879,7 +1402,6 @@ object RadioCommander {
                 waitedMs += 120L
             }
 
-            // Dodatkowy czas na pelne zestawienie kodeka A2DP w sluchawkach Samsung Galaxy Buds+
             delay(380L)
             if (JoiAssistant.isBusyListeningOrSpeaking) return@launch
 
@@ -904,6 +1426,30 @@ object RadioCommander {
                 notifyUiState()
             }
         }
+    }
+
+    fun isCurrentItemFavorite(ctx: Context? = appContext): Boolean {
+        val c = ctx ?: return false
+        val pod = currentPodcastPreset
+        if (pod != null) {
+            return FavoritesAndRecentsStore.isPodcastFavorite(c, pod.name)
+        }
+        val radioName = lastActiveRadioPreset?.name ?: channelTitle
+        return FavoritesAndRecentsStore.isRadioFavorite(c, radioName)
+    }
+
+    fun toggleCurrentItemFavorite(ctx: Context? = appContext): Boolean {
+        val c = ctx ?: return false
+        val pod = currentPodcastPreset
+        val nowFav = if (pod != null) {
+            FavoritesAndRecentsStore.toggleFavoritePodcast(c, pod.name)
+        } else {
+            val rName = lastActiveRadioPreset?.name ?: channelTitle.takeIf { it.isNotBlank() && it != "Terminal K-2049" } ?: Catalog.radios.first().name
+            FavoritesAndRecentsStore.toggleFavoriteRadio(c, rName)
+        }
+        onAutoCatalogChanged?.invoke()
+        notifyUiState()
+        return nowFav
     }
 
     fun setVoiceMuted(muted: Boolean) {
@@ -938,7 +1484,6 @@ object RadioCommander {
             .setConnectTimeoutMs(12000)
             .setReadTimeoutMs(18000)
 
-        // Powiekszony bufor RAM (do 3 minut) chroniacy podcasty i radio podczas przejazdu przez las
         val loadControl = DefaultLoadControl.Builder()
             .setBufferDurationsMs(
                 20_000,
@@ -972,6 +1517,7 @@ object RadioCommander {
                     waitingForNetworkRecovery = false
                 } else {
                     saveSnapshotNow()
+                    onAutoCatalogChanged?.invoke()
                 }
                 notifyUiState()
             }
@@ -1162,7 +1708,6 @@ object RadioCommander {
         if (seekMs > 3000L) exo.seekTo(seekMs)
 
         if (btVoiceSessionInProgress && JoiAssistant.isBusyListeningOrSpeaking) {
-            // Jesli trwa jeszcze sesja SCO sluchawek, zapamietujemy start i puszczamy dopiero po powrocie na A2DP
             explicitPauseDuringBtVoice = false
             resumePlaybackAfterBtVoice = true
         } else {
@@ -1200,9 +1745,20 @@ object RadioCommander {
         activeId = "R:${preset.name}"
         frequencyTag = "FM • ${preset.code.uppercase(Locale.ROOT)}"
         channelTitle = preset.name
-        statusDetail = "${preset.subtitle} • ANDROID AUTO LIVE"
+        statusDetail = "${preset.subtitle} • NA ŻYWO"
         currentStreamQueue = preset.directUrls
         currentStreamIndex = 0
+
+        appContext?.let { ctx ->
+            FavoritesAndRecentsStore.recordRecentRadio(
+                ctx,
+                name = preset.name,
+                subtitle = preset.subtitle,
+                streamUrl = preset.directUrls.firstOrNull().orEmpty(),
+                isCatalogPreset = true
+            )
+            onAutoCatalogChanged?.invoke()
+        }
 
         scope.launch(Dispatchers.IO) {
             val dynamic = fetchRadioBrowserUrls(preset.searchQuery)
@@ -1214,16 +1770,51 @@ object RadioCommander {
             }
         }
 
-        val art = CarArtGenerator.getPngBytes(
-            "R_${preset.name}", preset.code, "FM", preset.badgeBgHex, "#10141D", preset.subtitleHex
-        )
+        val art = CarArtGenerator.getRadioLogoBytes(preset)
         currentArtBytes = art
         notifyUiState()
         return buildPlayableMediaItem(
             mediaId = "radio:${preset.name}",
             streamUrl = preset.directUrls.first(),
             title = preset.name,
-            subtitle = "${preset.subtitle} • K-2049",
+            subtitle = preset.subtitle,
+            artBytes = art
+        )
+    }
+
+    fun prepareOnlineRadioStateForAuto(name: String, subtitle: String, streamUrl: String): MediaItem {
+        saveSnapshotNow()
+        waitingForNetworkRecovery = false
+        currentPodcastPreset = null
+        currentEpisodeItem = null
+        lastActiveRadioPreset = null
+        lastCustomRadioQuery = name
+        activeId = ""
+        frequencyTag = "ONLINE • LIVE"
+        channelTitle = name
+        statusDetail = subtitle.ifBlank { "Polskie Radio Online" }
+        currentStreamQueue = listOf(streamUrl)
+        currentStreamIndex = 0
+
+        appContext?.let { ctx ->
+            FavoritesAndRecentsStore.recordRecentRadio(
+                ctx,
+                name = name,
+                subtitle = subtitle.ifBlank { "Polskie Radio Online" },
+                streamUrl = streamUrl,
+                isCatalogPreset = false
+            )
+            onAutoCatalogChanged?.invoke()
+        }
+
+        val art = CarArtGenerator.getPngBytes("ONLINE_$name", name.take(6).uppercase(Locale.ROOT), "FM", "#1E293B", "#0F172A", "#00DCEB")
+        currentArtBytes = art
+        notifyUiState()
+        return buildPlayableMediaItem(
+            mediaId = "online_radio:${URLEncoder.encode(name, "UTF-8")}:::${URLEncoder.encode(streamUrl, "UTF-8")}",
+            streamUrl = streamUrl,
+            title = name,
+            subtitle = subtitle.ifBlank { "Polskie Radio Online" },
             artBytes = art
         )
     }
@@ -1246,16 +1837,14 @@ object RadioCommander {
             saved.positionMs
         } else 0L
 
-        val art = CarArtGenerator.getPngBytes(
-            "P_${preset.name}", preset.topLine, preset.botLine, preset.badgeBgStart, preset.badgeBgEnd, preset.accentHex
-        )
+        val art = CarArtGenerator.getPodcastLogoBytes(preset)
         currentArtBytes = art
         notifyUiState()
         val item = buildPlayableMediaItem(
             mediaId = "pod_url:${ep.audioUrl}",
             streamUrl = ep.audioUrl,
             title = ep.title,
-            subtitle = "${preset.name} • K-2049",
+            subtitle = preset.name,
             artBytes = art
         )
         return item to resumeMs
@@ -1273,9 +1862,18 @@ object RadioCommander {
         updateStatus(preset.name, "Łączenie z nadajnikiem ${preset.name}...")
         if (speakConfirm) speak("Włączam ${preset.name}")
 
-        val art = CarArtGenerator.getPngBytes(
-            "R_${preset.name}", preset.code, "FM", preset.badgeBgHex, "#10141D", preset.subtitleHex
-        )
+        appContext?.let { ctx ->
+            FavoritesAndRecentsStore.recordRecentRadio(
+                ctx,
+                name = preset.name,
+                subtitle = preset.subtitle,
+                streamUrl = preset.directUrls.firstOrNull().orEmpty(),
+                isCatalogPreset = true
+            )
+            onAutoCatalogChanged?.invoke()
+        }
+
+        val art = CarArtGenerator.getRadioLogoBytes(preset)
         currentArtBytes = art
 
         if (preset.directUrls.isNotEmpty()) {
@@ -1325,21 +1923,33 @@ object RadioCommander {
         lastCustomRadioQuery = query
         activeId = ""
         frequencyTag = "ONLINE • SCAN"
-        updateStatus(query.uppercase(Locale("pl", "PL")), "Wyszukiwanie stacji $query...")
+        val displayTitle = query.trim().replaceFirstChar { if (it.isLowerCase()) it.titlecase(Locale("pl", "PL")) else it.toString() }
+        updateStatus(displayTitle, "Wyszukiwanie stacji $displayTitle...")
 
         val art = CarArtGenerator.getPngBytes(
-            "SCAN_$query", query.take(5).uppercase(Locale.ROOT), "FM", "#1A222D", "#0B0E14", "#00DCEB"
+            "SCAN_$query", displayTitle.take(6).uppercase(Locale.ROOT), "FM", "#1E293B", "#0F172A", "#00DCEB"
         )
         currentArtBytes = art
 
         scope.launch {
-            val urls = withContext(Dispatchers.IO) { fetchRadioBrowserUrls(query) }
-            if (urls.isNotEmpty()) {
-                currentStreamQueue = urls
+            val hits = withContext(Dispatchers.IO) { searchRadioBrowserStations(query, limit = 5) }
+            if (hits.isNotEmpty()) {
+                val best = hits.first()
+                currentStreamQueue = hits.map { it.streamUrl }
                 currentStreamIndex = 0
-                statusDetail = "STACJA ONLINE • NA ŻYWO"
+                statusDetail = "${best.subtitle} • NA ŻYWO"
+                appContext?.let { ctx ->
+                    FavoritesAndRecentsStore.recordRecentRadio(
+                        ctx,
+                        name = best.name,
+                        subtitle = best.subtitle,
+                        streamUrl = best.streamUrl,
+                        isCatalogPreset = false
+                    )
+                    onAutoCatalogChanged?.invoke()
+                }
                 notifyUiState()
-                playUrlInternal(urls.first(), query.uppercase(Locale("pl", "PL")), "Polskie Radio Online", art, 0L)
+                playUrlInternal(best.streamUrl, best.name, best.subtitle, art, 0L)
             } else {
                 updateStatus("BRAK SYGNAŁU", "Nie znaleziono stacji: $query")
             }
@@ -1394,9 +2004,7 @@ object RadioCommander {
         currentStreamQueue = listOf(ep.audioUrl)
         currentStreamIndex = 0
 
-        val art = CarArtGenerator.getPngBytes(
-            "P_${preset.name}", preset.topLine, preset.botLine, preset.badgeBgStart, preset.badgeBgEnd, preset.accentHex
-        )
+        val art = CarArtGenerator.getPodcastLogoBytes(preset)
         currentArtBytes = art
 
         val resumeTag = if (resumeMs > 10000L) " (od ${resumeMs / 60000L} min)" else ""
@@ -1617,20 +2225,41 @@ object RadioCommander {
         JoiAssistant.handleTypedCommand(ctx, rawText, allowVoiceReply = true)
     }
 
-    fun fetchRadioBrowserUrls(query: String): List<String> {
+    fun fetchRadioBrowserUrls(query: String): List<String> =
+        searchRadioBrowserStations(query, limit = 5).map { it.streamUrl }
+
+    fun searchRadioBrowserStations(query: String, limit: Int = 8): List<OnlineRadioHit> {
         val mirrors = listOf("de1.api.radio-browser.info", "fi1.api.radio-browser.info", "at1.api.radio-browser.info")
         val enc = URLEncoder.encode(query, "UTF-8")
-        val found = mutableListOf<String>()
+        val found = mutableListOf<OnlineRadioHit>()
         for (host in mirrors) {
             try {
-                val url = "https://$host/json/stations/search?name=$enc&countrycode=PL&hidebroken=true&order=clickcount&reverse=true&limit=5"
+                val url = "https://$host/json/stations/search?name=$enc&countrycode=PL&hidebroken=true&order=clickcount&reverse=true&limit=$limit"
                 val req = Request.Builder().url(url).header("User-Agent", "MajsterRadio/2.5").build()
                 httpClient.newCall(req).execute().use { resp ->
                     if (resp.isSuccessful) {
                         val arr = JSONArray(resp.body?.string().orEmpty())
                         for (i in 0 until arr.length()) {
-                            val u = arr.getJSONObject(i).optString("url_resolved").trim()
-                            if (u.startsWith("http")) found.add(u)
+                            val obj = arr.getJSONObject(i)
+                            val u = obj.optString("url_resolved").trim()
+                            val stationName = obj.optString("name").trim()
+                            val state = obj.optString("state").trim()
+                            val homepage = obj.optString("homepage").trim()
+                                .removePrefix("https://")
+                                .removePrefix("http://")
+                                .removePrefix("www.")
+                                .substringBefore("/")
+                            if (u.startsWith("http") && stationName.isNotBlank()) {
+                                val sub = buildString {
+                                    if (homepage.isNotBlank()) append(homepage)
+                                    if (state.isNotBlank()) {
+                                        if (isNotEmpty()) append(", ")
+                                        append(state)
+                                    }
+                                    if (isNotEmpty()) append(", PL") else append("Polska, PL")
+                                }
+                                found.add(OnlineRadioHit(stationName, u, sub))
+                            }
                         }
                         if (found.isNotEmpty()) return found
                     }
@@ -1736,16 +2365,30 @@ class PlaybackService : MediaLibraryService() {
     private lateinit var forwardingPlayer: MajsterAutoForwardingPlayer
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val searchResultsCache = ConcurrentHashMap<String, List<MediaItem>>()
 
     companion object {
-        private const val ROOT_ID = "root_k2049"
-        private const val TAB_RADIOS = "tab_radios"
-        private const val TAB_PODCASTS = "tab_podcasts"
-        private const val TAB_HISTORY = "tab_history"
+        private const val ROOT_ID = "root_majster_auto"
 
+        // 4 glowne zakladki w Android Auto: Ulubione / Ostatnio / Radio / Podcasty
+        // (w pierwszych trzech na menu glownym znajduja sie WYŁACZNIE RADIA!)
+        private const val TAB_FAV_RADIOS = "tab_fav_radios"
+        private const val TAB_RECENT_RADIOS = "tab_recent_radios"
+        private const val TAB_ALL_RADIOS = "tab_all_radios"
+        private const val TAB_PODCASTS_ROOT = "tab_podcasts_root"
+
+        // Podmenu otwierane po kliknieciu w Podcasty: Ulubione / Ostatnio / Katalog
+        private const val POD_SUB_FAVORITES = "pod_sub_favorites"
+        private const val POD_SUB_RECENT = "pod_sub_recent"
+        private const val POD_SUB_CATALOG = "pod_sub_catalog"
+
+        private const val ACTION_TOGGLE_FAVORITE = "pl.majsterradio.ACTION_TOGGLE_FAVORITE"
+
+        private const val EXTRA_SEARCH_SUPPORTED = "android.media.browse.SEARCH_SUPPORTED"
         private const val EXTRA_STYLE_SUPPORTED = "android.media.browse.CONTENT_STYLE_SUPPORTED"
         private const val EXTRA_BROWSABLE_HINT = "android.media.browse.CONTENT_STYLE_BROWSABLE_HINT"
         private const val EXTRA_PLAYABLE_HINT = "android.media.browse.CONTENT_STYLE_PLAYABLE_HINT"
+        private const val EXTRA_GROUP_TITLE_HINT = "android.media.browse.CONTENT_STYLE_GROUP_TITLE_HINT"
         private const val STYLE_LIST = 1
         private const val STYLE_GRID = 2
     }
@@ -1760,7 +2403,39 @@ class PlaybackService : MediaLibraryService() {
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
 
+        val toggleFavCommand = SessionCommand(ACTION_TOGGLE_FAVORITE, Bundle.EMPTY)
+
         val callback = object : MediaLibraryService.MediaLibrarySession.Callback {
+
+            override fun onConnect(
+                session: MediaSession,
+                controller: MediaSession.ControllerInfo
+            ): MediaSession.ConnectionResult {
+                val base = super.onConnect(session, controller)
+                val sessionCommands = base.availableSessionCommands
+                    .buildUpon()
+                    .add(toggleFavCommand)
+                    .build()
+                return MediaSession.ConnectionResult.AcceptedResultBuilder(session)
+                    .setAvailableSessionCommands(sessionCommands)
+                    .setAvailablePlayerCommands(base.availablePlayerCommands)
+                    .setCustomLayout(buildFavoriteCommandLayout())
+                    .build()
+            }
+
+            override fun onCustomCommand(
+                session: MediaSession,
+                controller: MediaSession.ControllerInfo,
+                customCommand: SessionCommand,
+                args: Bundle
+            ): ListenableFuture<SessionResult> {
+                if (customCommand.customAction == ACTION_TOGGLE_FAVORITE) {
+                    RadioCommander.toggleCurrentItemFavorite(this@PlaybackService)
+                    updateFavoriteLayoutAndNotifyBrowsers()
+                    return Futures.immediateFuture(SessionResult(SessionResult.RESULT_SUCCESS))
+                }
+                return super.onCustomCommand(session, controller, customCommand, args)
+            }
 
             override fun onMediaButtonEvent(
                 session: MediaSession,
@@ -1802,16 +2477,18 @@ class PlaybackService : MediaLibraryService() {
                 browser: MediaSession.ControllerInfo,
                 params: LibraryParams?
             ): ListenableFuture<LibraryResult<MediaItem>> {
+                // Wlaczamy natywna lupke wyszukiwania (SEARCH_SUPPORTED) na kazdym ekranie Android Auto!
                 val rootExtras = Bundle().apply {
+                    putBoolean(EXTRA_SEARCH_SUPPORTED, true)
                     putBoolean(EXTRA_STYLE_SUPPORTED, true)
-                    putInt(EXTRA_BROWSABLE_HINT, STYLE_GRID)
+                    putInt(EXTRA_BROWSABLE_HINT, STYLE_LIST)
                     putInt(EXTRA_PLAYABLE_HINT, STYLE_GRID)
                 }
                 val rootItem = MediaItem.Builder()
                     .setMediaId(ROOT_ID)
                     .setMediaMetadata(
                         MediaMetadata.Builder()
-                            .setTitle("K-2049 // Audio Spinner")
+                            .setTitle("MajsterRadio")
                             .setIsBrowsable(true)
                             .setIsPlayable(false)
                             .setExtras(rootExtras)
@@ -1849,22 +2526,21 @@ class PlaybackService : MediaLibraryService() {
                 pageSize: Int,
                 params: LibraryParams?
             ): ListenableFuture<LibraryResult<ImmutableList<MediaItem>>> {
+                // Lista odcinkow wybranego kanalu podcastowego
                 if (parentId.startsWith("pod_chan:")) {
                     val podName = parentId.removePrefix("pod_chan:")
                     val preset = Catalog.podcasts.firstOrNull { it.name == podName } ?: Catalog.podcasts.first()
                     val future = SettableFuture.create<LibraryResult<ImmutableList<MediaItem>>>()
                     serviceScope.launch {
                         val eps = RadioCommander.fetchPodcastEpisodesList(preset)
-                        val art = CarArtGenerator.getPngBytes(
-                            "P_${preset.name}", preset.topLine, preset.botLine, preset.badgeBgStart, preset.badgeBgEnd, preset.accentHex
-                        )
+                        val art = CarArtGenerator.getPodcastLogoBytes(preset)
                         val out = mutableListOf<MediaItem>()
                         out.add(
                             MediaItem.Builder()
                                 .setMediaId("pod_latest:${preset.name}")
                                 .setMediaMetadata(
                                     MediaMetadata.Builder()
-                                        .setTitle("▶ ODTWÓRZ NAJNOWSZY • ${preset.name}")
+                                        .setTitle("▶ Najnowszy odcinek • ${preset.name}")
                                         .setSubtitle(preset.subtitle)
                                         .setArtworkData(art, MediaMetadata.PICTURE_TYPE_FRONT_COVER)
                                         .setIsBrowsable(false)
@@ -1873,7 +2549,7 @@ class PlaybackService : MediaLibraryService() {
                                 )
                                 .build()
                         )
-                        eps.take(18).forEachIndexed { idx, ep ->
+                        eps.take(20).forEachIndexed { idx, ep ->
                             val saved = PodcastHistoryStore.getForUrl(this@PlaybackService, ep.audioUrl)
                             val sub = buildString {
                                 if (saved != null && saved.positionMs > 10000L) {
@@ -1904,81 +2580,203 @@ class PlaybackService : MediaLibraryService() {
 
                 val items = mutableListOf<MediaItem>()
                 when (parentId) {
+                    // 4 GŁÓWNE ZAKŁADKI ANDROID AUTO: Ulubione / Ostatnio / Radio / Podcasty
                     ROOT_ID -> {
-                        val fmArt = CarArtGenerator.getPngBytes("TAB_FM", "FM", "2049", "#241408", "#081820", "#FF8A00")
-                        val podArt = CarArtGenerator.getPngBytes("TAB_POD", "RSS", "WALLACE", "#0A2230", "#061018", "#00DCEB")
-                        val histArt = CarArtGenerator.getPngBytes("TAB_HIST", "WZNÓW", "AUDIO", "#1F152E", "#090814", "#B388FF")
+                        val favIcon = CarArtGenerator.getTabIconPngBytes(CarArtGenerator.ICON_STAR)
+                        val recentIcon = CarArtGenerator.getTabIconPngBytes(CarArtGenerator.ICON_RECENT)
+                        val radioIcon = CarArtGenerator.getTabIconPngBytes(CarArtGenerator.ICON_RADIO)
+                        val podIcon = CarArtGenerator.getTabIconPngBytes(CarArtGenerator.ICON_PODCAST)
 
-                        items.add(browsableFolder(TAB_RADIOS, "Stacje FM", "Spinner K-2049 Live", MediaMetadata.MEDIA_TYPE_FOLDER_RADIO_STATIONS, STYLE_GRID, fmArt))
-                        items.add(browsableFolder(TAB_PODCASTS, "Podcasty", "Archiwum Wallace RSS", MediaMetadata.MEDIA_TYPE_FOLDER_PODCASTS, STYLE_GRID, podArt))
-                        items.add(browsableFolder(TAB_HISTORY, "Wznów", "Ostatnio słuchane odcinki", MediaMetadata.MEDIA_TYPE_FOLDER_MIXED, STYLE_LIST, histArt))
+                        // Ulubione -> duże kafelki stacji (STYLE_GRID jak na Zdjeciu 2)
+                        items.add(
+                            browsableTabOrFolder(
+                                id = TAB_FAV_RADIOS,
+                                title = "Ulubione",
+                                sub = "Ulubione stacje radiowe",
+                                mediaType = MediaMetadata.MEDIA_TYPE_FOLDER_RADIO_STATIONS,
+                                browsableChildStyle = STYLE_GRID,
+                                playableChildStyle = STYLE_GRID,
+                                artBytes = favIcon
+                            )
+                        )
+                        // Ostatnio -> lista ostatnio słuchanych stacji z logotypami (STYLE_LIST jak na Zdjeciu 3)
+                        items.add(
+                            browsableTabOrFolder(
+                                id = TAB_RECENT_RADIOS,
+                                title = "Ostatnio",
+                                sub = "Ostatnio słuchane stacje",
+                                mediaType = MediaMetadata.MEDIA_TYPE_FOLDER_RADIO_STATIONS,
+                                browsableChildStyle = STYLE_LIST,
+                                playableChildStyle = STYLE_LIST,
+                                artBytes = recentIcon
+                            )
+                        )
+                        // Radio -> pełny katalog stacji z paskiem A-Z (STYLE_LIST jak na Zdjeciu 4)
+                        items.add(
+                            browsableTabOrFolder(
+                                id = TAB_ALL_RADIOS,
+                                title = "Radio",
+                                sub = "Wszystkie stacje radiowe",
+                                mediaType = MediaMetadata.MEDIA_TYPE_FOLDER_RADIO_STATIONS,
+                                browsableChildStyle = STYLE_LIST,
+                                playableChildStyle = STYLE_LIST,
+                                artBytes = radioIcon
+                            )
+                        )
+                        // Podcasty -> otwiera menu Podcastów: Ulubione / Ostatnio / Katalog
+                        items.add(
+                            browsableTabOrFolder(
+                                id = TAB_PODCASTS_ROOT,
+                                title = "Podcasty",
+                                sub = "Ulubione • Ostatnio • Katalog",
+                                mediaType = MediaMetadata.MEDIA_TYPE_FOLDER_PODCASTS,
+                                browsableChildStyle = STYLE_LIST,
+                                playableChildStyle = STYLE_LIST,
+                                artBytes = podIcon
+                            )
+                        )
                     }
-                    TAB_RADIOS -> {
-                        Catalog.radios.forEach { r ->
-                            val botLbl = when (r.code) {
-                                "357" -> "357"
-                                "RNŚ" -> "LIVE"
-                                else -> "FM"
+
+                    // ZAKŁADKA 1: ULUBIONE (wyłącznie RADIA, duże kafelki z oryginalnymi logotypami)
+                    TAB_FAV_RADIOS -> {
+                        val favNames = FavoritesAndRecentsStore.getFavoriteRadioNames(this@PlaybackService)
+                        val favPresets = favNames.mapNotNull { favName ->
+                            Catalog.radios.firstOrNull { it.name.equals(favName, ignoreCase = true) }
+                        }
+                        val recentOnlineMap = FavoritesAndRecentsStore.getRecentRadios(this@PlaybackService)
+                            .associateBy { it.name.lowercase(Locale.ROOT) }
+
+                        favNames.forEach { favName ->
+                            val preset = favPresets.firstOrNull { it.name.equals(favName, ignoreCase = true) }
+                            if (preset != null) {
+                                items.add(buildRadioPlayableItem(preset))
+                            } else {
+                                val online = recentOnlineMap.get(favName.lowercase(Locale.ROOT))
+                                if (online != null && online.streamUrl.isNotBlank()) {
+                                    items.add(buildOnlineRadioPlayableItem(online.name, online.subtitle, online.streamUrl))
+                                }
                             }
-                            val topLbl = if (r.code == "357") "RADIO" else r.code
-                            val art = CarArtGenerator.getPngBytes("R_${r.name}", topLbl, botLbl, r.badgeBgHex, "#10141D", r.subtitleHex)
-                            items.add(
-                                MediaItem.Builder()
-                                    .setMediaId("radio:${r.name}")
-                                    .setMediaMetadata(
-                                        MediaMetadata.Builder()
-                                            .setTitle(r.name)
-                                            .setSubtitle(r.subtitle)
-                                            .setArtworkData(art, MediaMetadata.PICTURE_TYPE_FRONT_COVER)
-                                            .setIsBrowsable(false)
-                                            .setIsPlayable(true)
-                                            .build()
-                                    )
-                                    .build()
-                            )
                         }
                     }
-                    TAB_PODCASTS -> {
+
+                    // ZAKŁADKA 2: OSTATNIO (wyłącznie RADIA — chronologiczna historia stacji)
+                    TAB_RECENT_RADIOS -> {
+                        FavoritesAndRecentsStore.getRecentRadios(this@PlaybackService).forEach { rec ->
+                            val preset = Catalog.radios.firstOrNull { it.name.equals(rec.name, ignoreCase = true) }
+                            if (preset != null) {
+                                items.add(buildRadioPlayableItem(preset))
+                            } else if (rec.streamUrl.isNotBlank()) {
+                                items.add(buildOnlineRadioPlayableItem(rec.name, rec.subtitle, rec.streamUrl))
+                            }
+                        }
+                    }
+
+                    // ZAKŁADKA 3: RADIO (pełna lista stacji radiowych posortowana A–Z jak w aplikacji wzorcowej)
+                    TAB_ALL_RADIOS -> {
+                        Catalog.radios
+                            .sortedBy { normalizePl(it.name.removePrefix("Radio ").trim()) }
+                            .forEach { r ->
+                                items.add(buildRadioPlayableItem(r))
+                            }
+                    }
+
+                    // ZAKŁADKA 4: PODCASTY -> otwiera podmenu: Ulubione / Ostatnio / Katalog
+                    TAB_PODCASTS_ROOT -> {
+                        val favIcon = CarArtGenerator.getTabIconPngBytes(CarArtGenerator.ICON_STAR)
+                        val recentIcon = CarArtGenerator.getTabIconPngBytes(CarArtGenerator.ICON_RECENT)
+                        val catalogIcon = CarArtGenerator.getTabIconPngBytes(CarArtGenerator.ICON_CATALOG)
+
+                        val favCount = FavoritesAndRecentsStore.getFavoritePodcastsList(this@PlaybackService).size
+                        val savedCount = PodcastHistoryStore.getAll(this@PlaybackService).size
+
+                        items.add(
+                            browsableTabOrFolder(
+                                id = POD_SUB_FAVORITES,
+                                title = "Ulubione",
+                                sub = "Ulubione kanały podcastów ($favCount)",
+                                mediaType = MediaMetadata.MEDIA_TYPE_FOLDER_PODCASTS,
+                                browsableChildStyle = STYLE_GRID,
+                                playableChildStyle = STYLE_LIST,
+                                artBytes = favIcon
+                            )
+                        )
+                        items.add(
+                            browsableTabOrFolder(
+                                id = POD_SUB_RECENT,
+                                title = "Ostatnio",
+                                sub = if (savedCount > 0) "Wznów słuchane odcinki ($savedCount)" else "Ostatnio słuchane odcinki",
+                                mediaType = MediaMetadata.MEDIA_TYPE_FOLDER_PODCASTS,
+                                browsableChildStyle = STYLE_LIST,
+                                playableChildStyle = STYLE_LIST,
+                                artBytes = recentIcon
+                            )
+                        )
+                        items.add(
+                            browsableTabOrFolder(
+                                id = POD_SUB_CATALOG,
+                                title = "Katalog",
+                                sub = "Wszystkie kanały podcastowe (${Catalog.podcasts.size})",
+                                mediaType = MediaMetadata.MEDIA_TYPE_FOLDER_PODCASTS,
+                                browsableChildStyle = STYLE_GRID,
+                                playableChildStyle = STYLE_LIST,
+                                artBytes = catalogIcon
+                            )
+                        )
+                    }
+
+                    // PODCASTY -> ULUBIONE (siatka ulubionych kanałów podcastowych)
+                    POD_SUB_FAVORITES -> {
+                        FavoritesAndRecentsStore.getFavoritePodcastsList(this@PlaybackService).forEach { p ->
+                            items.add(buildPodcastChannelBrowsableItem(p))
+                        }
+                    }
+
+                    // PODCASTY -> OSTATNIO (lista ostatnio słuchanych odcinków z dokładną minutą wznowienia)
+                    POD_SUB_RECENT -> {
+                        val savedList = PodcastHistoryStore.getAll(this@PlaybackService).take(20)
+                        if (savedList.isNotEmpty()) {
+                            savedList.forEachIndexed { idx, s ->
+                                val min = (s.positionMs / 60000L).coerceAtLeast(1L)
+                                val matchedPod = Catalog.podcasts.firstOrNull { it.name == s.podcastName }
+                                val art = if (matchedPod != null) {
+                                    CarArtGenerator.getPodcastLogoBytes(matchedPod)
+                                } else {
+                                    CarArtGenerator.getPngBytes(
+                                        "HIST_${s.podcastName}",
+                                        s.podcastName.take(8).uppercase(Locale.ROOT),
+                                        "WZNÓW",
+                                        "#1E293B",
+                                        "#0F172A",
+                                        s.accentHex
+                                    )
+                                }
+                                items.add(
+                                    MediaItem.Builder()
+                                        .setMediaId("saved:$idx")
+                                        .setMediaMetadata(
+                                            MediaMetadata.Builder()
+                                                .setTitle(s.episodeTitle)
+                                                .setSubtitle("${s.podcastName} • ↺ od ${min} min")
+                                                .setArtworkData(art, MediaMetadata.PICTURE_TYPE_FRONT_COVER)
+                                                .setIsBrowsable(false)
+                                                .setIsPlayable(true)
+                                                .build()
+                                        )
+                                        .build()
+                                )
+                            }
+                        } else {
+                            // Jesli historia jest jeszcze pusta, pokazujemy szybki start z najpopularniejszymi kanalami
+                            Catalog.podcasts.take(5).forEach { p ->
+                                items.add(buildPodcastChannelBrowsableItem(p))
+                            }
+                        }
+                    }
+
+                    // PODCASTY -> KATALOG (wszystkie kanały podcastów w siatce)
+                    POD_SUB_CATALOG -> {
                         Catalog.podcasts.forEach { p ->
-                            val art = CarArtGenerator.getPngBytes("P_${p.name}", p.topLine, p.botLine, p.badgeBgStart, p.badgeBgEnd, p.accentHex)
-                            val chExtras = Bundle().apply { putInt(EXTRA_PLAYABLE_HINT, STYLE_LIST) }
-                            items.add(
-                                MediaItem.Builder()
-                                    .setMediaId("pod_chan:${p.name}")
-                                    .setMediaMetadata(
-                                        MediaMetadata.Builder()
-                                            .setTitle(p.name)
-                                            .setSubtitle(p.subtitle)
-                                            .setArtworkData(art, MediaMetadata.PICTURE_TYPE_FRONT_COVER)
-                                            .setIsBrowsable(true)
-                                            .setIsPlayable(false)
-                                            .setExtras(chExtras)
-                                            .build()
-                                    )
-                                    .build()
-                            )
-                        }
-                    }
-                    TAB_HISTORY -> {
-                        PodcastHistoryStore.getAll(this@PlaybackService).take(15).forEachIndexed { idx, s ->
-                            val min = (s.positionMs / 60000L).coerceAtLeast(1L)
-                            val art = CarArtGenerator.getPngBytes(
-                                "HIST_${s.podcastName}", s.podcastName.take(6).uppercase(Locale.ROOT), "WZNÓW", "#1F140A", "#091820", s.accentHex
-                            )
-                            items.add(
-                                MediaItem.Builder()
-                                    .setMediaId("saved:$idx")
-                                    .setMediaMetadata(
-                                        MediaMetadata.Builder()
-                                            .setTitle(s.episodeTitle)
-                                            .setSubtitle("${s.podcastName} • od ${min} min")
-                                            .setArtworkData(art, MediaMetadata.PICTURE_TYPE_FRONT_COVER)
-                                            .setIsBrowsable(false)
-                                            .setIsPlayable(true)
-                                            .build()
-                                    )
-                                    .build()
-                            )
+                            items.add(buildPodcastChannelBrowsableItem(p))
                         }
                     }
                 }
@@ -2009,6 +2807,7 @@ class PlaybackService : MediaLibraryService() {
                 val future = SettableFuture.create<MediaSession.MediaItemsWithStartPosition>()
                 serviceScope.launch {
                     val resolvedPair = resolveRequestedMediaItem(req)
+                    mainHandler.post { updateFavoriteLayoutAndNotifyBrowsers() }
                     val safeStartPos = if (resolvedPair.second > 3000L) resolvedPair.second else C.TIME_UNSET
                     future.set(
                         MediaSession.MediaItemsWithStartPosition(
@@ -2038,26 +2837,244 @@ class PlaybackService : MediaLibraryService() {
                 val future = SettableFuture.create<MutableList<MediaItem>>()
                 serviceScope.launch {
                     val resolvedPair = resolveRequestedMediaItem(req)
+                    mainHandler.post { updateFavoriteLayoutAndNotifyBrowsers() }
                     future.set(mutableListOf(resolvedPair.first))
                 }
                 return future
             }
 
+            // Pelna obsluga lupki wyszukiwania (🔍) w Android Auto — zwraca zarowno stacje z katalogu, podcasty, jak i stacje online!
             override fun onSearch(
                 session: MediaLibraryService.MediaLibrarySession,
                 browser: MediaSession.ControllerInfo,
                 query: String,
                 params: LibraryParams?
             ): ListenableFuture<LibraryResult<Void>> {
-                mainHandler.post {
-                    JoiAssistant.handleTypedCommand(this@PlaybackService, query, allowVoiceReply = false)
+                val future = SettableFuture.create<LibraryResult<Void>>()
+                serviceScope.launch {
+                    val results = performAutoLibrarySearch(query)
+                    searchResultsCache.put(query.trim().lowercase(Locale.ROOT), results)
+                    session.notifySearchResultChanged(browser, query, results.size, params)
+                    future.set(LibraryResult.ofVoid(params))
                 }
-                return Futures.immediateFuture(LibraryResult.ofVoid())
+                return future
+            }
+
+            override fun onGetSearchResult(
+                session: MediaLibraryService.MediaLibrarySession,
+                browser: MediaSession.ControllerInfo,
+                query: String,
+                page: Int,
+                pageSize: Int,
+                params: LibraryParams?
+            ): ListenableFuture<LibraryResult<ImmutableList<MediaItem>>> {
+                val key = query.trim().lowercase(Locale.ROOT)
+                val cached = searchResultsCache.get(key)
+                if (cached != null) {
+                    return Futures.immediateFuture(LibraryResult.ofItemList(ImmutableList.copyOf(paginate(cached, page, pageSize)), params))
+                }
+                val future = SettableFuture.create<LibraryResult<ImmutableList<MediaItem>>>()
+                serviceScope.launch {
+                    val results = performAutoLibrarySearch(query)
+                    searchResultsCache.put(key, results)
+                    future.set(LibraryResult.ofItemList(ImmutableList.copyOf(paginate(results, page, pageSize)), params))
+                }
+                return future
             }
         }
 
         mediaLibrarySession = MediaLibraryService.MediaLibrarySession.Builder(this, forwardingPlayer, callback)
             .setSessionActivity(openAppIntent)
+            .build()
+
+        RadioCommander.onAutoCatalogChanged = {
+            mainHandler.post { updateFavoriteLayoutAndNotifyBrowsers() }
+        }
+    }
+
+    private fun paginate(list: List<MediaItem>, page: Int, pageSize: Int): List<MediaItem> {
+        if (pageSize <= 0) return list
+        val from = (page.coerceAtLeast(0) * pageSize).coerceAtMost(list.size)
+        val to = (from + pageSize).coerceAtMost(list.size)
+        return list.subList(from, to)
+    }
+
+    private fun buildFavoriteCommandLayout(): List<CommandButton> {
+        val isFav = RadioCommander.isCurrentItemFavorite(this)
+        val starBtn = CommandButton.Builder()
+            .setSessionCommand(SessionCommand(ACTION_TOGGLE_FAVORITE, Bundle.EMPTY))
+            .setDisplayName(if (isFav) "Usuń z Ulubionych" else "Dodaj do Ulubionych")
+            .setIconResId(if (isFav) android.R.drawable.btn_star_big_on else android.R.drawable.btn_star_big_off)
+            .setEnabled(true)
+            .build()
+        return listOf(starBtn)
+    }
+
+    private fun updateFavoriteLayoutAndNotifyBrowsers() {
+        val s = mediaLibrarySession ?: return
+        runCatching {
+            s.setCustomLayout(buildFavoriteCommandLayout())
+            s.notifyChildrenChanged(TAB_FAV_RADIOS, Int.MAX_VALUE, null)
+            s.notifyChildrenChanged(TAB_RECENT_RADIOS, Int.MAX_VALUE, null)
+            s.notifyChildrenChanged(POD_SUB_FAVORITES, Int.MAX_VALUE, null)
+            s.notifyChildrenChanged(POD_SUB_RECENT, Int.MAX_VALUE, null)
+        }
+    }
+
+    private suspend fun performAutoLibrarySearch(rawQuery: String): List<MediaItem> {
+        val q = rawQuery.trim()
+        val norm = normalizePl(q)
+        if (norm.isBlank()) {
+            return Catalog.radios.take(6).map { buildRadioPlayableItem(it, groupTitle = "Stacje radiowe") }
+        }
+
+        val out = mutableListOf<MediaItem>()
+
+        // 1. Dopasowane stacje radiowe z wbudowanego katalogu
+        Catalog.radios.filter { r ->
+            normalizePl(r.name).contains(norm) ||
+                normalizePl(r.subtitle).contains(norm) ||
+                r.keywords.any { it.contains(norm) || norm.contains(it) }
+        }.forEach { r ->
+            out.add(buildRadioPlayableItem(r, groupTitle = "Stacje radiowe"))
+        }
+
+        // 2. Dopasowane kanały podcastów
+        Catalog.podcasts.filter { p ->
+            normalizePl(p.name).contains(norm) ||
+                normalizePl(p.subtitle).contains(norm) ||
+                p.keywords.any { it.contains(norm) || norm.contains(it) }
+        }.forEach { p ->
+            out.add(buildPodcastChannelBrowsableItem(p, groupTitle = "Podcasty"))
+        }
+
+        // 3. Dopasowane zapisane odcinki z historii
+        PodcastHistoryStore.getAll(this).forEachIndexed { idx, s ->
+            if (normalizePl(s.episodeTitle).contains(norm) || normalizePl(s.podcastName).contains(norm)) {
+                val min = (s.positionMs / 60000L).coerceAtLeast(1L)
+                val matchedPod = Catalog.podcasts.firstOrNull { it.name == s.podcastName }
+                val art = if (matchedPod != null) {
+                    CarArtGenerator.getPodcastLogoBytes(matchedPod)
+                } else {
+                    CarArtGenerator.getPngBytes("HIST_${s.podcastName}", s.podcastName.take(7), "PODCAST", "#1E293B", "#0F172A", s.accentHex)
+                }
+                val grpExtras = Bundle().apply { putString(EXTRA_GROUP_TITLE_HINT, "Odcinki w historii") }
+                out.add(
+                    MediaItem.Builder()
+                        .setMediaId("saved:$idx")
+                        .setMediaMetadata(
+                            MediaMetadata.Builder()
+                                .setTitle(s.episodeTitle)
+                                .setSubtitle("${s.podcastName} • ↺ od ${min} min")
+                                .setArtworkData(art, MediaMetadata.PICTURE_TYPE_FRONT_COVER)
+                                .setIsBrowsable(false)
+                                .setIsPlayable(true)
+                                .setExtras(grpExtras)
+                                .build()
+                        )
+                        .build()
+                )
+            }
+        }
+
+        // 4. Stacje internetowe na zywo z katalogu Radio-Browser (np. RMF, Antyradio, Radio Party)
+        val onlineHits = RadioCommander.searchRadioBrowserStations(q, limit = 8)
+        onlineHits.forEach { hit ->
+            val alreadyInList = out.any { normalizePl(it.mediaMetadata.title?.toString()).equals(normalizePl(hit.name), ignoreCase = true) }
+            if (!alreadyInList) {
+                out.add(buildOnlineRadioPlayableItem(hit.name, hit.subtitle, hit.streamUrl, groupTitle = "Stacje online"))
+            }
+        }
+
+        return out.take(24)
+    }
+
+    private fun buildRadioPlayableItem(r: RadioPreset, groupTitle: String? = null): MediaItem {
+        val art = CarArtGenerator.getRadioLogoBytes(r)
+        val meta = MediaMetadata.Builder()
+            .setTitle(r.name)
+            .setSubtitle(r.subtitle)
+            .setArtworkData(art, MediaMetadata.PICTURE_TYPE_FRONT_COVER)
+            .setIsBrowsable(false)
+            .setIsPlayable(true)
+        if (!groupTitle.isNullOrBlank()) {
+            meta.setExtras(Bundle().apply { putString(EXTRA_GROUP_TITLE_HINT, groupTitle) })
+        }
+        return MediaItem.Builder()
+            .setMediaId("radio:${r.name}")
+            .setMediaMetadata(meta.build())
+            .build()
+    }
+
+    private fun buildOnlineRadioPlayableItem(name: String, subtitle: String, streamUrl: String, groupTitle: String? = null): MediaItem {
+        val art = CarArtGenerator.getPngBytes("ONLINE_$name", name.take(6).uppercase(Locale.ROOT), "FM", "#1E293B", "#0F172A", "#00DCEB")
+        val encName = URLEncoder.encode(name, "UTF-8")
+        val encSub = URLEncoder.encode(subtitle, "UTF-8")
+        val encUrl = URLEncoder.encode(streamUrl, "UTF-8")
+        val meta = MediaMetadata.Builder()
+            .setTitle(name)
+            .setSubtitle(subtitle.ifBlank { "Polskie Radio Online" })
+            .setArtworkData(art, MediaMetadata.PICTURE_TYPE_FRONT_COVER)
+            .setIsBrowsable(false)
+            .setIsPlayable(true)
+        if (!groupTitle.isNullOrBlank()) {
+            meta.setExtras(Bundle().apply { putString(EXTRA_GROUP_TITLE_HINT, groupTitle) })
+        }
+        return MediaItem.Builder()
+            .setMediaId("online_radio:$encName:::$encSub:::$encUrl")
+            .setMediaMetadata(meta.build())
+            .build()
+    }
+
+    private fun buildPodcastChannelBrowsableItem(p: PodcastPreset, groupTitle: String? = null): MediaItem {
+        val art = CarArtGenerator.getPodcastLogoBytes(p)
+        val extras = Bundle().apply {
+            putInt(EXTRA_PLAYABLE_HINT, STYLE_LIST)
+            if (!groupTitle.isNullOrBlank()) {
+                putString(EXTRA_GROUP_TITLE_HINT, groupTitle)
+            }
+        }
+        return MediaItem.Builder()
+            .setMediaId("pod_chan:${p.name}")
+            .setMediaMetadata(
+                MediaMetadata.Builder()
+                    .setTitle(p.name)
+                    .setSubtitle(p.subtitle)
+                    .setArtworkData(art, MediaMetadata.PICTURE_TYPE_FRONT_COVER)
+                    .setIsBrowsable(true)
+                    .setIsPlayable(false)
+                    .setExtras(extras)
+                    .build()
+            )
+            .build()
+    }
+
+    private fun browsableTabOrFolder(
+        id: String,
+        title: String,
+        sub: String,
+        mediaType: Int,
+        browsableChildStyle: Int,
+        playableChildStyle: Int,
+        artBytes: ByteArray
+    ): MediaItem {
+        val extras = Bundle().apply {
+            putInt(EXTRA_BROWSABLE_HINT, browsableChildStyle)
+            putInt(EXTRA_PLAYABLE_HINT, playableChildStyle)
+        }
+        return MediaItem.Builder()
+            .setMediaId(id)
+            .setMediaMetadata(
+                MediaMetadata.Builder()
+                    .setTitle(title)
+                    .setSubtitle(sub)
+                    .setMediaType(mediaType)
+                    .setArtworkData(artBytes, MediaMetadata.PICTURE_TYPE_FRONT_COVER)
+                    .setIsBrowsable(true)
+                    .setIsPlayable(false)
+                    .setExtras(extras)
+                    .build()
+            )
             .build()
     }
 
@@ -2072,6 +3089,21 @@ class PlaybackService : MediaLibraryService() {
                     val preset = Catalog.radios.firstOrNull { it.name == name } ?: Catalog.radios.first()
                     withContext(Dispatchers.Main) {
                         RadioCommander.prepareRadioStateForAuto(preset) to 0L
+                    }
+                }
+                id.startsWith("online_radio:") -> {
+                    val parts = id.removePrefix("online_radio:").split(":::")
+                    val name = java.net.URLDecoder.decode(parts.getOrNull(0).orEmpty(), "UTF-8").ifBlank { "Radio Online" }
+                    val sub = if (parts.size >= 3) java.net.URLDecoder.decode(parts.getOrNull(1).orEmpty(), "UTF-8") else "Polskie Radio Online"
+                    val streamUrl = java.net.URLDecoder.decode(parts.lastOrNull().orEmpty(), "UTF-8")
+                    if (streamUrl.startsWith("http")) {
+                        withContext(Dispatchers.Main) {
+                            RadioCommander.prepareOnlineRadioStateForAuto(name, sub, streamUrl) to 0L
+                        }
+                    } else {
+                        withContext(Dispatchers.Main) {
+                            RadioCommander.prepareRadioStateForAuto(Catalog.radios.first()) to 0L
+                        }
                     }
                 }
                 id.startsWith("pod_latest:") -> {
@@ -2159,13 +3191,11 @@ class PlaybackService : MediaLibraryService() {
             }
         }
 
-        val dynamicUrls = RadioCommander.fetchRadioBrowserUrls(decision.target.ifBlank { query })
-        if (dynamicUrls.isNotEmpty()) {
-            val title = decision.target.ifBlank { query }.uppercase(Locale("pl", "PL"))
-            val art = CarArtGenerator.getPngBytes("AUTO_$title", title.take(5), "FM", "#1F140A", "#07222B", "#00DCEB")
+        val hits = RadioCommander.searchRadioBrowserStations(decision.target.ifBlank { query }, limit = 5)
+        if (hits.isNotEmpty()) {
+            val best = hits.first()
             return withContext(Dispatchers.Main) {
-                RadioCommander.updateStatus(title, "ANDROID AUTO • LIVE")
-                RadioCommander.buildPlayableMediaItem("auto:$title", dynamicUrls.first(), title, "K-2049 • LIVE", art) to 0L
+                RadioCommander.prepareOnlineRadioStateForAuto(best.name, best.subtitle, best.streamUrl) to 0L
             }
         }
 
@@ -2174,30 +3204,10 @@ class PlaybackService : MediaLibraryService() {
         }
     }
 
-    private fun browsableFolder(id: String, title: String, sub: String, mediaType: Int, childPlayableStyle: Int, artBytes: ByteArray): MediaItem {
-        val extras = Bundle().apply {
-            putInt(EXTRA_BROWSABLE_HINT, childPlayableStyle)
-            putInt(EXTRA_PLAYABLE_HINT, childPlayableStyle)
-        }
-        return MediaItem.Builder()
-            .setMediaId(id)
-            .setMediaMetadata(
-                MediaMetadata.Builder()
-                    .setTitle(title)
-                    .setSubtitle(sub)
-                    .setMediaType(mediaType)
-                    .setArtworkData(artBytes, MediaMetadata.PICTURE_TYPE_FRONT_COVER)
-                    .setIsBrowsable(true)
-                    .setIsPlayable(false)
-                    .setExtras(extras)
-                    .build()
-            )
-            .build()
-    }
-
     override fun onGetSession(controllerInfo: MediaSession.ControllerInfo): MediaLibrarySession? = mediaLibrarySession
 
     override fun onDestroy() {
+        RadioCommander.onAutoCatalogChanged = null
         mediaLibrarySession?.run {
             release()
             mediaLibrarySession = null
@@ -2276,9 +3286,6 @@ class VoiceGuardService : Service() {
                     continue
                 }
 
-                // KLUCZOWA POPRAWKA: Gdy podlaczone sa sluchawki (np. Galaxy Buds+ A2DP),
-                // NIE uzywamy VOICE_COMMUNICATION ani AcousticEchoCanceler, bo system Android
-                // traktowal to jako polaczenie glosnomowiace i przelaczal dzwiek ze sluchawek na telefon!
                 val headsetActive = RadioCommander.isExternalHeadsetOutputConnected(applicationContext)
                 val audioSource = if (headsetActive) {
                     MediaRecorder.AudioSource.MIC
