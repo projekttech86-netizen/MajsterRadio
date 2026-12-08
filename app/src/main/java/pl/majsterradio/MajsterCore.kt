@@ -2405,5 +2405,3 @@ private fun normalizePl(input: String?): String {
         .replace(MAJSTER_DIACRITICS_REGEX, "")
         .trim()
 }
-
-private fun String.normalizePl(): String = normalizePl(input = this)
