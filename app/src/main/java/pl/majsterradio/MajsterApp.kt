@@ -13,13 +13,14 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Color
-import android.graphics.LinearGradient
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.RectF
-import android.graphics.Shader
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.media.AudioAttributes
+import android.media.AudioFormat
+import android.media.AudioTrack
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -38,16 +39,21 @@ import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
 import android.widget.EditText
 import android.widget.FrameLayout
+import android.widget.HorizontalScrollView
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.SeekBar
-import android.widget.HorizontalScrollView
 import android.widget.TextView
 import android.widget.Toast
 import okhttp3.Request
+import org.json.JSONArray
+import org.json.JSONObject
+import java.text.Normalizer
 import java.util.Locale
+import java.util.Random
 import java.util.concurrent.Executors
+import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.min
 import kotlin.math.sin
@@ -58,6 +64,25 @@ class MajsterApp : Application() {
         RadioCommander.init(this)
         JoiAssistant.init(this)
     }
+}
+
+private fun normPl(input: String): String {
+    if (input.isBlank()) return ""
+    val replaced = input.lowercase(Locale.ROOT)
+        .replace('ł', 'l')
+        .replace('ą', 'a')
+        .replace('ć', 'c')
+        .replace('ę', 'e')
+        .replace('ń', 'n')
+        .replace('ó', 'o')
+        .replace('ś', 's')
+        .replace('ź', 'z')
+        .replace('ż', 'z')
+    val decomposed = Normalizer.normalize(replaced, Normalizer.Form.NFD)
+    return decomposed.replace(Regex("\\p{InCombiningDiacriticalMarks}+"), "")
+        .replace(Regex("[^a-z0-9 ]"), " ")
+        .replace(Regex("\\s+"), " ")
+        .trim()
 }
 
 private object K2049Palette {
@@ -72,7 +97,6 @@ private object K2049Palette {
     val TEXT_PRIMARY: Int = Color.parseColor("#EAF4FF")
     val TEXT_SECONDARY: Int = Color.parseColor("#8CA5C2")
     val TEXT_MUTED: Int = Color.parseColor("#546B85")
-    val DANGER: Int = Color.parseColor("#FF5263")
 }
 
 private fun Context.dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
@@ -83,6 +107,260 @@ private fun k2049Box(fillColor: Int, strokeColor: Int, cornerDp: Float, ctx: Con
         cornerRadius = cornerDp * ctx.resources.displayMetrics.density
         setColor(fillColor)
         setStroke(ctx.dp(strokeDp).coerceAtLeast(1), strokeColor)
+    }
+}
+
+private object K2049NoirSynth {
+    @Volatile
+    var isActive: Boolean = false
+        private set
+    private var worker: Thread? = null
+
+    fun toggle(): Boolean {
+        if (isActive) {
+            isActive = false
+            worker?.interrupt()
+            worker = null
+            return false
+        }
+        isActive = true
+        val t = Thread {
+            var track: AudioTrack? = null
+            try {
+                val sr = 22050
+                val minBuf = AudioTrack.getMinBufferSize(sr, AudioFormat.CHANNEL_OUT_STEREO, AudioFormat.ENCODING_PCM_16BIT).coerceAtLeast(4096)
+                track = AudioTrack.Builder()
+                    .setAudioAttributes(
+                        AudioAttributes.Builder()
+                            .setUsage(AudioAttributes.USAGE_MEDIA)
+                            .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                            .build()
+                    )
+                    .setAudioFormat(
+                        AudioFormat.Builder()
+                            .setSampleRate(sr)
+                            .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO)
+                            .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                            .build()
+                    )
+                    .setBufferSizeInBytes(minBuf * 2)
+                    .setTransferMode(AudioTrack.MODE_STREAM)
+                    .build()
+                track.setVolume(0.16f)
+                track.play()
+                val buf = ShortArray(2048)
+                val rnd = Random()
+                var lastL = 0f
+                var lastR = 0f
+                while (isActive && !Thread.currentThread().isInterrupted) {
+                    var i = 0
+                    while (i < buf.size) {
+                        val wL = (rnd.nextFloat() * 2f - 1f)
+                        val wR = (rnd.nextFloat() * 2f - 1f)
+                        lastL = (lastL + 0.05f * (wL - lastL))
+                        lastR = (lastR + 0.05f * (wR - lastR))
+                        buf.set(i, (lastL * 9500f).toInt().coerceIn(-32000, 32000).toShort())
+                        buf.set(i + 1, (lastR * 9500f).toInt().coerceIn(-32000, 32000).toShort())
+                        i += 2
+                    }
+                    track.write(buf, 0, buf.size)
+                }
+            } catch (_: Throwable) {
+            } finally {
+                try { track?.stop() } catch (_: Throwable) {}
+                try { track?.release() } catch (_: Throwable) {}
+            }
+        }
+        t.isDaemon = true
+        worker = t
+        t.start()
+        return true
+    }
+}
+
+private data class K2049PodCat(
+    val id: String,
+    val title: String,
+    val subtitle: String,
+    val queries: List<String>,
+    val bannedWords: List<String> = emptyList()
+)
+
+private object K2049CatalogNet {
+    val podcastCategories: List<K2049PodCat> = listOf(
+        K2049PodCat("NEWS", "Świat i Polityka", "Geopolityka, raporty i wydarzenia", listOf("raport o stanie świata", "dział zagraniczny", "geopolityka podcast", "polityka insight", "didaskalia")),
+        K2049PodCat("TALK", "Rozmowy i Wywiady", "Najciekawsze polskie rozmowy", listOf("przemek górczyk", "żurnalista", "wojewódzki kędzierski", "imponderabilia", "duży w maluchu", "rozmowy polska")),
+        K2049PodCat("CRIME", "Kryminał", "Polskie sprawy kryminalne i śledztwa", listOf("kryminatorium", "piąte nie zabijaj", "zagadki kryminalne", "zbrodnia podcast", "true crime polska")),
+        K2049PodCat("SCI", "Nauka i Kosmos", "Fizyka, astronomia i nauka", listOf("nauka to lubię", "radio naukowe", "wszechnica", "astronomia podcast", "fizyka kosmos"), bannedWords = listOf("cejrowski", "wróżb", "horoskop")),
+        K2049PodCat("HIST", "Historia", "Historia Polski i świata", listOf("historia realna", "podcast historyczny", "ciekawe historie", "wojna historia podcast", "powojnie")),
+        K2049PodCat("TECH", "Technologia i AI", "Nowe technologie, IT i nauka przyszłości", listOf("technologia podcast", "sztuczna inteligencja polska", "cyberbezpieczeństwo", "programowanie pl", "99 twarzy ai"), bannedWords = listOf("cejrowski"))
+    )
+
+    fun fetchTopPolishRadios(limit: Int = 150): List<RadioPreset> {
+        val out = ArrayList<RadioPreset>()
+        val seen = HashSet<String>()
+        for (r in Catalog.radios) {
+            seen.add(normPl(r.name))
+            out.add(r)
+        }
+        val hosts = listOf("de1.api.radio-browser.info", "at1.api.radio-browser.info", "nl1.api.radio-browser.info")
+        for (h in hosts) {
+            try {
+                val url = "https://$h/json/stations/bycountrycodeexact/PL?limit=$limit&order=clickcount&reverse=true&hidebroken=true"
+                val req = Request.Builder().url(url).header("User-Agent", "MajsterRadio/2.5").build()
+                RadioCommander.httpClient.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) return@use
+                    val body = resp.body?.string().orEmpty()
+                    val arr = JSONArray(body)
+                    for (i in 0 until arr.length()) {
+                        val o = arr.optJSONObject(i) ?: continue
+                        val name = o.optString("name").trim()
+                        val stream = o.optString("url_resolved").ifBlank { o.optString("url") }.trim()
+                        if (name.length < 2 || !stream.startsWith("http")) continue
+                        val key = normPl(name)
+                        if (key.isBlank() || !seen.add(key)) continue
+                        val tags = o.optString("tags").split(",").take(2).joinToString(" • ").ifBlank { "Polska stacja online" }
+                        val fav = o.optString("favicon").trim()
+                        out.add(
+                            RadioPreset(
+                                code = "rb_$i",
+                                name = name,
+                                subtitle = tags,
+                                directUrls = listOf(stream),
+                                artworkUrl = fav
+                            )
+                        )
+                    }
+                }
+                if (out.size > Catalog.radios.size + 15) break
+            } catch (_: Throwable) {}
+        }
+        return out
+    }
+
+    fun fetchTopPolandPodcasts(): List<PodcastPreset> {
+        val merged = LinkedHashMap<String, PodcastPreset>()
+        for (p in Catalog.podcasts) {
+            merged.put(normPl(p.name), p)
+        }
+        val seedQueries = listOf(
+            "podcast polska",
+            "przemek górczyk",
+            "raport o stanie świata",
+            "kryminatorium",
+            "radio naukowe",
+            "historia realna",
+            "dział zagraniczny",
+            "podsiadło kotarski"
+        )
+        for (q in seedQueries) {
+            try {
+                val res = OnlineCatalogRepository.searchPodcastsOnline(q)
+                for (item in res) {
+                    val k = normPl(item.name)
+                    if (k.isNotBlank() && !merged.containsKey(k)) {
+                        merged.put(k, item)
+                    } else if (k.isNotBlank()) {
+                        val existing = merged.get(k)!!
+                        if (existing.artworkUrl.isBlank() && item.artworkUrl.isNotBlank()) {
+                            merged.put(k, existing.copy(artworkUrl = item.artworkUrl))
+                        }
+                    }
+                }
+            } catch (_: Throwable) {}
+            if (merged.size >= 95) break
+        }
+        return merged.values.toList()
+    }
+
+    fun fetchCategoryPodcasts(cat: K2049PodCat): List<PodcastPreset> {
+        val merged = LinkedHashMap<String, PodcastPreset>()
+        for (q in cat.queries) {
+            try {
+                val found = OnlineCatalogRepository.searchPodcastsOnline(q)
+                for (p in found) {
+                    val hay = normPl("${p.name} ${p.subtitle}")
+                    if (cat.bannedWords.any { hay.contains(normPl(it)) }) continue
+                    val key = normPl(p.name)
+                    if (key.isNotBlank() && !merged.containsKey(key)) {
+                        merged.put(key, p)
+                    }
+                }
+            } catch (_: Throwable) {}
+        }
+        return merged.values.toList()
+    }
+}
+
+private object K2049RecentPodsStore {
+    private const val PREF = "k2049_recent_pods"
+    private const val KEY_LIST = "items_json"
+
+    fun record(ctx: Context, pod: PodcastPreset, episodeTitle: String = "") {
+        try {
+            val prefs = ctx.getSharedPreferences(PREF, Context.MODE_PRIVATE)
+            val oldArr = JSONArray(prefs.getString(KEY_LIST, "[]") ?: "[]")
+            val nextArr = JSONArray()
+            val entry = JSONObject().apply {
+                put("code", pod.code)
+                put("name", pod.name)
+                put("subtitle", pod.subtitle)
+                put("art", pod.artworkUrl)
+                put("rss", pod.rssUrls.firstOrNull().orEmpty())
+                put("ep", episodeTitle)
+            }
+            nextArr.put(entry)
+            val targetKey = normPl(pod.name)
+            for (i in 0 until oldArr.length()) {
+                val o = oldArr.optJSONObject(i) ?: continue
+                if (normPl(o.optString("name")) == targetKey) continue
+                nextArr.put(o)
+                if (nextArr.length() >= 30) break
+            }
+            prefs.edit().putString(KEY_LIST, nextArr.toString()).apply()
+        } catch (_: Throwable) {}
+    }
+
+    fun getLastEpisodeTitle(ctx: Context, podName: String): String {
+        try {
+            val prefs = ctx.getSharedPreferences(PREF, Context.MODE_PRIVATE)
+            val arr = JSONArray(prefs.getString(KEY_LIST, "[]") ?: "[]")
+            val target = normPl(podName)
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                if (normPl(o.optString("name")) == target) return o.optString("ep")
+            }
+        } catch (_: Throwable) {}
+        return ""
+    }
+
+    fun getRecent(ctx: Context): List<PodcastPreset> {
+        val out = ArrayList<PodcastPreset>()
+        try {
+            val prefs = ctx.getSharedPreferences(PREF, Context.MODE_PRIVATE)
+            val arr = JSONArray(prefs.getString(KEY_LIST, "[]") ?: "[]")
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                val name = o.optString("name")
+                if (name.isBlank()) continue
+                val catalogMatch = Catalog.podcasts.firstOrNull { normPl(it.name) == normPl(name) }
+                if (catalogMatch != null) {
+                    out.add(catalogMatch)
+                } else {
+                    val rss = o.optString("rss")
+                    out.add(
+                        PodcastPreset(
+                            code = o.optString("code").ifBlank { normPl(name) },
+                            name = name,
+                            subtitle = o.optString("subtitle"),
+                            rssUrls = if (rss.isNotBlank()) listOf(rss) else emptyList(),
+                            artworkUrl = o.optString("art")
+                        )
+                    )
+                }
+            }
+        } catch (_: Throwable) {}
+        return out
     }
 }
 
@@ -167,7 +445,7 @@ class K2049StarView(context: Context, private val starSizeDp: Int = 28) : View(c
     }
     private val outlinePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
-        color = K2049Palette.TEXT_SECONDARY
+        color = K2049Palette.AMBER
         strokeJoin = Paint.Join.ROUND
         strokeCap = Paint.Cap.ROUND
     }
@@ -209,10 +487,9 @@ class K2049StarView(context: Context, private val starSizeDp: Int = 28) : View(c
             glowPaint.alpha = 85
             canvas.drawPath(starPath, glowPaint)
             canvas.drawPath(starPath, fillPaint)
-            outlinePaint.color = K2049Palette.AMBER
+            outlinePaint.alpha = 255
             canvas.drawPath(starPath, outlinePaint)
         } else {
-            outlinePaint.color = K2049Palette.AMBER
             outlinePaint.alpha = 215
             canvas.drawPath(starPath, outlinePaint)
         }
@@ -337,9 +614,7 @@ class MainActivity : Activity() {
     private var openedPodcastChannel: PodcastPreset? = null
     private var openedChannelEpisodes: List<EpisodeItem> = emptyList()
     private var currentSearchQuery = ""
-
-    private var cachedRadiosList: List<RadioPreset> = Catalog.radios
-    private var cachedPodcastsList: List<PodcastPreset> = Catalog.podcasts
+    private var currentSpeedUi = 1.0f
 
     private lateinit var joiLensBtn: K2049JoiLensView
     private lateinit var joiLabelTxt: TextView
@@ -383,6 +658,7 @@ class MainActivity : Activity() {
 
     private val progressTicker = object : Runnable {
         override fun run() {
+            refreshMiniPlayer()
             refreshMiniAndFullPlayerProgress()
             mainHandler.postDelayed(this, 1000L)
         }
@@ -390,7 +666,10 @@ class MainActivity : Activity() {
 
     private val uiBroadcastReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
-            val status = intent?.getStringExtra(RadioCommander.EXTRA_STATUS_TEXT).orEmpty()
+            val status = intent?.getStringExtra("msg")
+                ?: intent?.getStringExtra("status")
+                ?: intent?.getStringExtra("status_text")
+                ?: ""
             mainHandler.post {
                 if (status.isNotBlank() && joiWaveContainer.visibility == View.VISIBLE) {
                     joiLiveStatusTxt.text = status
@@ -426,7 +705,11 @@ class MainActivity : Activity() {
             }
         }
 
-        val filter = IntentFilter(RadioCommander.ACTION_UI_UPDATE)
+        val filter = IntentFilter().apply {
+            addAction("pl.majsterradio.STATUS")
+            addAction("pl.majsterradio.UI_STATE")
+            addAction("pl.majsterradio.UI_UPDATE")
+        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             registerReceiver(uiBroadcastReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
         } else {
@@ -468,7 +751,6 @@ class MainActivity : Activity() {
             layoutParams = ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
         }
 
-        // 1. GÓRNY PASEK K-2049 (SOCZEWKA JOI TOGGLE + TRYB TŁO + TRYB NOIR)
         val header = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -504,7 +786,8 @@ class MainActivity : Activity() {
             background = k2049Box(K2049Palette.BG_CARD, K2049Palette.BORDER_DIM, 8f, this@MainActivity)
             setTextColor(K2049Palette.TEXT_SECONDARY)
             setOnClickListener {
-                RadioCommander.toggleNoirRain(this@MainActivity)
+                val on = K2049NoirSynth.toggle()
+                Toast.makeText(this@MainActivity, if (on) "Deszcz Noir włączony" else "Deszcz Noir wyłączony", Toast.LENGTH_SHORT).show()
                 refreshHeaderStates()
             }
         }
@@ -545,7 +828,7 @@ class MainActivity : Activity() {
         header.addView(joiToggleBox)
         root.addView(header)
 
-        // 2. KOMPAKTOWY OSCYLOSKOP VOIGHT-KAMPFF (34dp, BEZ PRZYCISKU X — ZAMYKANY TYM SAMYM PRZYCISKIEM JOI)
+        // KOMPAKTOWY OSCYLOSKOP VOIGHT-KAMPFF (BEZ PRZYCISKU X)
         joiWaveContainer = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -570,24 +853,22 @@ class MainActivity : Activity() {
         joiWaveContainer.addView(joiLiveStatusTxt)
         root.addView(joiWaveContainer)
 
-        // POWIADOMIENIE O DODANIU DO ULUBIONYCH
         favBannerTxt = TextView(this).apply {
             visibility = View.GONE
             gravity = Gravity.CENTER
             setPadding(dp(12), dp(6), dp(12), dp(6))
-            setBackgroundColor(Color.parseColor("#243B1E"))
+            setBackgroundColor(Color.parseColor("#1D3822"))
             setTextColor(K2049Palette.GOLD_STAR)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
         }
         root.addView(favBannerTxt)
 
-        // 3. KONTEKSTOWA WYSZUKIWARKA (W RADIACH SZUKA RADIA, W PODCASTACH SZUKA PODCASTÓW)
         val searchRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
+            minimumHeight = dp(42)
             setPadding(dp(10), dp(6), dp(10), dp(6))
-            marginBox(this)
             background = k2049Box(K2049Palette.BG_CARD, K2049Palette.BORDER_DIM, 10f, this@MainActivity)
         }
         val lensIcon = TextView(this).apply {
@@ -596,7 +877,7 @@ class MainActivity : Activity() {
             setPadding(dp(4), 0, dp(8), 0)
         }
         searchInput = EditText(this).apply {
-            hint = "Szukaj wyłącznie w stacjach radiowych..."
+            hint = "Szukaj stacji radiowej (tylko Radio)..."
             setHintTextColor(K2049Palette.TEXT_MUTED)
             setTextColor(K2049Palette.TEXT_PRIMARY)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
@@ -642,7 +923,6 @@ class MainActivity : Activity() {
         }
         root.addView(searchRow, searchLp)
 
-        // 4. POD-ZAKŁADKI KATEGORII
         val subScroll = HorizontalScrollView(this).apply {
             isHorizontalScrollBarEnabled = false
             setPadding(dp(10), dp(4), dp(10), dp(6))
@@ -654,7 +934,6 @@ class MainActivity : Activity() {
         subScroll.addView(subTabsContainer)
         root.addView(subScroll)
 
-        // 5. GŁÓWNA LISTA KART
         contentScroll = ScrollView(this).apply {
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
         }
@@ -665,11 +944,9 @@ class MainActivity : Activity() {
         contentScroll.addView(contentContainer)
         root.addView(contentScroll)
 
-        // 6. MINI-PLAYER Z GWIAZDKĄ ULUBIONYCH I OSIĄ CZASU
         miniPlayerBar = buildMiniPlayerBar()
         root.addView(miniPlayerBar)
 
-        // 7. DOLNY PRZEŁĄCZNIK TRYBÓW: RADIO | PODCASTY
         val bottomNav = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             setBackgroundColor(K2049Palette.BG_PANEL)
@@ -682,10 +959,6 @@ class MainActivity : Activity() {
         root.addView(bottomNav)
 
         return root
-    }
-
-    private fun marginBox(v: View) {
-        v.minimumHeight = dp(42)
     }
 
     private fun makeBottomTabButton(title: String, onClick: () -> Unit): TextView {
@@ -823,7 +1096,7 @@ class MainActivity : Activity() {
                 "RECENT" to "OSTATNIO",
                 "TOP" to "TOP POLSKA"
             )
-            for (cat in Catalog.podcastCategories) {
+            for (cat in K2049CatalogNet.podcastCategories) {
                 baseTabs.add(cat.id to cat.title.uppercase(Locale.ROOT))
             }
             for ((id, label) in baseTabs) {
@@ -859,7 +1132,6 @@ class MainActivity : Activity() {
         }
     }
 
-    // WYSZUKIWANIE KONTEKSTOWE: RADIO SZUKA TYLKO RADIA, PODCASTY SZUKAJĄ TYLKO PODCASTÓW
     private var searchTokenCounter = 0
 
     private fun triggerContextualSearch(query: String) {
@@ -871,18 +1143,18 @@ class MainActivity : Activity() {
         }
         openedPodcastChannel = null
         val myToken = ++searchTokenCounter
-        val normQ = normalizePl(q)
+        val normQ = normPl(q)
 
         if (isRadioMainTab) {
             val localMatches = Catalog.radios.filter {
-                normalizePl(it.name).contains(normQ) || normalizePl(it.subtitle).contains(normQ) || it.keywords.any { k -> normalizePl(k).contains(normQ) }
+                normPl(it.name).contains(normQ) || normPl(it.subtitle).contains(normQ) || it.keywords.any { k -> normPl(k).contains(normQ) }
             }
             renderRadiosList(localMatches, headerNote = "Szukam w stacjach radiowych: „$q”...")
             uiPool.execute {
                 val online = OnlineCatalogRepository.searchRadiosOnline(q)
                 val merged = LinkedHashMap<String, RadioPreset>()
                 for (r in localMatches + online) {
-                    val key = normalizePl(r.name)
+                    val key = normPl(r.name)
                     if (!merged.containsKey(key)) merged.put(key, r)
                 }
                 val finalRadios = merged.values.toList()
@@ -894,14 +1166,14 @@ class MainActivity : Activity() {
             }
         } else {
             val localPods = Catalog.podcasts.filter {
-                normalizePl(it.name).contains(normQ) || normalizePl(it.subtitle).contains(normQ) || it.keywords.any { k -> normalizePl(k).contains(normQ) }
+                normPl(it.name).contains(normQ) || normPl(it.subtitle).contains(normQ) || it.keywords.any { k -> normPl(k).contains(normQ) }
             }
             renderPodcastsList(localPods, headerNote = "Szukam w podcastach: „$q”...")
             uiPool.execute {
                 val onlinePods = OnlineCatalogRepository.searchPodcastsOnline(q)
                 val merged = LinkedHashMap<String, PodcastPreset>()
                 for (p in localPods + onlinePods) {
-                    val key = normalizePl(p.name)
+                    val key = normPl(p.name)
                     if (!merged.containsKey(key)) merged.put(key, p)
                 }
                 val finalPods = merged.values.toList()
@@ -927,15 +1199,11 @@ class MainActivity : Activity() {
         if (isRadioMainTab) {
             when (currentRadioSubTab) {
                 "FAV" -> {
-                    val favs = FavoritesAndRecentsStore.getFavoriteRadios(this).map {
-                        RadioPreset(name = it.title, subtitle = it.subtitle, directUrls = listOf(it.streamUrl), artworkUrl = it.artworkUrl)
-                    }
-                    renderRadiosList(favs, if (favs.isEmpty()) "Brak ulubionych stacji — kliknij pustą gwiazdkę przy wybranej stacji." else "Ulubione stacje radiowe (${favs.size})")
+                    val favs = FavoritesAndRecentsStore.getFavoriteRadios(this)
+                    renderRadiosList(favs, if (favs.isEmpty()) "Brak ulubionych stacji — kliknij pusty obrys gwiazdki przy stacji." else "Ulubione stacje radiowe (${favs.size})")
                 }
                 "RECENT" -> {
-                    val rec = FavoritesAndRecentsStore.getRecentRadios(this).map {
-                        RadioPreset(name = it.title, subtitle = it.subtitle, directUrls = listOf(it.streamUrl), artworkUrl = it.artworkUrl)
-                    }
+                    val rec = FavoritesAndRecentsStore.getRecentRadios(this)
                     renderRadiosList(rec, if (rec.isEmpty()) "Brak ostatnio słuchanych stacji." else "Ostatnio słuchane radia")
                 }
                 "TOP" -> {
@@ -944,8 +1212,7 @@ class MainActivity : Activity() {
                 "ONLINE" -> {
                     renderLoadingBanner("Pobieram katalog polskich stacji online...")
                     uiPool.execute {
-                        val list = OnlineCatalogRepository.fetchTopPolishRadios(140)
-                        cachedRadiosList = list
+                        val list = K2049CatalogNet.fetchTopPolishRadios(160)
                         mainHandler.post {
                             if (isRadioMainTab && currentRadioSubTab == "ONLINE" && currentSearchQuery.isBlank()) {
                                 renderRadiosList(list, "Katalog polskich stacji online (${list.size})")
@@ -961,27 +1228,13 @@ class MainActivity : Activity() {
                     renderPodcastsList(favs, if (favs.isEmpty()) "Brak ulubionych podcastów — kliknij obrys gwiazdki przy kanale." else "Ulubione podcasty (${favs.size})")
                 }
                 "RECENT" -> {
-                    val rec = FavoritesAndRecentsStore.getRecentPodcasts(this)
+                    val rec = K2049RecentPodsStore.getRecent(this)
                     renderPodcastsList(rec, if (rec.isEmpty()) "Brak ostatnio słuchanych podcastów." else "Ostatnio słuchane podcasty")
                 }
                 "TOP" -> {
-                    renderPodcastsList(Catalog.podcasts, "Ładuję pełny ranking Top Polska (100+ kanałów)...")
+                    renderPodcastsList(Catalog.podcasts, "Ładuję pełny katalog polskich podcastów...")
                     uiPool.execute {
-                        val onlineTop = OnlineCatalogRepository.fetchAppleTopPoland(100)
-                        val merged = LinkedHashMap<String, PodcastPreset>()
-                        for (p in Catalog.podcasts + onlineTop) {
-                            val key = normalizePl(p.name)
-                            if (!merged.containsKey(key)) {
-                                merged.put(key, p)
-                            } else {
-                                val ex = merged.get(key)!!
-                                if (ex.artworkUrl.isBlank() && p.artworkUrl.isNotBlank()) {
-                                    merged.put(key, ex.copy(artworkUrl = p.artworkUrl, feedUrl = ex.feedUrl.ifBlank { p.feedUrl }))
-                                }
-                            }
-                        }
-                        val fullList = merged.values.toList()
-                        cachedPodcastsList = fullList
+                        val fullList = K2049CatalogNet.fetchTopPolandPodcasts()
                         mainHandler.post {
                             if (!isRadioMainTab && currentPodcastSubTab == "TOP" && openedPodcastChannel == null && currentSearchQuery.isBlank()) {
                                 renderPodcastsList(fullList, "Najpopularniejsze podcasty w Polsce (${fullList.size} kanałów)")
@@ -990,11 +1243,11 @@ class MainActivity : Activity() {
                     }
                 }
                 else -> {
-                    val cat = Catalog.podcastCategories.firstOrNull { it.id == currentPodcastSubTab }
+                    val cat = K2049CatalogNet.podcastCategories.firstOrNull { it.id == currentPodcastSubTab }
                     if (cat != null) {
                         renderLoadingBanner("Pobieram polskie podcasty: ${cat.title}...")
                         uiPool.execute {
-                            val list = OnlineCatalogRepository.fetchCategoryPodcasts(cat)
+                            val list = K2049CatalogNet.fetchCategoryPodcasts(cat)
                             mainHandler.post {
                                 if (!isRadioMainTab && currentPodcastSubTab == cat.id && openedPodcastChannel == null && currentSearchQuery.isBlank()) {
                                     renderPodcastsList(list, "${cat.title} — ${cat.subtitle} (${list.size} kanałów)")
@@ -1039,7 +1292,7 @@ class MainActivity : Activity() {
     private fun buildRadioCard(radio: RadioPreset): View {
         val stream = radio.directUrls.firstOrNull().orEmpty()
         val isPlayingNow = !RadioCommander.isPodcastMode && RadioCommander.isPlaying &&
-            normalizePl(RadioCommander.currentStationTitle) == normalizePl(radio.name)
+            normPl(RadioCommander.currentStationTitle) == normPl(radio.name)
 
         val card = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -1063,7 +1316,7 @@ class MainActivity : Activity() {
             scaleType = ImageView.ScaleType.CENTER_CROP
             layoutParams = LinearLayout.LayoutParams(dp(50), dp(50))
         }
-        K2049ImageLoader.bind(art, radio.artworkUrl, radio.name, radio.accentHex)
+        K2049ImageLoader.bind(art, radio.artworkUrl, radio.name, "#00E5FF")
         card.addView(art)
 
         val col = LinearLayout(this).apply {
@@ -1091,7 +1344,7 @@ class MainActivity : Activity() {
         card.addView(col)
 
         val star = K2049StarView(this, starSizeDp = 28).apply {
-            isFavorite = FavoritesAndRecentsStore.isFavoriteRadio(this@MainActivity, radio.name, stream)
+            isFavorite = FavoritesAndRecentsStore.isFavoriteRadio(this@MainActivity, radio.name)
             setOnClickListener {
                 val added = FavoritesAndRecentsStore.toggleFavoriteRadio(
                     this@MainActivity,
@@ -1120,7 +1373,7 @@ class MainActivity : Activity() {
     }
 
     private fun buildPodcastChannelCard(pod: PodcastPreset): View {
-        val savedProg = PodcastHistoryStore.getProgressForPodcast(this, pod.name)
+        val lastEp = K2049RecentPodsStore.getLastEpisodeTitle(this, pod.name)
         val card = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -1136,7 +1389,7 @@ class MainActivity : Activity() {
             scaleType = ImageView.ScaleType.CENTER_CROP
             layoutParams = LinearLayout.LayoutParams(dp(58), dp(58))
         }
-        K2049ImageLoader.bind(art, pod.artworkUrl, pod.name, pod.accentHex)
+        K2049ImageLoader.bind(art, pod.artworkUrl, pod.name, "#FFB347")
         card.addView(art)
 
         val col = LinearLayout(this).apply {
@@ -1153,12 +1406,12 @@ class MainActivity : Activity() {
             ellipsize = TextUtils.TruncateAt.END
         }
         val sub = TextView(this).apply {
-            text = if (savedProg != null && savedProg.episodeTitle.isNotBlank()) {
-                "Ostatnio: ${savedProg.episodeTitle}"
+            text = if (lastEp.isNotBlank()) {
+                "Ostatnio: $lastEp"
             } else {
                 pod.subtitle.ifBlank { "Polski podcast • dotknij, aby zobaczyć odcinki" }
             }
-            setTextColor(if (savedProg != null) K2049Palette.AMBER else K2049Palette.TEXT_SECONDARY)
+            setTextColor(if (lastEp.isNotBlank()) K2049Palette.AMBER else K2049Palette.TEXT_SECONDARY)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
@@ -1168,7 +1421,7 @@ class MainActivity : Activity() {
         card.addView(col)
 
         val star = K2049StarView(this, starSizeDp = 28).apply {
-            isFavorite = FavoritesAndRecentsStore.isFavoritePodcast(this@MainActivity, pod.name, pod.feedUrl)
+            isFavorite = FavoritesAndRecentsStore.isFavoritePodcast(this@MainActivity, pod.name)
             setOnClickListener {
                 val added = FavoritesAndRecentsStore.toggleFavoritePodcast(this@MainActivity, pod)
                 isFavorite = added
@@ -1184,6 +1437,7 @@ class MainActivity : Activity() {
     private fun openPodcastChannel(pod: PodcastPreset) {
         openedPodcastChannel = pod
         openedChannelEpisodes = emptyList()
+        K2049RecentPodsStore.record(this, pod)
         contentContainer.removeAllViews()
 
         val backBtn = TextView(this).apply {
@@ -1249,7 +1503,7 @@ class MainActivity : Activity() {
         topBar.addView(chanTitle)
 
         val chanStar = K2049StarView(this, starSizeDp = 28).apply {
-            isFavorite = FavoritesAndRecentsStore.isFavoritePodcast(this@MainActivity, pod.name, pod.feedUrl)
+            isFavorite = FavoritesAndRecentsStore.isFavoritePodcast(this@MainActivity, pod.name)
             setOnClickListener {
                 val added = FavoritesAndRecentsStore.toggleFavoritePodcast(this@MainActivity, pod)
                 isFavorite = added
@@ -1288,6 +1542,7 @@ class MainActivity : Activity() {
                 bottomMargin = dp(9)
             }
             setOnClickListener {
+                K2049RecentPodsStore.record(this@MainActivity, pod, ep.title)
                 RadioCommander.playPodcastEpisode(this@MainActivity, pod, ep, autoResume = true, speakConfirm = false)
             }
         }
@@ -1296,7 +1551,7 @@ class MainActivity : Activity() {
             scaleType = ImageView.ScaleType.CENTER_CROP
             layoutParams = LinearLayout.LayoutParams(dp(56), dp(56)).apply { topMargin = dp(2) }
         }
-        K2049ImageLoader.bind(thumb, ep.artworkUrl.ifBlank { pod.artworkUrl }, pod.name, pod.accentHex)
+        K2049ImageLoader.bind(thumb, ep.artworkUrl.ifBlank { pod.artworkUrl }, pod.name, "#FFB347")
         card.addView(thumb)
 
         val col = LinearLayout(this).apply {
@@ -1372,7 +1627,10 @@ class MainActivity : Activity() {
         if (RadioCommander.currentStationTitle.isBlank()) return
         val added = if (RadioCommander.isPodcastMode) {
             val p = RadioCommander.currentPodcastPreset ?: PodcastPreset(
+                code = normPl(RadioCommander.currentStationTitle),
                 name = RadioCommander.currentStationTitle,
+                subtitle = RadioCommander.currentStationSubtitle,
+                rssUrls = emptyList(),
                 artworkUrl = RadioCommander.currentArtworkUrl
             )
             FavoritesAndRecentsStore.toggleFavoritePodcast(this, p)
@@ -1401,7 +1659,7 @@ class MainActivity : Activity() {
             this
         )
 
-        val noirOn = RadioCommander.isNoirActive()
+        val noirOn = K2049NoirSynth.isActive
         noirBtn.setTextColor(if (noirOn) K2049Palette.AMBER else K2049Palette.TEXT_SECONDARY)
         noirBtn.background = k2049Box(
             if (noirOn) K2049Palette.BG_CARD_ACTIVE else K2049Palette.BG_CARD,
@@ -1424,9 +1682,9 @@ class MainActivity : Activity() {
         K2049ImageLoader.bind(miniArtView, RadioCommander.currentArtworkUrl, stTitle)
 
         val isFav = if (RadioCommander.isPodcastMode) {
-            FavoritesAndRecentsStore.isFavoritePodcast(this, stTitle, RadioCommander.currentPodcastPreset?.feedUrl.orEmpty())
+            FavoritesAndRecentsStore.isFavoritePodcast(this, stTitle)
         } else {
-            FavoritesAndRecentsStore.isFavoriteRadio(this, stTitle, RadioCommander.currentStreamUrl)
+            FavoritesAndRecentsStore.isFavoriteRadio(this, stTitle)
         }
         miniStarView.isFavorite = isFav
 
@@ -1437,13 +1695,13 @@ class MainActivity : Activity() {
     }
 
     private fun refreshMiniAndFullPlayerProgress() {
-        val pos = RadioCommander.getPositionMs()
-        val dur = RadioCommander.getDurationMs()
-        val parentW = (miniProgressFill.parent as? View)?.width ?: 0
+        val pos: Long = RadioCommander.getPositionMs()
+        val dur: Long = RadioCommander.getDurationMs()
+        val parentW: Int = (miniProgressFill.parent as? View)?.width ?: 0
         if (RadioCommander.isPodcastMode && dur > 0L && parentW > 0) {
-            val ratio = (pos.toFloat() / dur.toFloat()).coerceIn(0f, 1f)
+            val ratio: Float = (pos.toFloat() / dur.toFloat()).coerceIn(0f, 1f)
             val lp = miniProgressFill.layoutParams
-            lp.width = (parentW * ratio).toInt()
+            lp.width = (parentW.toFloat() * ratio).toInt()
             miniProgressFill.layoutParams = lp
         } else {
             val lp = miniProgressFill.layoutParams
@@ -1597,8 +1855,9 @@ class MainActivity : Activity() {
                 setPadding(0, dp(14), 0, dp(6))
             }
             for (spd in listOf(0.85f, 1.0f, 1.25f, 1.5f, 2.0f)) {
-                val activeSpd = kotlin.math.abs(RadioCommander.playbackSpeed - spd) < 0.04f
+                val activeSpd = abs(currentSpeedUi - spd) < 0.04f
                 val b = makeChipView("${spd}x", activeSpd, K2049Palette.AMBER) {
+                    currentSpeedUi = spd
                     RadioCommander.setPlaybackSpeed(spd)
                     dlg.dismiss()
                     openFullScreenPlayer()
