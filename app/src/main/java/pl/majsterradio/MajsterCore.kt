@@ -75,8 +75,10 @@ import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.abs
+import kotlin.math.cos
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.sin
 import kotlin.math.sqrt
 import okhttp3.OkHttpClient
 import org.json.JSONArray
@@ -85,7 +87,7 @@ import org.xmlpull.v1.XmlPullParser
 import org.xmlpull.v1.XmlPullParserFactory
 
 // ============================================================================
-// MODELE DANYCH I PAKIET STARTOWY KATALOGU
+// MODELE DANYCH I KATALOG BAZOWY
 // ============================================================================
 
 data class RadioPreset(
@@ -136,6 +138,11 @@ data class SavedProgress(
     val audioUrl: String = "",
     val positionMs: Long = 0L,
     val durationMs: Long = 0L,
+    val accentHex: String = "#38BDF8",
+    val topLine: String = "",
+    val botLine: String = "",
+    val badgeBgStart: String = "#132334",
+    val badgeBgEnd: String = "#0B141E",
     val updatedAt: Long = System.currentTimeMillis(),
     val episodeKey: String = audioUrl,
     val updatedAtMs: Long = updatedAt,
@@ -218,13 +225,12 @@ object PodcastHistoryStore {
             posMs = item.positionMs,
             durMs = item.durationMs,
             artworkUrl = item.artworkUrl,
-            shortDesc = item.shortDesc
+            shortDesc = item.shortDesc,
+            accentHex = item.accentHex
         )
     }
 
-    fun save(item: SavedProgress) {
-        save(RadioCommander.appContext, item)
-    }
+    fun save(item: SavedProgress) = save(RadioCommander.appContext, item)
 
     fun save(
         ctx: Context?,
@@ -235,15 +241,7 @@ object PodcastHistoryStore {
         durationMs: Long = 0L
     ) {
         val appCtx = ctx?.applicationContext ?: RadioCommander.appContext ?: return
-        saveProgress(
-            ctx = appCtx,
-            key = audioUrl,
-            title = episodeTitle,
-            podcastName = podcastName,
-            audioUrl = audioUrl,
-            posMs = positionMs,
-            durMs = durationMs
-        )
+        saveProgress(appCtx, audioUrl, episodeTitle, podcastName, audioUrl, positionMs, durationMs)
     }
 
     fun saveProgress(
@@ -255,29 +253,21 @@ object PodcastHistoryStore {
         posMs: Long,
         durMs: Long,
         artworkUrl: String = "",
-        shortDesc: String = ""
+        shortDesc: String = "",
+        accentHex: String = "#38BDF8"
     ) {
         if (posMs < 5_000L) return
         val prefs = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
         val arr = try { JSONArray(prefs.getString("items", "[]") ?: "[]") } catch (_: Throwable) { JSONArray() }
         val next = JSONArray()
-        val obj = JSONObject().apply {
-            put("k", key)
-            put("t", title)
-            put("p", podcastName)
-            put("u", audioUrl)
-            put("pos", posMs)
-            put("dur", max(durMs, posMs))
-            put("ts", System.currentTimeMillis())
-            put("art", artworkUrl)
-            put("desc", shortDesc)
-        }
-        next.put(obj)
+        next.put(JSONObject().apply {
+            put("k", key); put("t", title); put("p", podcastName); put("u", audioUrl)
+            put("pos", posMs); put("dur", max(durMs, posMs)); put("ts", System.currentTimeMillis())
+            put("art", artworkUrl); put("desc", shortDesc); put("acc", accentHex)
+        })
         for (i in 0 until arr.length()) {
             val o = arr.optJSONObject(i) ?: continue
-            if (o.optString("k") != key && o.optString("u") != audioUrl && next.length() < 30) {
-                next.put(o)
-            }
+            if (o.optString("k") != key && o.optString("u") != audioUrl && next.length() < 30) next.put(o)
         }
         prefs.edit().putString("items", next.toString()).apply()
     }
@@ -312,6 +302,7 @@ object PodcastHistoryStore {
                     audioUrl = audio,
                     positionMs = o.optLong("pos", 0L),
                     durationMs = o.optLong("dur", 0L),
+                    accentHex = o.optString("acc", "#38BDF8"),
                     updatedAt = ts,
                     episodeKey = o.optString("k").ifBlank { audio },
                     updatedAtMs = ts,
@@ -342,27 +333,18 @@ object FavoritesAndRecentsStore {
         val favR = JSONArray()
         for (r in Catalog.radios.take(6)) {
             favR.put(JSONObject().apply {
-                put("name", r.name)
-                put("sub", r.subtitle)
-                put("url", r.directUrls.firstOrNull().orEmpty())
-                put("art", r.artworkUrl)
+                put("name", r.name); put("sub", r.subtitle)
+                put("url", r.directUrls.firstOrNull().orEmpty()); put("art", r.artworkUrl)
             })
         }
         val favP = JSONArray()
         for (pod in Catalog.podcasts.take(4)) {
             favP.put(JSONObject().apply {
-                put("name", pod.name)
-                put("sub", pod.subtitle)
-                put("rss", pod.rssUrls.firstOrNull().orEmpty())
-                put("q", pod.itunesQuery)
-                put("art", pod.artworkUrl)
+                put("name", pod.name); put("sub", pod.subtitle)
+                put("rss", pod.rssUrls.firstOrNull().orEmpty()); put("q", pod.itunesQuery); put("art", pod.artworkUrl)
             })
         }
-        p.edit()
-            .putString("fav_radios", favR.toString())
-            .putString("fav_podcasts", favP.toString())
-            .putBoolean("seeded_v2", true)
-            .apply()
+        p.edit().putString("fav_radios", favR.toString()).putString("fav_podcasts", favP.toString()).putBoolean("seeded_v2", true).apply()
     }
 
     fun getFavoriteRadios(ctx: Context): List<RadioPreset> {
@@ -370,21 +352,13 @@ object FavoritesAndRecentsStore {
         return parseRadios(readArr(ctx, "fav_radios"))
     }
 
-    fun getRecentRadios(ctx: Context): List<RadioPreset> {
-        val list = parseRadios(readArr(ctx, "rec_radios"))
-        return list.ifEmpty { Catalog.radios.take(5) }
-    }
+    fun getRecentRadios(ctx: Context): List<RadioPreset> = parseRadios(readArr(ctx, "rec_radios")).ifEmpty { Catalog.radios.take(5) }
 
     fun recordRecentRadio(ctx: Context, name: String, subtitle: String, url: String, artworkUrl: String) {
         if (name.isBlank() || url.isBlank()) return
         val cur = readArr(ctx, "rec_radios")
         val next = JSONArray()
-        next.put(JSONObject().apply {
-            put("name", name)
-            put("sub", subtitle)
-            put("url", url)
-            put("art", artworkUrl)
-        })
+        next.put(JSONObject().apply { put("name", name); put("sub", subtitle); put("url", url); put("art", artworkUrl) })
         for (i in 0 until cur.length()) {
             val o = cur.optJSONObject(i) ?: continue
             if (!o.optString("name").equals(name, ignoreCase = true) && next.length() < 25) next.put(o)
@@ -403,12 +377,7 @@ object FavoritesAndRecentsStore {
         }
         if (!removed) {
             val added = JSONArray()
-            added.put(JSONObject().apply {
-                put("name", name)
-                put("sub", subtitle)
-                put("url", url)
-                put("art", artworkUrl)
-            })
+            added.put(JSONObject().apply { put("name", name); put("sub", subtitle); put("url", url); put("art", artworkUrl) })
             for (i in 0 until next.length()) added.put(next.getJSONObject(i))
             writeArr(ctx, "fav_radios", added)
             return true
@@ -426,15 +395,9 @@ object FavoritesAndRecentsStore {
             val nm = o.optString("name")
             if (nm.isBlank()) continue
             val rss = o.optString("rss")
-            out.add(
-                PodcastPreset(
-                    name = nm,
-                    subtitle = o.optString("sub", "Podcast"),
-                    rssUrls = if (rss.isNotBlank()) listOf(rss) else emptyList(),
-                    itunesQuery = o.optString("q", nm),
-                    artworkUrl = o.optString("art", "")
-                )
-            )
+            out.add(PodcastPreset(name = nm, subtitle = o.optString("sub", "Podcast"),
+                rssUrls = if (rss.isNotBlank()) listOf(rss) else emptyList(),
+                itunesQuery = o.optString("q", nm), artworkUrl = o.optString("art", "")))
         }
         return out
     }
@@ -451,11 +414,8 @@ object FavoritesAndRecentsStore {
         if (!removed) {
             val added = JSONArray()
             added.put(JSONObject().apply {
-                put("name", pod.name)
-                put("sub", pod.subtitle)
-                put("rss", pod.rssUrls.firstOrNull().orEmpty())
-                put("q", pod.itunesQuery)
-                put("art", pod.artworkUrl)
+                put("name", pod.name); put("sub", pod.subtitle)
+                put("rss", pod.rssUrls.firstOrNull().orEmpty()); put("q", pod.itunesQuery); put("art", pod.artworkUrl)
             })
             for (i in 0 until next.length()) added.put(next.getJSONObject(i))
             writeArr(ctx, "fav_podcasts", added)
@@ -473,22 +433,19 @@ object FavoritesAndRecentsStore {
             if (nm.isBlank()) continue
             val u = o.optString("url")
             val match = Catalog.radios.firstOrNull { it.name.equals(nm, ignoreCase = true) }
-            out.add(
-                RadioPreset(
-                    name = nm,
-                    code = match?.code ?: nm.take(4).uppercase(Locale.ROOT),
-                    subtitle = o.optString("sub", match?.subtitle ?: "Polska"),
-                    directUrls = if (u.isNotBlank()) listOf(u) else match?.directUrls.orEmpty(),
-                    artworkUrl = o.optString("art", match?.artworkUrl.orEmpty())
-                )
-            )
+            out.add(RadioPreset(
+                name = nm, code = match?.code ?: nm.take(4).uppercase(Locale.ROOT),
+                subtitle = o.optString("sub", match?.subtitle ?: "Polska"),
+                directUrls = if (u.isNotBlank()) listOf(u) else match?.directUrls.orEmpty(),
+                artworkUrl = o.optString("art", match?.artworkUrl.orEmpty())
+            ))
         }
         return out
     }
 }
 
 // ============================================================================
-// AUTOMATYCZNY KATALOG ONLINE + CZYSTE FILTROWANIE KATEGORII + PARSER RSS
+// AUTOMATYCZNY KATALOG ONLINE + FILTROWANIE KATEGORII + PARSER RSS
 // ============================================================================
 
 object OnlineCatalogRepository {
@@ -570,24 +527,19 @@ object OnlineCatalogRepository {
                     val firstTag = tags.split(",").firstOrNull { it.trim().length in 3..18 }?.trim().orEmpty()
                     if (firstTag.isNotBlank()) subParts.add(firstTag)
                     if (bitrate > 0) subParts.add("${bitrate}kbps")
-                    out.add(
-                        RadioPreset(
-                            name = cleanStationName(rawName),
-                            code = rawName.take(4).uppercase(Locale.ROOT),
-                            subtitle = subParts.joinToString(" • ").ifBlank { "Polska • Na żywo" },
-                            directUrls = listOf(stream),
-                            artworkUrl = o.optString("favicon", "").trim()
-                        )
-                    )
+                    out.add(RadioPreset(
+                        name = rawName.replace(Regex("^\\s*[-•|_]+\\s*"), "").replace(Regex("\\s+"), " ").trim(),
+                        code = rawName.take(4).uppercase(Locale.ROOT),
+                        subtitle = subParts.joinToString(" • ").ifBlank { "Polska • Na żywo" },
+                        directUrls = listOf(stream),
+                        artworkUrl = o.optString("favicon", "").trim()
+                    ))
                 }
                 if (out.isNotEmpty()) return out
             } catch (_: Throwable) {}
         }
         return emptyList()
     }
-
-    private fun cleanStationName(raw: String): String =
-        raw.replace(Regex("^\\s*[-•|_]+\\s*"), "").replace(Regex("\\s+"), " ").trim()
 
     private fun deduplicateRadios(list: List<RadioPreset>): List<RadioPreset> {
         val seen = HashSet<String>()
@@ -641,9 +593,7 @@ object OnlineCatalogRepository {
         return clean
     }
 
-    fun searchPodcastsOnline(query: String): List<PodcastPreset> {
-        return fetchItunesFiltered(listOf(query), emptySet(), emptyList())
-    }
+    fun searchPodcastsOnline(query: String): List<PodcastPreset> = fetchItunesFiltered(listOf(query), emptySet(), emptyList())
 
     private fun fetchAppleTopPoland(): List<PodcastPreset> {
         val out = ArrayList<PodcastPreset>()
@@ -656,24 +606,13 @@ object OnlineCatalogRepository {
                 if (nm.isBlank()) continue
                 val artist = o.optString("artistName").trim()
                 val art = o.optString("artworkUrl100").replace("100x100bb", "600x600bb")
-                out.add(
-                    PodcastPreset(
-                        name = nm,
-                        subtitle = artist.ifBlank { "Top Polska" },
-                        itunesQuery = nm,
-                        artworkUrl = art
-                    )
-                )
+                out.add(PodcastPreset(name = nm, subtitle = artist.ifBlank { "Top Polska" }, itunesQuery = nm, artworkUrl = art))
             }
         } catch (_: Throwable) {}
         return out
     }
 
-    private fun fetchItunesFiltered(
-        terms: List<String>,
-        allowedGenreIds: Set<String>,
-        bannedWords: List<String>
-    ): List<PodcastPreset> {
+    private fun fetchItunesFiltered(terms: List<String>, allowedGenreIds: Set<String>, bannedWords: List<String>): List<PodcastPreset> {
         val seen = HashSet<String>()
         val out = ArrayList<PodcastPreset>()
         for (term in terms) {
@@ -687,39 +626,23 @@ object OnlineCatalogRepository {
                     val artist = o.optString("artistName").trim()
                     val feed = o.optString("feedUrl").trim()
                     if (name.isBlank() || feed.isBlank()) continue
-
                     val combinedLow = normalizePl("$name $artist")
                     if (bannedWords.any { combinedLow.contains(normalizePl(it)) }) continue
-
                     if (allowedGenreIds.isNotEmpty()) {
                         val gArr = o.optJSONArray("genreIds")
                         var genreOk = false
                         if (gArr != null) {
                             for (g in 0 until gArr.length()) {
-                                if (allowedGenreIds.contains(gArr.optString(g))) {
-                                    genreOk = true
-                                    break
-                                }
+                                if (allowedGenreIds.contains(gArr.optString(g))) { genreOk = true; break }
                             }
                         }
                         if (!genreOk) continue
                     }
-
-                    val key = normalizePl(name)
-                    if (!seen.add(key)) continue
-                    val art = o.optString("artworkUrl600").ifBlank { o.optString("artworkUrl100") }
-                        .replace("100x100bb", "600x600bb")
+                    if (!seen.add(normalizePl(name))) continue
+                    val art = o.optString("artworkUrl600").ifBlank { o.optString("artworkUrl100") }.replace("100x100bb", "600x600bb")
                     val primaryGenre = o.optString("primaryGenreName", "")
                     val sub = listOf(artist, primaryGenre).filter { it.isNotBlank() }.joinToString(" • ")
-                    out.add(
-                        PodcastPreset(
-                            name = name,
-                            subtitle = sub.ifBlank { "Podcast" },
-                            rssUrls = listOf(feed),
-                            itunesQuery = name,
-                            artworkUrl = art
-                        )
-                    )
+                    out.add(PodcastPreset(name = name, subtitle = sub.ifBlank { "Podcast" }, rssUrls = listOf(feed), itunesQuery = name, artworkUrl = art))
                 }
             } catch (_: Throwable) {}
         }
@@ -742,9 +665,7 @@ object OnlineCatalogRepository {
                 if (normalizePl(o.optString("collectionName")).contains(targetNorm)) return feed
             }
             fallback
-        } catch (_: Throwable) {
-            null
-        }
+        } catch (_: Throwable) { null }
     }
 
     fun fetchEpisodes(pod: PodcastPreset, maxItems: Int = 60): List<EpisodeItem> {
@@ -752,12 +673,7 @@ object OnlineCatalogRepository {
         return fetchEpisodesFromUrl(feedUrl, pod.name, pod.artworkUrl, maxItems)
     }
 
-    fun fetchEpisodesFromUrl(
-        feedUrl: String,
-        podcastName: String = "",
-        channelArt: String = "",
-        maxItems: Int = 60
-    ): List<EpisodeItem> {
+    fun fetchEpisodesFromUrl(feedUrl: String, podcastName: String = "", channelArt: String = "", maxItems: Int = 60): List<EpisodeItem> {
         rssCache.get(feedUrl)?.let { if (it.isNotEmpty()) return it.take(maxItems) }
         val out = ArrayList<EpisodeItem>()
         try {
@@ -765,25 +681,16 @@ object OnlineCatalogRepository {
             if (xml.isBlank()) return emptyList()
             val parser = XmlPullParserFactory.newInstance().apply { isNamespaceAware = false }.newPullParser()
             parser.setInput(StringReader(xml))
-
             var inItem = false
-            var title = ""
-            var audioUrl = ""
-            var pubRaw = ""
-            var durRaw = ""
-            var descRaw = ""
-            var sumRaw = ""
-            var epArt = ""
-            var guid = ""
+            var title = ""; var audioUrl = ""; var pubRaw = ""; var durRaw = ""
+            var descRaw = ""; var sumRaw = ""; var epArt = ""; var guid = ""
             var feedImage = channelArt
-
             var ev = parser.eventType
             while (ev != XmlPullParser.END_DOCUMENT && out.size < maxItems) {
                 val tag = parser.name?.lowercase(Locale.ROOT).orEmpty()
                 if (ev == XmlPullParser.START_TAG) {
                     if (tag == "item") {
-                        inItem = true
-                        title = ""; audioUrl = ""; pubRaw = ""; durRaw = ""
+                        inItem = true; title = ""; audioUrl = ""; pubRaw = ""; durRaw = ""
                         descRaw = ""; sumRaw = ""; epArt = ""; guid = ""
                     } else if (!inItem && (tag == "itunes:image" || tag == "image")) {
                         val href = parser.getAttributeValue(null, "href").orEmpty()
@@ -814,21 +721,14 @@ object OnlineCatalogRepository {
                         val shortClean = fullClean.replace("\n", " ").replace(Regex("\\s+"), " ").trim().take(210)
                         val durSec = parseDurationSeconds(durRaw)
                         val epoch = parseRssDateMs(pubRaw)
-                        out.add(
-                            EpisodeItem(
-                                title = title,
-                                audioUrl = audioUrl,
-                                pubDate = formatShortPlDate(epoch, pubRaw),
-                                pubEpochMs = epoch,
-                                podcastName = podcastName,
-                                durationSec = durSec,
-                                durationLabel = formatDurationHuman(durSec),
-                                shortDescription = shortClean,
-                                description = fullClean,
-                                artworkUrl = epArt.ifBlank { feedImage },
-                                guid = guid.ifBlank { audioUrl }
-                            )
-                        )
+                        out.add(EpisodeItem(
+                            title = title, audioUrl = audioUrl,
+                            pubDate = formatShortPlDate(epoch, pubRaw), pubEpochMs = epoch,
+                            podcastName = podcastName, durationSec = durSec,
+                            durationLabel = formatDurationHuman(durSec),
+                            shortDescription = shortClean, description = fullClean,
+                            artworkUrl = epArt.ifBlank { feedImage }, guid = guid.ifBlank { audioUrl }
+                        ))
                     }
                 }
                 ev = parser.next()
@@ -842,30 +742,20 @@ object OnlineCatalogRepository {
 
     private fun stripHtmlPreserveParagraphs(raw: String): String {
         if (raw.isBlank()) return ""
-        return raw
-            .replace(Regex("(?i)<br\\s*/?>"), "\n")
+        return raw.replace(Regex("(?i)<br\\s*/?>"), "\n")
             .replace(Regex("(?i)</p>"), "\n\n")
             .replace(Regex("(?i)<li[^>]*>"), "\n• ")
             .replace(Regex("<[^>]+>"), " ")
-            .replace("&nbsp;", " ")
-            .replace("&amp;", "&")
-            .replace("&quot;", "\"")
-            .replace("&#39;", "'")
-            .replace("&apos;", "'")
-            .replace("&lt;", "<")
-            .replace("&gt;", ">")
-            .replace("&ndash;", "–")
-            .replace("&mdash;", "—")
-            .replace(Regex("[ \\t]+"), " ")
-            .replace(Regex("\\n\\s*\\n+"), "\n\n")
-            .trim()
+            .replace("&nbsp;", " ").replace("&amp;", "&").replace("&quot;", "\"")
+            .replace("&#39;", "'").replace("&apos;", "'").replace("&lt;", "<").replace("&gt;", ">")
+            .replace("&ndash;", "–").replace("&mdash;", "—")
+            .replace(Regex("[ \\t]+"), " ").replace(Regex("\\n\\s*\\n+"), "\n\n").trim()
     }
 
     private fun parseDurationSeconds(raw: String): Long {
         if (raw.isBlank()) return 0L
-        val clean = raw.trim()
-        clean.toLongOrNull()?.let { return max(0L, it) }
-        val parts = clean.split(":").mapNotNull { it.trim().toLongOrNull() }
+        raw.trim().toLongOrNull()?.let { return max(0L, it) }
+        val parts = raw.trim().split(":").mapNotNull { it.trim().toLongOrNull() }
         return when (parts.size) {
             3 -> parts.get(0) * 3600L + parts.get(1) * 60L + parts.get(2)
             2 -> parts.get(0) * 60L + parts.get(1)
@@ -886,17 +776,9 @@ object OnlineCatalogRepository {
 
     private fun parseRssDateMs(raw: String): Long {
         if (raw.isBlank()) return 0L
-        val formats = listOf(
-            "EEE, dd MMM yyyy HH:mm:ss Z",
-            "EEE, d MMM yyyy HH:mm:ss Z",
-            "dd MMM yyyy HH:mm:ss Z",
-            "yyyy-MM-dd'T'HH:mm:ss'Z'",
-            "yyyy-MM-dd'T'HH:mm:ssXXX"
-        )
+        val formats = listOf("EEE, dd MMM yyyy HH:mm:ss Z", "EEE, d MMM yyyy HH:mm:ss Z", "dd MMM yyyy HH:mm:ss Z", "yyyy-MM-dd'T'HH:mm:ss'Z'", "yyyy-MM-dd'T'HH:mm:ssXXX")
         for (fmt in formats) {
-            try {
-                SimpleDateFormat(fmt, Locale.US).parse(raw)?.let { return it.time }
-            } catch (_: Throwable) {}
+            try { SimpleDateFormat(fmt, Locale.US).parse(raw)?.let { return it.time } } catch (_: Throwable) {}
         }
         return 0L
     }
@@ -907,12 +789,8 @@ object OnlineCatalogRepository {
         if (diffDays in 0..5) {
             val cal = Calendar.getInstance().apply { timeInMillis = epochMs }
             return when (cal.get(Calendar.DAY_OF_WEEK)) {
-                Calendar.MONDAY -> "pon."
-                Calendar.TUESDAY -> "wt."
-                Calendar.WEDNESDAY -> "śr."
-                Calendar.THURSDAY -> "czw."
-                Calendar.FRIDAY -> "pt."
-                Calendar.SATURDAY -> "sob."
+                Calendar.MONDAY -> "pon."; Calendar.TUESDAY -> "wt."; Calendar.WEDNESDAY -> "śr."
+                Calendar.THURSDAY -> "czw."; Calendar.FRIDAY -> "pt."; Calendar.SATURDAY -> "sob."
                 else -> "niedz."
             }
         }
@@ -921,9 +799,7 @@ object OnlineCatalogRepository {
 
     private fun httpGet(url: String, timeoutMs: Int): String {
         val conn = (URL(url).openConnection() as HttpURLConnection).apply {
-            connectTimeout = timeoutMs
-            readTimeout = timeoutMs
-            instanceFollowRedirects = true
+            connectTimeout = timeoutMs; readTimeout = timeoutMs; instanceFollowRedirects = true
             setRequestProperty("User-Agent", "MajsterRadio/2.4 (Android)")
         }
         return conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
@@ -945,44 +821,35 @@ object CarArtGenerator {
         bmp.eraseColor(Color.TRANSPARENT)
         val c = Canvas(bmp)
         val p = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.WHITE
-            style = Paint.Style.STROKE
-            strokeWidth = 8.5f
-            strokeCap = Paint.Cap.ROUND
-            strokeJoin = Paint.Join.ROUND
+            color = Color.WHITE; style = Paint.Style.STROKE; strokeWidth = 8.5f
+            strokeCap = Paint.Cap.ROUND; strokeJoin = Paint.Join.ROUND
         }
-        val cx = s / 2f
-        val cy = s / 2f
+        val cx = s / 2f; val cy = s / 2f
         when (kind) {
             "FAV" -> {
                 val path = Path()
                 for (i in 0 until 10) {
                     val r = if (i % 2 == 0) 44f else 19f
                     val ang = Math.toRadians((i * 36.0) - 90.0)
-                    val x = cx + (r * kotlin.math.cos(ang)).toFloat()
-                    val y = cy + (r * kotlin.math.sin(ang)).toFloat()
+                    val x = cx + (r * cos(ang)).toFloat()
+                    val y = cy + (r * sin(ang)).toFloat()
                     if (i == 0) path.moveTo(x, y) else path.lineTo(x, y)
                 }
-                path.close()
-                c.drawPath(path, p)
+                path.close(); c.drawPath(path, p)
             }
             "REC" -> {
                 c.drawArc(RectF(22f, 22f, 106f, 106f), -60f, 300f, false, p)
-                c.drawLine(cx, cy, cx, 38f, p)
-                c.drawLine(cx, cy, 82f, cy + 12f, p)
+                c.drawLine(cx, cy, cx, 38f, p); c.drawLine(cx, cy, 82f, cy + 12f, p)
             }
             "RADIO" -> {
                 c.drawRoundRect(RectF(20f, 44f, 108f, 102f), 12f, 12f, p)
-                c.drawLine(34f, 44f, 88f, 20f, p)
-                c.drawCircle(46f, 73f, 12f, p)
-                c.drawLine(72f, 64f, 94f, 64f, p)
-                c.drawLine(72f, 82f, 94f, 82f, p)
+                c.drawLine(34f, 44f, 88f, 20f, p); c.drawCircle(46f, 73f, 12f, p)
+                c.drawLine(72f, 64f, 94f, 64f, p); c.drawLine(72f, 82f, 94f, 82f, p)
             }
             "POD" -> {
                 c.drawRoundRect(RectF(48f, 22f, 80f, 72f), 16f, 16f, p)
                 c.drawArc(RectF(34f, 42f, 94f, 88f), 0f, 180f, false, p)
-                c.drawLine(cx, 88f, cx, 108f, p)
-                c.drawLine(44f, 108f, 84f, 108f, p)
+                c.drawLine(cx, 88f, cx, 108f, p); c.drawLine(44f, 108f, 84f, 108f, p)
             }
             else -> {
                 c.drawRoundRect(RectF(24f, 24f, 58f, 58f), 8f, 8f, p)
@@ -993,9 +860,7 @@ object CarArtGenerator {
         }
         val out = ByteArrayOutputStream()
         bmp.compress(Bitmap.CompressFormat.PNG, 100, out)
-        val bytes = out.toByteArray()
-        cache.put(key, bytes)
-        return bytes
+        return out.toByteArray().also { cache.put(key, it) }
     }
 
     fun getBrandCoverBytes(title: String, isPodcast: Boolean): ByteArray {
@@ -1006,9 +871,7 @@ object CarArtGenerator {
         val c = Canvas(bmp)
         val fs = s.toFloat()
         val low = title.lowercase(Locale.ROOT)
-        val topHex: String
-        val botHex: String
-        val fgHex: String
+        val topHex: String; val botHex: String; val fgHex: String
         when {
             low.contains("zet") && !low.contains("chilli") -> { topHex = "#F7F4F4"; botHex = "#EAE2E2"; fgHex = "#E11D2E" }
             low.contains("eska") -> { topHex = "#F8FAFC"; botHex = "#E2E8F0"; fgHex = "#0066CC" }
@@ -1025,7 +888,6 @@ object CarArtGenerator {
             shader = LinearGradient(0f, 0f, fs, fs, Color.parseColor(topHex), Color.parseColor(botHex), Shader.TileMode.CLAMP)
         }
         c.drawRoundRect(RectF(0f, 0f, fs, fs), 32f, 32f, bg)
-
         val label = when {
             low.contains("zet") && !low.contains("chilli") -> "ZET"
             low.contains("eska") -> "eska"
@@ -1038,24 +900,14 @@ object CarArtGenerator {
             else -> title.trim().split(Regex("\\s+")).take(2).joinToString(" ") { it.take(5).uppercase(Locale.ROOT) }
         }
         val tp = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.parseColor(fgHex)
-            typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
-            textAlign = Paint.Align.CENTER
-            textSize = if (label.length <= 5) fs * 0.31f else fs * 0.19f
+            color = Color.parseColor(fgHex); typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
+            textAlign = Paint.Align.CENTER; textSize = if (label.length <= 5) fs * 0.31f else fs * 0.19f
         }
-        val y = fs * 0.54f - (tp.descent() + tp.ascent()) / 2f
-        c.drawText(label, fs * 0.5f, y, tp)
-
+        c.drawText(label, fs * 0.5f, fs * 0.54f - (tp.descent() + tp.ascent()) / 2f, tp)
         val out = ByteArrayOutputStream()
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            bmp.compress(Bitmap.CompressFormat.WEBP_LOSSY, 80, out)
-        } else {
-            @Suppress("DEPRECATION")
-            bmp.compress(Bitmap.CompressFormat.WEBP, 80, out)
-        }
-        val bytes = out.toByteArray()
-        cache.put(key, bytes)
-        return bytes
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) bmp.compress(Bitmap.CompressFormat.WEBP_LOSSY, 80, out)
+        else @Suppress("DEPRECATION") bmp.compress(Bitmap.CompressFormat.WEBP, 80, out)
+        return out.toByteArray().also { cache.put(key, it) }
     }
 }
 
@@ -1070,50 +922,34 @@ class MajsterAutoForwardingPlayer(
     private val sessionProvider: () -> MediaLibraryService.MediaLibrarySession?
 ) : ForwardingPlayer(delegate) {
 
-    override fun getAvailableCommands(): Player.Commands {
-        return super.getAvailableCommands().buildUpon()
-            .add(Player.COMMAND_SEEK_TO_NEXT)
-            .add(Player.COMMAND_SEEK_TO_NEXT_MEDIA_ITEM)
-            .add(Player.COMMAND_SEEK_TO_PREVIOUS)
-            .add(Player.COMMAND_SEEK_TO_PREVIOUS_MEDIA_ITEM)
-            .build()
-    }
+    override fun getAvailableCommands(): Player.Commands = super.getAvailableCommands().buildUpon()
+        .add(Player.COMMAND_SEEK_TO_NEXT).add(Player.COMMAND_SEEK_TO_NEXT_MEDIA_ITEM)
+        .add(Player.COMMAND_SEEK_TO_PREVIOUS).add(Player.COMMAND_SEEK_TO_PREVIOUS_MEDIA_ITEM).build()
 
     override fun isCommandAvailable(command: Int): Boolean {
-        if (command == Player.COMMAND_SEEK_TO_NEXT ||
-            command == Player.COMMAND_SEEK_TO_NEXT_MEDIA_ITEM ||
-            command == Player.COMMAND_SEEK_TO_PREVIOUS ||
-            command == Player.COMMAND_SEEK_TO_PREVIOUS_MEDIA_ITEM
-        ) return true
+        if (command == Player.COMMAND_SEEK_TO_NEXT || command == Player.COMMAND_SEEK_TO_NEXT_MEDIA_ITEM ||
+            command == Player.COMMAND_SEEK_TO_PREVIOUS || command == Player.COMMAND_SEEK_TO_PREVIOUS_MEDIA_ITEM) return true
         return super.isCommandAvailable(command)
     }
 
     override fun play() {
-        if (shouldInterceptBtTap()) {
-            JoiAssistant.triggerHeadsetTouchListen(ctx)
-            return
-        }
+        if (shouldInterceptBtTap()) { JoiAssistant.triggerHeadsetTouchListen(ctx); return }
         super.play()
     }
 
     override fun pause() {
-        if (shouldInterceptBtTap()) {
-            JoiAssistant.triggerHeadsetTouchListen(ctx)
-            return
-        }
+        if (shouldInterceptBtTap()) { JoiAssistant.triggerHeadsetTouchListen(ctx); return }
         super.pause()
     }
 
     override fun seekToNext() {
-        if (RadioCommander.isPodcastMode) RadioCommander.seekRelativeMs(ctx, 30_000L)
-        else RadioCommander.nextStation(ctx)
+        if (RadioCommander.isPodcastMode) RadioCommander.seekRelativeMs(ctx, 30_000L) else RadioCommander.nextStation(ctx)
     }
 
     override fun seekToNextMediaItem() = seekToNext()
 
     override fun seekToPrevious() {
-        if (RadioCommander.isPodcastMode) RadioCommander.seekRelativeMs(ctx, -15_000L)
-        else RadioCommander.prevStation(ctx)
+        if (RadioCommander.isPodcastMode) RadioCommander.seekRelativeMs(ctx, -15_000L) else RadioCommander.prevStation(ctx)
     }
 
     override fun seekToPreviousMediaItem() = seekToPrevious()
@@ -1121,18 +957,15 @@ class MajsterAutoForwardingPlayer(
     private fun shouldInterceptBtTap(): Boolean {
         if (isCarUiMode(ctx)) return false
         val callerPkg = sessionProvider()?.controllerForCurrentRequest?.packageName.orEmpty()
-        if (callerPkg == ctx.packageName ||
-            callerPkg.contains("systemui", ignoreCase = true) ||
-            callerPkg.contains("gearhead", ignoreCase = true) ||
-            callerPkg.contains("car", ignoreCase = true)
-        ) return false
-        if (!callerPkg.contains("bluetooth", ignoreCase = true)) return false
+        if (callerPkg == ctx.packageName || callerPkg.contains("systemui", true) ||
+            callerPkg.contains("gearhead", true) || callerPkg.contains("car", true)) return false
+        if (!callerPkg.contains("bluetooth", true)) return false
         return hasBluetoothHeadsetConnected(ctx)
     }
 }
 
 // ============================================================================
-// RADIO COMMANDER (Z PEŁNYM MOSTKIEM DLA JOIASSISTANT I MEDIA3)
+// RADIO COMMANDER (KOMPLETNY MOSTEK DLA JOIASSISTANT ORAZ MEDIA3)
 // ============================================================================
 
 class ProgressTickDispatcher {
@@ -1144,8 +977,7 @@ class ProgressTickDispatcher {
     }
 
     operator fun invoke(posMs: Long) {
-        val dur = max(0L, RadioCommander.player?.duration ?: 0L)
-        listener?.invoke(posMs, dur)
+        listener?.invoke(posMs, max(0L, RadioCommander.player?.duration ?: 0L))
     }
 
     operator fun invoke(posMs: Long, durMs: Long) {
@@ -1170,6 +1002,18 @@ object RadioCommander {
     var player: ExoPlayer? = null
         private set
 
+    @Volatile
+    var ttsMuted: Boolean = false
+
+    @Volatile
+    var userGain: Float = 1.0f
+
+    var guardEnabled: Boolean
+        get() = VoiceGuardService.guardEnabled
+        set(value) {
+            VoiceGuardService.guardEnabled = value
+        }
+
     var isPodcastMode: Boolean = false
     var currentPresetIndex: Int = 0
     var currentPodcastPreset: PodcastPreset? = null
@@ -1177,9 +1021,7 @@ object RadioCommander {
 
     var currentEpisodeItem: EpisodeItem?
         get() = currentEpisode
-        set(value) {
-            currentEpisode = value
-        }
+        set(value) { currentEpisode = value }
 
     val currentRadioPreset: RadioPreset?
         get() = Catalog.radios.getOrNull(currentPresetIndex)
@@ -1191,12 +1033,11 @@ object RadioCommander {
 
     var channelTitle: String
         get() = currentStationTitle
-        set(value) {
-            currentStationTitle = value
-        }
+        set(value) { currentStationTitle = value }
 
     var currentStatusMessage: String = ""
     var statusListener: ((String) -> Unit)? = null
+    var uiStateListener: (() -> Unit)? = null
     val onProgressTick: ProgressTickDispatcher = ProgressTickDispatcher()
 
     private var wasPlayingBeforeBtVoice: Boolean = false
@@ -1205,6 +1046,23 @@ object RadioCommander {
 
     val isPlaying: Boolean
         get() = player?.isPlaying == true
+
+    fun notifyUiState(state: String = "") {
+        mainHandler.post {
+            uiStateListener?.invoke()
+            appContext?.let { ctx ->
+                try {
+                    ctx.sendBroadcast(
+                        Intent("pl.majsterradio.UI_STATE_CHANGED")
+                            .setPackage(ctx.packageName)
+                            .putExtra("state", state)
+                    )
+                } catch (_: Throwable) {}
+            }
+        }
+    }
+
+    fun notifyUiState(active: Boolean) = notifyUiState(if (active) "ACTIVE" else "IDLE")
 
     fun updateStatus(message: String) {
         currentStatusMessage = message
@@ -1222,13 +1080,10 @@ object RadioCommander {
         }
     }
 
-    fun updateStatus(message: String, detail: String) {
+    fun updateStatus(message: String, detail: String) =
         updateStatus(if (detail.isBlank()) message else "$message • $detail")
-    }
 
-    fun updateStatus(message: String, isError: Boolean) {
-        updateStatus(message)
-    }
+    fun updateStatus(message: String, isError: Boolean) = updateStatus(message)
 
     fun init(ctx: Context) {
         appContext = ctx.applicationContext
@@ -1300,8 +1155,7 @@ object RadioCommander {
                         } else if (currentStreamUrl.isNotBlank()) {
                             playDirectStream(appCtx, currentStationTitle, currentStationSubtitle, currentStreamUrl, currentArtworkUrl, false)
                         } else {
-                            p.prepare()
-                            p.play()
+                            p.prepare(); p.play()
                         }
                     }, 900L)
                 }
@@ -1337,12 +1191,16 @@ object RadioCommander {
             posMs = p.currentPosition,
             durMs = max(0L, p.duration),
             artworkUrl = ep.artworkUrl.ifBlank { currentArtworkUrl },
-            shortDesc = ep.shortDescription
+            shortDesc = ep.shortDescription,
+            accentHex = currentPodcastPreset?.accentHex ?: "#38BDF8"
         )
     }
 
     fun setAudioDucked(ducked: Boolean) {
-        mainHandler.post { player?.volume = if (ducked) 0.14f else 1.0f }
+        mainHandler.post {
+            val base = userGain.coerceIn(0.05f, 1.0f)
+            player?.volume = if (ducked) min(0.14f, base * 0.2f) else base
+        }
     }
 
     fun duckAudio(ducked: Boolean) = setAudioDucked(ducked)
@@ -1368,12 +1226,8 @@ object RadioCommander {
             try { am.mode = AudioManager.MODE_NORMAL } catch (_: Throwable) {}
             val a2dp = am.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
                 .firstOrNull { it.type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP || it.type == AudioDeviceInfo.TYPE_BLE_HEADSET }
-            if (a2dp != null) {
-                try { p.setPreferredAudioDevice(a2dp) } catch (_: Throwable) {}
-            } else {
-                try { p.setPreferredAudioDevice(null) } catch (_: Throwable) {}
-            }
-            p.volume = 1.0f
+            try { p.setPreferredAudioDevice(a2dp) } catch (_: Throwable) {}
+            p.volume = userGain.coerceIn(0.05f, 1.0f)
             if (shouldResumePlayback && (wasPlayingBeforeBtVoice || p.isPlaying)) {
                 p.pause()
                 mainHandler.postDelayed({ p.play() }, 120L)
@@ -1414,27 +1268,20 @@ object RadioCommander {
                 if (fullDesc.isNotBlank()) putString("full_description", fullDesc)
             }
             val mdBuilder = MediaMetadata.Builder()
-                .setTitle(title)
-                .setSubtitle(subtitle)
-                .setArtist(subtitle)
+                .setTitle(title).setSubtitle(subtitle).setArtist(subtitle)
                 .setStation(if (isPodcast) subtitle else title)
-                .setDescription(fullDesc.take(400))
-                .setExtras(extras)
+                .setDescription(fullDesc.take(400)).setExtras(extras)
                 .setArtworkData(CarArtGenerator.getBrandCoverBytes(if (isPodcast) subtitle.ifBlank { title } else title, isPodcast), MediaMetadata.PICTURE_TYPE_FRONT_COVER)
-            if (artworkUrl.startsWith("http", ignoreCase = true)) {
-                mdBuilder.setArtworkUri(Uri.parse(artworkUrl))
-            }
+            if (artworkUrl.startsWith("http", ignoreCase = true)) mdBuilder.setArtworkUri(Uri.parse(artworkUrl))
 
             val item = MediaItem.Builder()
                 .setMediaId(if (isPodcast) "pod_ep:${episodeGuid.ifBlank { url }}" else "radio_url:$url")
-                .setUri(url)
-                .setMediaMetadata(mdBuilder.build())
-                .build()
+                .setUri(url).setMediaMetadata(mdBuilder.build()).build()
 
-            if (isPodcast && startPosMs > 3_000L) p.setMediaItem(item, startPosMs)
-            else p.setMediaItem(item)
+            if (isPodcast && startPosMs > 3_000L) p.setMediaItem(item, startPosMs) else p.setMediaItem(item)
             p.prepare()
             p.play()
+            notifyUiState()
         }
     }
 
@@ -1443,11 +1290,8 @@ object RadioCommander {
         val idx = Catalog.radios.indexOfFirst { it.name.equals(preset.name, ignoreCase = true) }
         if (idx >= 0) currentPresetIndex = idx
         val direct = preset.directUrls.firstOrNull()
-        if (!direct.isNullOrBlank()) {
-            playDirectStream(ctx, preset.name, preset.subtitle, direct, preset.artworkUrl, false)
-        } else {
-            bgPool.execute { searchAndPlayOnlineRadio(ctx, preset.searchQuery.ifBlank { preset.name }, speakConfirm) }
-        }
+        if (!direct.isNullOrBlank()) playDirectStream(ctx, preset.name, preset.subtitle, direct, preset.artworkUrl, false)
+        else bgPool.execute { searchAndPlayOnlineRadio(ctx, preset.searchQuery.ifBlank { preset.name }, speakConfirm) }
     }
 
     fun playRadioPreset(preset: RadioPreset, speakConfirm: Boolean = false) {
@@ -1467,8 +1311,7 @@ object RadioCommander {
 
     fun searchAndPlayOnlineRadio(ctx: Context, query: String, speakConfirm: Boolean = false): Boolean {
         appContext = ctx.applicationContext
-        val results = OnlineCatalogRepository.searchRadiosOnline(query)
-        val best = results.firstOrNull() ?: return false
+        val best = OnlineCatalogRepository.searchRadiosOnline(query).firstOrNull() ?: return false
         val u = best.directUrls.firstOrNull() ?: return false
         playDirectStream(ctx, best.name, best.subtitle, u, best.artworkUrl, false)
         return true
@@ -1479,122 +1322,72 @@ object RadioCommander {
         return searchAndPlayOnlineRadio(appCtx, query, speakConfirm)
     }
 
-    fun fetchPodcastEpisodesList(preset: PodcastPreset, maxItems: Int = 80): List<EpisodeItem> {
-        return OnlineCatalogRepository.fetchEpisodes(preset, maxItems)
-    }
+    fun fetchPodcastEpisodesList(preset: PodcastPreset, maxItems: Int = 80): List<EpisodeItem> =
+        OnlineCatalogRepository.fetchEpisodes(preset, maxItems)
 
     fun fetchPodcastEpisodesList(ctx: Context, preset: PodcastPreset, maxItems: Int = 80): List<EpisodeItem> {
         appContext = ctx.applicationContext
         return OnlineCatalogRepository.fetchEpisodes(preset, maxItems)
     }
 
-    fun fetchPodcastEpisodesList(rssUrl: String, podcastName: String = "", maxItems: Int = 80): List<EpisodeItem> {
-        return OnlineCatalogRepository.fetchEpisodesFromUrl(rssUrl, podcastName, "", maxItems)
-    }
+    fun fetchPodcastEpisodesList(rssUrl: String, podcastName: String = "", maxItems: Int = 80): List<EpisodeItem> =
+        OnlineCatalogRepository.fetchEpisodesFromUrl(rssUrl, podcastName, "", maxItems)
 
-    fun playPodcastLatest(
-        ctx: Context,
-        preset: PodcastPreset,
-        autoResume: Boolean = true,
-        speakConfirm: Boolean = false
-    ) {
-        playPodcast(ctx, preset, 0, autoResume = autoResume, speakConfirm = speakConfirm)
-    }
+    fun playPodcastLatest(ctx: Context, preset: PodcastPreset, autoResume: Boolean = true, speakConfirm: Boolean = false) =
+        playPodcast(ctx, preset, 0, autoResume, speakConfirm)
 
-    fun playPodcastLatest(
-        preset: PodcastPreset,
-        autoResume: Boolean = true,
-        speakConfirm: Boolean = false
-    ) {
+    fun playPodcastLatest(preset: PodcastPreset, autoResume: Boolean = true, speakConfirm: Boolean = false) {
         val appCtx = appContext ?: return
-        playPodcast(appCtx, preset, 0, autoResume = autoResume, speakConfirm = speakConfirm)
+        playPodcast(appCtx, preset, 0, autoResume, speakConfirm)
     }
 
-    fun playPodcast(
-        ctx: Context,
-        preset: PodcastPreset,
-        episodeIndex: Int = 0,
-        autoResume: Boolean = true,
-        speakConfirm: Boolean = false
-    ) {
+    fun playPodcast(ctx: Context, preset: PodcastPreset, episodeIndex: Int = 0, autoResume: Boolean = true, speakConfirm: Boolean = false) {
         val appCtx = ctx.applicationContext
         appContext = appCtx
         bgPool.execute {
             val eps = OnlineCatalogRepository.fetchEpisodes(preset, 40)
             val chosen = eps.getOrNull(episodeIndex.coerceAtLeast(0)) ?: eps.firstOrNull() ?: return@execute
-            playPodcastEpisode(appCtx, preset, chosen, autoResume = autoResume, speakConfirm = speakConfirm)
+            playPodcastEpisode(appCtx, preset, chosen, autoResume, speakConfirm)
         }
     }
 
-    fun playPodcast(
-        preset: PodcastPreset,
-        episodeIndex: Int = 0,
-        autoResume: Boolean = true,
-        speakConfirm: Boolean = false
-    ) {
+    fun playPodcast(preset: PodcastPreset, episodeIndex: Int = 0, autoResume: Boolean = true, speakConfirm: Boolean = false) {
         val appCtx = appContext ?: return
-        playPodcast(appCtx, preset, episodeIndex, autoResume = autoResume, speakConfirm = speakConfirm)
+        playPodcast(appCtx, preset, episodeIndex, autoResume, speakConfirm)
     }
 
-    fun playPodcastEpisode(
-        ctx: Context,
-        preset: PodcastPreset,
-        ep: EpisodeItem,
-        autoResume: Boolean = true,
-        speakConfirm: Boolean = false
-    ) {
+    fun playPodcastEpisode(ctx: Context, preset: PodcastPreset, ep: EpisodeItem, autoResume: Boolean = true, speakConfirm: Boolean = false) {
         val appCtx = ctx.applicationContext
         appContext = appCtx
         currentPodcastPreset = preset
         currentEpisode = ep
         val savedPos = if (autoResume) PodcastHistoryStore.getSavedPositionMs(appCtx, ep.guid.ifBlank { ep.audioUrl }) else 0L
         playDirectStream(
-            ctx = appCtx,
-            title = ep.title,
-            subtitle = preset.name,
-            url = ep.audioUrl,
-            artworkUrl = ep.artworkUrl.ifBlank { preset.artworkUrl },
-            isPodcast = true,
-            startPosMs = savedPos,
-            episodeGuid = ep.guid,
-            fullDesc = ep.description.ifBlank { ep.shortDescription }
+            ctx = appCtx, title = ep.title, subtitle = preset.name, url = ep.audioUrl,
+            artworkUrl = ep.artworkUrl.ifBlank { preset.artworkUrl }, isPodcast = true,
+            startPosMs = savedPos, episodeGuid = ep.guid, fullDesc = ep.description.ifBlank { ep.shortDescription }
         )
     }
 
-    fun playPodcastEpisode(
-        preset: PodcastPreset,
-        ep: EpisodeItem,
-        autoResume: Boolean = true,
-        speakConfirm: Boolean = false
-    ) {
+    fun playPodcastEpisode(preset: PodcastPreset, ep: EpisodeItem, autoResume: Boolean = true, speakConfirm: Boolean = false) {
         val appCtx = appContext ?: return
-        playPodcastEpisode(appCtx, preset, ep, autoResume = autoResume, speakConfirm = speakConfirm)
+        playPodcastEpisode(appCtx, preset, ep, autoResume, speakConfirm)
     }
 
-    fun playPodcastEpisode(
-        ep: EpisodeItem,
-        autoResume: Boolean = true,
-        speakConfirm: Boolean = false
-    ) {
+    fun playPodcastEpisode(ep: EpisodeItem, autoResume: Boolean = true, speakConfirm: Boolean = false) {
         val appCtx = appContext ?: return
-        val preset = currentPodcastPreset ?: Catalog.podcasts.firstOrNull {
-            it.name.equals(ep.podcastName, ignoreCase = true)
-        } ?: PodcastPreset(name = ep.podcastName.ifBlank { "Podcast" }, artworkUrl = ep.artworkUrl)
-        playPodcastEpisode(appCtx, preset, ep, autoResume = autoResume, speakConfirm = speakConfirm)
+        val preset = currentPodcastPreset ?: Catalog.podcasts.firstOrNull { it.name.equals(ep.podcastName, true) }
+            ?: PodcastPreset(name = ep.podcastName.ifBlank { "Podcast" }, artworkUrl = ep.artworkUrl)
+        playPodcastEpisode(appCtx, preset, ep, autoResume, speakConfirm)
     }
 
     fun resumeLastPodcast(ctx: Context? = appContext, speakConfirm: Boolean = false): Boolean {
         val appCtx = ctx?.applicationContext ?: appContext ?: return false
         val last = PodcastHistoryStore.getLastSaved(appCtx) ?: return false
-        val preset = PodcastPreset(name = last.podcastName, artworkUrl = last.artworkUrl)
+        val preset = PodcastPreset(name = last.podcastName, accentHex = last.accentHex, artworkUrl = last.artworkUrl)
         val ep = EpisodeItem(
-            title = last.episodeTitle,
-            audioUrl = last.audioUrl,
-            podcastName = last.podcastName,
-            shortDescription = last.shortDesc,
-            description = last.shortDesc,
-            artworkUrl = last.artworkUrl,
-            guid = last.episodeKey
+            title = last.episodeTitle, audioUrl = last.audioUrl, podcastName = last.podcastName,
+            shortDescription = last.shortDesc, description = last.shortDesc, artworkUrl = last.artworkUrl, guid = last.episodeKey
         )
         playPodcastEpisode(appCtx, preset, ep, autoResume = true, speakConfirm = speakConfirm)
         return true
@@ -1604,14 +1397,12 @@ object RadioCommander {
         if (decision == null) return false
         val appCtx = ctx.applicationContext
         appContext = appCtx
-        if (decision is String) {
-            return applyRawTextCommand(appCtx, decision, speakConfirm)
-        }
+        if (decision is String) return applyRawTextCommand(appCtx, decision, speakConfirm)
         return try {
             val cls = decision.javaClass
             fun strField(vararg names: String): String {
                 for (n in names) {
-                    val m = cls.methods.firstOrNull { it.name.equals("get$n", ignoreCase = true) && it.parameterCount == 0 }
+                    val m = cls.methods.firstOrNull { it.name.equals("get$n", true) && it.parameterCount == 0 }
                     val v = m?.invoke(decision)?.toString().orEmpty()
                     if (v.isNotBlank()) return v
                 }
@@ -1619,7 +1410,7 @@ object RadioCommander {
             }
             fun longField(vararg names: String): Long {
                 for (n in names) {
-                    val m = cls.methods.firstOrNull { it.name.equals("get$n", ignoreCase = true) && it.parameterCount == 0 }
+                    val m = cls.methods.firstOrNull { it.name.equals("get$n", true) && it.parameterCount == 0 }
                     val v = m?.invoke(decision)
                     if (v is Number) return v.toLong()
                 }
@@ -1629,7 +1420,6 @@ object RadioCommander {
             val query = strField("Query", "Target", "Station", "Podcast", "Text")
             val deltaMs = longField("DeltaMs", "SeekDeltaMs", "OffsetMs")
             val posMs = longField("PositionMs", "SeekToMs", "TargetMs")
-
             when {
                 kind.contains("PAUSE") || kind.contains("STOP") -> { pause(appCtx); true }
                 kind.contains("RESUME") || (kind.contains("PLAY") && query.isBlank()) -> { resume(appCtx); true }
@@ -1640,9 +1430,7 @@ object RadioCommander {
                 query.isNotBlank() -> applyRawTextCommand(appCtx, query, speakConfirm)
                 else -> applyRawTextCommand(appCtx, decision.toString(), speakConfirm)
             }
-        } catch (_: Throwable) {
-            false
-        }
+        } catch (_: Throwable) { false }
     }
 
     fun applyJoiDecision(decision: Any?, speakConfirm: Boolean = false): Boolean {
@@ -1663,26 +1451,17 @@ object RadioCommander {
             norm.contains(normalizePl(p.name)) || p.keywords.any { norm.contains(normalizePl(it)) }
         }
         if (podMatch != null || norm.contains("podcast") || norm.contains("odcinek")) {
-            if (podMatch != null) {
-                playPodcast(ctx, podMatch, 0, autoResume = true, speakConfirm = speakConfirm)
-                return true
-            }
+            if (podMatch != null) { playPodcast(ctx, podMatch, 0, true, speakConfirm); return true }
             val cleanQ = raw.replace(Regex("(?i)podcast|odcinek|włącz|puść"), "").trim()
             if (cleanQ.length >= 2) {
                 bgPool.execute {
-                    val found = OnlineCatalogRepository.searchPodcastsOnline(cleanQ).firstOrNull()
-                    if (found != null) playPodcast(ctx, found, 0, autoResume = true, speakConfirm = speakConfirm)
+                    OnlineCatalogRepository.searchPodcastsOnline(cleanQ).firstOrNull()?.let { playPodcast(ctx, it, 0, true, speakConfirm) }
                 }
                 return true
             }
         }
-        val radioMatch = Catalog.radios.firstOrNull { r ->
-            norm.contains(normalizePl(r.name)) || r.keywords.any { norm.contains(normalizePl(it)) }
-        }
-        if (radioMatch != null) {
-            playRadioPreset(ctx, radioMatch, speakConfirm = speakConfirm)
-            return true
-        }
+        Catalog.radios.firstOrNull { r -> norm.contains(normalizePl(r.name)) || r.keywords.any { norm.contains(normalizePl(it)) } }
+            ?.let { playRadioPreset(ctx, it, speakConfirm); return true }
         bgPool.execute { searchAndPlayOnlineRadio(ctx, raw, speakConfirm) }
         return true
     }
@@ -1692,16 +1471,12 @@ object RadioCommander {
         mainHandler.post {
             val p = ensurePlayer(appCtx)
             if (p.isPlaying) {
-                saveCurrentPodcastBookmark(appCtx)
-                p.pause()
+                saveCurrentPodcastBookmark(appCtx); p.pause()
             } else {
-                if (p.playbackState == Player.STATE_IDLE && p.mediaItemCount == 0) {
-                    playRadioPreset(appCtx, Catalog.radios.get(0))
-                } else {
-                    p.prepare()
-                    p.play()
-                }
+                if (p.playbackState == Player.STATE_IDLE && p.mediaItemCount == 0) playRadioPreset(appCtx, Catalog.radios.get(0))
+                else { p.prepare(); p.play() }
             }
+            notifyUiState()
         }
     }
 
@@ -1709,6 +1484,7 @@ object RadioCommander {
         mainHandler.post {
             if (ctx != null) saveCurrentPodcastBookmark(ctx)
             player?.pause()
+            notifyUiState()
         }
     }
 
@@ -1717,15 +1493,12 @@ object RadioCommander {
         mainHandler.post {
             val p = ensurePlayer(appCtx)
             if (p.mediaItemCount == 0) playRadioPreset(appCtx, Catalog.radios.get(0))
-            else {
-                if (p.playbackState == Player.STATE_IDLE) p.prepare()
-                p.play()
-            }
+            else { if (p.playbackState == Player.STATE_IDLE) p.prepare(); p.play() }
+            notifyUiState()
         }
     }
 
     fun play(ctx: Context? = appContext) = resume(ctx)
-
     fun stop(ctx: Context? = appContext) = pause(ctx)
 
     fun nextStation(ctx: Context? = appContext) {
@@ -1778,16 +1551,10 @@ object RadioCommander {
         am.setStreamVolume(AudioManager.STREAM_MUSIC, target, 0)
     }
 
-    private fun hasActiveNetwork(ctx: Context): Boolean {
-        return try {
-            val cm = ctx.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
-            val net = cm.activeNetwork ?: return false
-            val caps = cm.getNetworkCapabilities(net) ?: return false
-            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
-        } catch (_: Throwable) {
-            true
-        }
-    }
+    private fun hasActiveNetwork(ctx: Context): Boolean = try {
+        val cm = ctx.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+        cm.getNetworkCapabilities(cm.activeNetwork)?.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) == true
+    } catch (_: Throwable) { true }
 }
 
 // ============================================================================
@@ -1819,11 +1586,9 @@ class PlaybackService : MediaLibraryService() {
         private const val TAB_REC_RADIOS = "TAB_REC_RADIOS"
         private const val TAB_ALL_RADIOS = "TAB_ALL_RADIOS"
         private const val TAB_PODCASTS = "TAB_PODCASTS"
-
         private const val POD_FAV = "POD_FAV"
         private const val POD_REC = "POD_REC"
         private const val POD_CAT = "POD_CAT"
-
         private const val EXTRA_SEARCH_SUPPORTED = "android.media.browse.SEARCH_SUPPORTED"
         private const val EXTRA_BROWSE_SUPPORTED = "android.media.browse.CONTENT_STYLE_SUPPORTED"
         private const val EXTRA_PLAYABLE_HINT = "android.media.browse.CONTENT_STYLE_PLAYABLE_HINT"
@@ -1864,10 +1629,7 @@ class PlaybackService : MediaLibraryService() {
 
     private inner class LibraryCallback : MediaLibrarySession.Callback {
 
-        override fun onConnect(
-            session: MediaSession,
-            controller: MediaSession.ControllerInfo
-        ): MediaSession.ConnectionResult {
+        override fun onConnect(session: MediaSession, controller: MediaSession.ControllerInfo): MediaSession.ConnectionResult {
             val base = super.onConnect(session, controller)
             val cmds = base.availableSessionCommands.buildUpon()
                 .add(SessionCommand("ACTION_TOGGLE_FAVORITE", Bundle.EMPTY))
@@ -1908,11 +1670,7 @@ class PlaybackService : MediaLibraryService() {
             return super.onCustomCommand(session, controller, customCommand, args)
         }
 
-        override fun onMediaButtonEvent(
-            session: MediaSession,
-            controllerInfo: MediaSession.ControllerInfo,
-            intent: Intent
-        ): Boolean {
+        override fun onMediaButtonEvent(session: MediaSession, controllerInfo: MediaSession.ControllerInfo, intent: Intent): Boolean {
             val ev: KeyEvent? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 intent.getParcelableExtra(Intent.EXTRA_KEY_EVENT, KeyEvent::class.java)
             } else {
@@ -1921,11 +1679,8 @@ class PlaybackService : MediaLibraryService() {
             }
             if (ev != null && !isCarUiMode(this@PlaybackService) && hasBluetoothHeadsetConnected(this@PlaybackService)) {
                 val code = ev.keyCode
-                if (code == KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE ||
-                    code == KeyEvent.KEYCODE_MEDIA_PLAY ||
-                    code == KeyEvent.KEYCODE_MEDIA_PAUSE ||
-                    code == KeyEvent.KEYCODE_HEADSETHOOK
-                ) {
+                if (code == KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE || code == KeyEvent.KEYCODE_MEDIA_PLAY ||
+                    code == KeyEvent.KEYCODE_MEDIA_PAUSE || code == KeyEvent.KEYCODE_HEADSETHOOK) {
                     if (ev.action == KeyEvent.ACTION_DOWN && ev.repeatCount == 0) {
                         JoiAssistant.triggerHeadsetTouchListen(this@PlaybackService)
                     }
@@ -1935,26 +1690,15 @@ class PlaybackService : MediaLibraryService() {
             return super.onMediaButtonEvent(session, controllerInfo, intent)
         }
 
-        override fun onGetLibraryRoot(
-            session: MediaLibrarySession,
-            browser: MediaSession.ControllerInfo,
-            params: LibraryParams?
-        ): ListenableFuture<LibraryResult<MediaItem>> {
+        override fun onGetLibraryRoot(session: MediaLibrarySession, browser: MediaSession.ControllerInfo, params: LibraryParams?): ListenableFuture<LibraryResult<MediaItem>> {
             val extras = Bundle().apply {
                 putBoolean(EXTRA_SEARCH_SUPPORTED, true)
                 putBoolean(EXTRA_BROWSE_SUPPORTED, true)
                 putInt(EXTRA_BROWSABLE_HINT, STYLE_LIST)
                 putInt(EXTRA_PLAYABLE_HINT, STYLE_LIST)
             }
-            val root = MediaItem.Builder()
-                .setMediaId(ROOT_ID)
-                .setMediaMetadata(
-                    MediaMetadata.Builder()
-                        .setTitle("MajsterRadio")
-                        .setIsBrowsable(true)
-                        .setIsPlayable(false)
-                        .build()
-                )
+            val root = MediaItem.Builder().setMediaId(ROOT_ID)
+                .setMediaMetadata(MediaMetadata.Builder().setTitle("MajsterRadio").setIsBrowsable(true).setIsPlayable(false).build())
                 .build()
             return Futures.immediateFuture(LibraryResult.ofItem(root, LibraryParams.Builder().setExtras(extras).build()))
         }
@@ -1979,9 +1723,7 @@ class PlaybackService : MediaLibraryService() {
                         )
                         TAB_FAV_RADIOS -> FavoritesAndRecentsStore.getFavoriteRadios(this@PlaybackService).map { buildRadioItem(it) }
                         TAB_REC_RADIOS -> FavoritesAndRecentsStore.getRecentRadios(this@PlaybackService).map { buildRadioItem(it) }
-                        TAB_ALL_RADIOS -> OnlineCatalogRepository.radioCategories.map {
-                            buildFolderItem(it.id, it.title, "Stacje radiowe HD", "RADIO", STYLE_LIST)
-                        }
+                        TAB_ALL_RADIOS -> OnlineCatalogRepository.radioCategories.map { buildFolderItem(it.id, it.title, "Stacje radiowe HD", "RADIO", STYLE_LIST) }
                         TAB_PODCASTS -> listOf(
                             buildFolderItem(POD_FAV, "Ulubione", "Ulubione podcasty", "FAV", STYLE_GRID),
                             buildFolderItem(POD_REC, "Ostatnio", "Wznów słuchane odcinki", "REC", STYLE_LIST),
@@ -1989,17 +1731,13 @@ class PlaybackService : MediaLibraryService() {
                         )
                         POD_FAV -> FavoritesAndRecentsStore.getFavoritePodcasts(this@PlaybackService).map { buildPodcastFolder(it) }
                         POD_REC -> PodcastHistoryStore.getRecentList(this@PlaybackService).map { buildSavedEpisodeItem(it) }
-                        POD_CAT -> OnlineCatalogRepository.podcastCategories.map {
-                            buildFolderItem(it.id, it.title, "Polskie podcasty", "POD", STYLE_GRID)
-                        }
+                        POD_CAT -> OnlineCatalogRepository.podcastCategories.map { buildFolderItem(it.id, it.title, "Polskie podcasty", "POD", STYLE_GRID) }
                         else -> when {
                             parentId.startsWith("RCAT_") -> OnlineCatalogRepository.getRadiosForCategory(parentId).map { buildRadioItem(it) }
                             parentId.startsWith("PCAT_") -> OnlineCatalogRepository.getPodcastsForCategory(parentId).map { buildPodcastFolder(it) }
-                            parentId.startsWith("PODSHOW:") -> {
-                                val pod = podRegistry.get(parentId)
-                                if (pod != null) OnlineCatalogRepository.fetchEpisodes(pod, 50).map { buildEpisodeItem(pod, it) }
-                                else emptyList()
-                            }
+                            parentId.startsWith("PODSHOW:") -> podRegistry.get(parentId)?.let { pod ->
+                                OnlineCatalogRepository.fetchEpisodes(pod, 50).map { buildEpisodeItem(pod, it) }
+                            }.orEmpty()
                             else -> emptyList()
                         }
                     }
@@ -2011,12 +1749,7 @@ class PlaybackService : MediaLibraryService() {
             return fut
         }
 
-        override fun onSearch(
-            session: MediaLibrarySession,
-            browser: MediaSession.ControllerInfo,
-            query: String,
-            params: LibraryParams?
-        ): ListenableFuture<LibraryResult<Void>> {
+        override fun onSearch(session: MediaLibrarySession, browser: MediaSession.ControllerInfo, query: String, params: LibraryParams?): ListenableFuture<LibraryResult<Void>> {
             val fut = SettableFuture.create<LibraryResult<Void>>()
             servicePool.execute {
                 val q = query.trim()
@@ -2034,25 +1767,12 @@ class PlaybackService : MediaLibraryService() {
             return fut
         }
 
-        override fun onGetSearchResult(
-            session: MediaLibrarySession,
-            browser: MediaSession.ControllerInfo,
-            query: String,
-            page: Int,
-            pageSize: Int,
-            params: LibraryParams?
-        ): ListenableFuture<LibraryResult<ImmutableList<MediaItem>>> {
+        override fun onGetSearchResult(session: MediaLibrarySession, browser: MediaSession.ControllerInfo, query: String, page: Int, pageSize: Int, params: LibraryParams?): ListenableFuture<LibraryResult<ImmutableList<MediaItem>>> {
             val list = searchResultsCache.get(query.trim()).orEmpty()
             return Futures.immediateFuture(LibraryResult.ofItemList(ImmutableList.copyOf(list), params))
         }
 
-        override fun onSetMediaItems(
-            mediaSession: MediaSession,
-            controller: MediaSession.ControllerInfo,
-            mediaItems: MutableList<MediaItem>,
-            startIndex: Int,
-            startPositionMs: Long
-        ): ListenableFuture<MediaSession.MediaItemsWithStartPosition> {
+        override fun onSetMediaItems(mediaSession: MediaSession, controller: MediaSession.ControllerInfo, mediaItems: MutableList<MediaItem>, startIndex: Int, startPositionMs: Long): ListenableFuture<MediaSession.MediaItemsWithStartPosition> {
             val fut = SettableFuture.create<MediaSession.MediaItemsWithStartPosition>()
             servicePool.execute {
                 val resolved = ArrayList<MediaItem>()
@@ -2067,112 +1787,59 @@ class PlaybackService : MediaLibraryService() {
                         RadioCommander.currentArtworkUrl = target.artworkUrl
                         if (target.isPodcast) {
                             RadioCommander.currentEpisode = EpisodeItem(
-                                title = target.title,
-                                audioUrl = target.streamUrl,
-                                podcastName = target.subtitle,
-                                description = target.fullDesc,
-                                shortDescription = target.fullDesc.take(200),
-                                artworkUrl = target.artworkUrl,
-                                guid = target.guid
+                                title = target.title, audioUrl = target.streamUrl, podcastName = target.subtitle,
+                                description = target.fullDesc, shortDescription = target.fullDesc.take(200),
+                                artworkUrl = target.artworkUrl, guid = target.guid
                             )
                             val saved = PodcastHistoryStore.getSavedPositionMs(this@PlaybackService, target.guid)
                             if (resumePos <= 0L && saved > 3_000L) resumePos = saved
                         } else {
-                            FavoritesAndRecentsStore.recordRecentRadio(
-                                this@PlaybackService, target.title, target.subtitle, target.streamUrl, target.artworkUrl
-                            )
+                            FavoritesAndRecentsStore.recordRecentRadio(this@PlaybackService, target.title, target.subtitle, target.streamUrl, target.artworkUrl)
                         }
-                        val extras = Bundle().apply {
-                            if (target.fullDesc.isNotBlank()) putString("full_description", target.fullDesc)
-                        }
+                        val extras = Bundle().apply { if (target.fullDesc.isNotBlank()) putString("full_description", target.fullDesc) }
                         val md = MediaMetadata.Builder()
-                            .setTitle(target.title)
-                            .setSubtitle(target.subtitle)
-                            .setArtist(target.subtitle)
+                            .setTitle(target.title).setSubtitle(target.subtitle).setArtist(target.subtitle)
                             .setStation(if (target.isPodcast) target.subtitle else target.title)
-                            .setDescription(target.fullDesc.take(400))
-                            .setExtras(extras)
-                            .setArtworkData(
-                                CarArtGenerator.getBrandCoverBytes(if (target.isPodcast) target.subtitle else target.title, target.isPodcast),
-                                MediaMetadata.PICTURE_TYPE_FRONT_COVER
-                            )
-                            .apply {
-                                if (target.artworkUrl.startsWith("http", ignoreCase = true)) {
-                                    setArtworkUri(Uri.parse(target.artworkUrl))
-                                }
-                            }
+                            .setDescription(target.fullDesc.take(400)).setExtras(extras)
+                            .setArtworkData(CarArtGenerator.getBrandCoverBytes(if (target.isPodcast) target.subtitle else target.title, target.isPodcast), MediaMetadata.PICTURE_TYPE_FRONT_COVER)
+                            .apply { if (target.artworkUrl.startsWith("http", true)) setArtworkUri(Uri.parse(target.artworkUrl)) }
                             .build()
-                        resolved.add(
-                            MediaItem.Builder()
-                                .setMediaId(raw.mediaId)
-                                .setUri(target.streamUrl)
-                                .setMediaMetadata(md)
-                                .build()
-                        )
+                        resolved.add(MediaItem.Builder().setMediaId(raw.mediaId).setUri(target.streamUrl).setMediaMetadata(md).build())
                     } else if (raw.requestMetadata.mediaUri != null) {
                         resolved.add(raw.buildUpon().setUri(raw.requestMetadata.mediaUri).build())
                     }
                 }
-                if (resolved.isEmpty()) {
-                    val def = Catalog.radios.get(0)
-                    resolved.add(MediaItem.fromUri(def.directUrls.get(0)))
-                }
+                if (resolved.isEmpty()) resolved.add(MediaItem.fromUri(Catalog.radios.get(0).directUrls.get(0)))
                 fut.set(MediaSession.MediaItemsWithStartPosition(resolved, 0, resumePos))
             }
             return fut
         }
 
         private fun buildFolderItem(id: String, title: String, subtitle: String, iconKind: String, playableStyle: Int): MediaItem {
-            val ex = Bundle().apply {
-                putInt(EXTRA_PLAYABLE_HINT, playableStyle)
-                putInt(EXTRA_BROWSABLE_HINT, STYLE_LIST)
-            }
-            val md = MediaMetadata.Builder()
-                .setTitle(title)
-                .setSubtitle(subtitle)
-                .setIsBrowsable(true)
-                .setIsPlayable(false)
-                .setArtworkData(CarArtGenerator.getTabIconPng(iconKind), MediaMetadata.PICTURE_TYPE_FRONT_COVER)
-                .setExtras(ex)
-                .build()
+            val ex = Bundle().apply { putInt(EXTRA_PLAYABLE_HINT, playableStyle); putInt(EXTRA_BROWSABLE_HINT, STYLE_LIST) }
+            val md = MediaMetadata.Builder().setTitle(title).setSubtitle(subtitle).setIsBrowsable(true).setIsPlayable(false)
+                .setArtworkData(CarArtGenerator.getTabIconPng(iconKind), MediaMetadata.PICTURE_TYPE_FRONT_COVER).setExtras(ex).build()
             return MediaItem.Builder().setMediaId(id).setMediaMetadata(md).build()
         }
 
         private fun buildRadioItem(r: RadioPreset): MediaItem {
             val stream = r.directUrls.firstOrNull().orEmpty()
             val id = "RADIO_ITEM:${abs((r.name + stream).hashCode())}"
-            if (stream.isNotBlank()) {
-                itemRegistry.put(id, PlayTarget(r.name, r.subtitle, stream, r.artworkUrl, false))
-            }
-            val md = MediaMetadata.Builder()
-                .setTitle(r.name)
-                .setSubtitle(r.subtitle)
-                .setArtist(r.subtitle)
-                .setStation(r.name)
-                .setIsBrowsable(false)
-                .setIsPlayable(true)
+            if (stream.isNotBlank()) itemRegistry.put(id, PlayTarget(r.name, r.subtitle, stream, r.artworkUrl, false))
+            val md = MediaMetadata.Builder().setTitle(r.name).setSubtitle(r.subtitle).setArtist(r.subtitle).setStation(r.name)
+                .setIsBrowsable(false).setIsPlayable(true)
                 .setArtworkData(CarArtGenerator.getBrandCoverBytes(r.name, false), MediaMetadata.PICTURE_TYPE_FRONT_COVER)
-                .apply {
-                    if (r.artworkUrl.startsWith("http", ignoreCase = true)) setArtworkUri(Uri.parse(r.artworkUrl))
-                }
-                .build()
+                .apply { if (r.artworkUrl.startsWith("http", true)) setArtworkUri(Uri.parse(r.artworkUrl)) }.build()
             return MediaItem.Builder().setMediaId(id).setMediaMetadata(md).build()
         }
 
         private fun buildPodcastFolder(pod: PodcastPreset): MediaItem {
             val id = "PODSHOW:${abs(pod.name.hashCode())}"
             podRegistry.put(id, pod)
-            val md = MediaMetadata.Builder()
-                .setTitle(pod.name)
-                .setSubtitle(pod.subtitle)
-                .setArtist(pod.subtitle)
-                .setIsBrowsable(true)
-                .setIsPlayable(false)
+            val md = MediaMetadata.Builder().setTitle(pod.name).setSubtitle(pod.subtitle).setArtist(pod.subtitle)
+                .setIsBrowsable(true).setIsPlayable(false)
                 .setArtworkData(CarArtGenerator.getBrandCoverBytes(pod.name, true), MediaMetadata.PICTURE_TYPE_FRONT_COVER)
-                .apply {
-                    if (pod.artworkUrl.startsWith("http", ignoreCase = true)) setArtworkUri(Uri.parse(pod.artworkUrl))
-                }
-                .build()
+                .apply { if (pod.artworkUrl.startsWith("http", true)) setArtworkUri(Uri.parse(pod.artworkUrl)) }.build()
             return MediaItem.Builder().setMediaId(id).setMediaMetadata(md).build()
         }
 
@@ -2185,61 +1852,34 @@ class PlaybackService : MediaLibraryService() {
             if (ep.durationLabel.isNotBlank()) metaParts.add(ep.durationLabel)
             if (savedMs >= 15_000L) metaParts.add("↺ od ${savedMs / 60_000L} min")
             val metaLine = metaParts.joinToString(" • ").ifBlank { pod.name }
-
-            itemRegistry.put(
-                id,
-                PlayTarget(ep.title, pod.name, ep.audioUrl, art, true, ep.guid, ep.description.ifBlank { ep.shortDescription })
-            )
+            itemRegistry.put(id, PlayTarget(ep.title, pod.name, ep.audioUrl, art, true, ep.guid, ep.description.ifBlank { ep.shortDescription }))
             val ex = Bundle().apply {
                 putString("short_description", ep.shortDescription)
                 putString("full_description", ep.description.ifBlank { ep.shortDescription })
             }
-            val md = MediaMetadata.Builder()
-                .setTitle(ep.title)
-                .setSubtitle(metaLine)
-                .setArtist(pod.name)
-                .setAlbumTitle(pod.name)
-                .setDescription(ep.shortDescription)
-                .setExtras(ex)
-                .setIsBrowsable(false)
-                .setIsPlayable(true)
+            val md = MediaMetadata.Builder().setTitle(ep.title).setSubtitle(metaLine).setArtist(pod.name).setAlbumTitle(pod.name)
+                .setDescription(ep.shortDescription).setExtras(ex).setIsBrowsable(false).setIsPlayable(true)
                 .setArtworkData(CarArtGenerator.getBrandCoverBytes(pod.name, true), MediaMetadata.PICTURE_TYPE_FRONT_COVER)
-                .apply {
-                    if (art.startsWith("http", ignoreCase = true)) setArtworkUri(Uri.parse(art))
-                }
-                .build()
+                .apply { if (art.startsWith("http", true)) setArtworkUri(Uri.parse(art)) }.build()
             return MediaItem.Builder().setMediaId(id).setMediaMetadata(md).build()
         }
 
         private fun buildSavedEpisodeItem(s: SavedProgress): MediaItem {
             val id = "SAVEDEP:${abs(s.episodeKey.hashCode())}"
-            val minAt = max(1L, s.positionMs / 60_000L)
-            val sub = "${s.podcastName} • ↺ od $minAt min"
+            val sub = "${s.podcastName} • ↺ od ${max(1L, s.positionMs / 60_000L)} min"
             itemRegistry.put(id, PlayTarget(s.episodeTitle, s.podcastName, s.audioUrl, s.artworkUrl, true, s.episodeKey, s.shortDesc))
-            val ex = Bundle().apply {
-                putString("short_description", s.shortDesc)
-                putString("full_description", s.shortDesc)
-            }
-            val md = MediaMetadata.Builder()
-                .setTitle(s.episodeTitle)
-                .setSubtitle(sub)
-                .setArtist(s.podcastName)
-                .setDescription(s.shortDesc)
-                .setExtras(ex)
-                .setIsBrowsable(false)
-                .setIsPlayable(true)
+            val ex = Bundle().apply { putString("short_description", s.shortDesc); putString("full_description", s.shortDesc) }
+            val md = MediaMetadata.Builder().setTitle(s.episodeTitle).setSubtitle(sub).setArtist(s.podcastName)
+                .setDescription(s.shortDesc).setExtras(ex).setIsBrowsable(false).setIsPlayable(true)
                 .setArtworkData(CarArtGenerator.getBrandCoverBytes(s.podcastName, true), MediaMetadata.PICTURE_TYPE_FRONT_COVER)
-                .apply {
-                    if (s.artworkUrl.startsWith("http", ignoreCase = true)) setArtworkUri(Uri.parse(s.artworkUrl))
-                }
-                .build()
+                .apply { if (s.artworkUrl.startsWith("http", true)) setArtworkUri(Uri.parse(s.artworkUrl)) }.build()
             return MediaItem.Builder().setMediaId(id).setMediaMetadata(md).build()
         }
     }
 }
 
 // ============================================================================
-// VOICE GUARD SERVICE — TŁO BEZ ZRYWANIA A2DP ZE SŁUCHAWEK BLUETOOTH
+// VOICE GUARD SERVICE — TŁO BEZ ZRYWANIA BLUETOOTH A2DP
 // ============================================================================
 
 class VoiceGuardService : Service() {
@@ -2366,7 +2006,7 @@ class VoiceGuardService : Service() {
 }
 
 // ============================================================================
-// FUNKCJE POMOCNICZE (BEZ KONFLIKTÓW SYGNATUR JVM)
+// FUNKCJE POMOCNICZE
 // ============================================================================
 
 internal fun isCarUiMode(ctx: Context): Boolean {
