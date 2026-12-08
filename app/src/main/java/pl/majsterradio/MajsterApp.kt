@@ -35,7 +35,6 @@ import android.util.LruCache
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.KeyEvent
-import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.view.Window
@@ -122,7 +121,6 @@ class MainActivity : Activity() {
     private var currentPlayingMediaId: String = ""
     private var isPlayerPlaying: Boolean = false
 
-    // Widoki UI
     private lateinit var rootFrame: FrameLayout
     private lateinit var mainColumn: LinearLayout
     private lateinit var crtBackdrop: CrtNoirBackdropView
@@ -332,7 +330,6 @@ class MainActivity : Activity() {
             gravity = Gravity.CENTER_VERTICAL
         }
 
-        // Lewa kolumna: K-2049 // SPINNER AUDIO bez łamania pionowego liter
         val leftCol = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
         }
@@ -391,7 +388,6 @@ class MainActivity : Activity() {
 
         row.addView(leftCol, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
 
-        // Przycisk wyciszenia Joi
         muteSpeakerBtn = TextView(this).apply {
             text = "🔊"
             gravity = Gravity.CENTER
@@ -405,7 +401,6 @@ class MainActivity : Activity() {
             marginEnd = dp(6)
         })
 
-        // Kompaktowy przełącznik TRYB BUDOWA / JOI TŁO
         val noirBox = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -456,7 +451,6 @@ class MainActivity : Activity() {
             setPadding(dp(10), dp(7), dp(10), dp(8))
         }
 
-        // Górny mikro-wiersz nagłówka oscyloskopu
         val topBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -500,7 +494,6 @@ class MainActivity : Activity() {
             orientation = LinearLayout.VERTICAL
         }
 
-        // Zdecydowanie mniejszy, panoramiczny oscyloskop CRT (34dp zamiast ~115dp)
         scopeView = CompactVoightKampffView(this)
         scopeBodyContainer.addView(
             scopeView,
@@ -581,7 +574,6 @@ class MainActivity : Activity() {
             orientation = LinearLayout.VERTICAL
         }
 
-        // Wiersz tytułu sekcji + licznika pozycji + odświeżania
         val titleRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -619,7 +611,6 @@ class MainActivity : Activity() {
         titleRow.addView(refreshBtn)
         wrap.addView(titleRow)
 
-        // Poziomy pasek kategorii CRT (Ulubione / Ostatnio / Top 100 / Gatunki)
         chipScroll = HorizontalScrollView(this).apply {
             isHorizontalScrollBarEnabled = false
         }
@@ -630,7 +621,6 @@ class MainActivity : Activity() {
         chipScroll.addView(chipRowLayout)
         wrap.addView(chipScroll)
 
-        // Pasek szybkiego filtrowania i wyszukiwania online
         val searchBox = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -690,7 +680,6 @@ class MainActivity : Activity() {
         searchBox.addView(catalogClearBtn)
         wrap.addView(searchBox)
 
-        // Pasek powrotu z otwartego kanału podcastowego / podfolderu
         backBanner = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -810,7 +799,6 @@ class MainActivity : Activity() {
             setPadding(dp(10), dp(7), dp(10), dp(8))
         }
 
-        // Wiersz aktualnie granego radia / odcinka z miniaturą HD i przyciskami -15s / +30s / ★
         val nowRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -897,7 +885,6 @@ class MainActivity : Activity() {
         nowRow.addView(favNowBtn)
         deck.addView(nowRow)
 
-        // Dolny rząd PLAY + suwak GAIN + procent głośności
         val ctrlRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -1121,7 +1108,6 @@ class MainActivity : Activity() {
                 radioCategoryChips.add(CategoryChip(allId, "WSZYSTKIE STACJE"))
             }
             if (selectedRadioChipId.isEmpty()) {
-                // Domyślnie otwórz bogaty katalog Top PL lub Ulubione
                 selectedRadioChipId = radioCategoryChips.firstOrNull {
                     it.label.contains("TOP", ignoreCase = true)
                 }?.id ?: radioCategoryChips.firstOrNull()?.id.orEmpty()
@@ -1367,7 +1353,6 @@ class MainActivity : Activity() {
                 allLoadedItems.clear()
                 allLoadedItems.addAll(items)
                 setLoading(false)
-                // Jeśli elementy są odcinkami podcastu (playable wewnątrz kanału podcastu), pokaż pełną listę odcinków
                 val mostlyEpisodes = activeSection == PrimarySection.PODCASTS &&
                     items.any { it.mediaMetadata.isPlayable == true }
                 applyLocalFilterAndDisplay(forceListMode = mostlyEpisodes)
@@ -1400,13 +1385,11 @@ class MainActivity : Activity() {
             return
         }
 
-        // Natychmiastowe filtrowanie lokalne załadowanej listy
         applyLocalFilterAndDisplay(
             forceListMode = (activeSection == PrimarySection.GLOBAL_SEARCH) ||
                 (openedSubFolderId != null && activeSection == PrimarySection.PODCASTS)
         )
 
-        // Jeśli mało dopasowań lokalnych lub tryb SZUKAJ HD -> dociągnij wyniki online z PlaybackService
         if (query.length >= 2 && (activeSection == PrimarySection.GLOBAL_SEARCH || visibleItems.size < 4)) {
             val r = Runnable { executeLiveCatalogSearch(query) }
             searchDebounceRunnable = r
@@ -1605,7 +1588,8 @@ class MainActivity : Activity() {
 
     private fun triggerJoiMicSession() {
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
-            requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), 2049)
+            val perms = listOf(Manifest.permission.RECORD_AUDIO).toTypedArray()
+            requestPermissions(perms, 2049)
             joiMessageText.text = "Przyznaj dostęp do mikrofonu i kliknij 🎙️ MÓW ponownie."
             return
         }
@@ -1694,7 +1678,8 @@ class MainActivity : Activity() {
         try {
             if (enable) {
                 if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
-                    requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), 2050)
+                    val perms = listOf(Manifest.permission.RECORD_AUDIO).toTypedArray()
+                    requestPermissions(perms, 2050)
                     noirSwitch.isChecked = false
                     return
                 }
@@ -1746,7 +1731,7 @@ class MainActivity : Activity() {
 
     private inner class HdCatalogGridAdapter : BaseAdapter() {
         override fun getCount(): Int = visibleItems.size
-        override fun getItem(position: Int): Any = visibleItems[position]
+        override fun getItem(position: Int): Any = visibleItems.get(position)
         override fun getItemId(position: Int): Long = position.toLong()
 
         override fun getView(position: Int, convertView: View?, parent: ViewGroup?): View {
@@ -1844,7 +1829,7 @@ class MainActivity : Activity() {
 
     private inner class HdEpisodeListAdapter : BaseAdapter() {
         override fun getCount(): Int = visibleItems.size
-        override fun getItem(position: Int): Any = visibleItems[position]
+        override fun getItem(position: Int): Any = visibleItems.get(position)
         override fun getItemId(position: Int): Long = position.toLong()
 
         override fun getView(position: Int, convertView: View?, parent: ViewGroup?): View {
@@ -1980,7 +1965,7 @@ class MainActivity : Activity() {
 }
 
 // =============================================================================
-// BEZPIECZNY MOST DO JOIASSISTANT (WYWOŁANIA BEZ RYZYKA BŁĘDÓW SYGNATURY)
+// BEZPIECZNY MOST DO JOIASSISTANT (BEZ INDEKSÓW W NAWIASACH KWADRATOWYCH)
 // =============================================================================
 
 private object JoiReflectiveBridge {
@@ -1997,8 +1982,10 @@ private object JoiReflectiveBridge {
         )
         for (name in candidateNames) {
             for (m in cls.methods) {
-                if (m.name == name && m.parameterTypes.size == 1 &&
-                    Context::class.java.isAssignableFrom(m.parameterTypes[0])
+                val params = m.parameterTypes
+                val firstParam = params.getOrNull(0)
+                if (m.name == name && params.size == 1 &&
+                    firstParam != null && Context::class.java.isAssignableFrom(firstParam)
                 ) {
                     return runCatching {
                         m.invoke(instance, context)
@@ -2024,9 +2011,11 @@ private object JoiReflectiveBridge {
         for (name in candidateNames) {
             for (m in cls.methods) {
                 val p = m.parameterTypes
+                val firstParam = p.getOrNull(0)
+                val secondParam = p.getOrNull(1)
                 if (m.name == name && p.size == 2 &&
-                    Context::class.java.isAssignableFrom(p[0]) &&
-                    p == String::class.java
+                    firstParam != null && Context::class.java.isAssignableFrom(firstParam) &&
+                    secondParam == String::class.java
                 ) {
                     return runCatching {
                         m.invoke(instance, context, command)
@@ -2042,9 +2031,10 @@ private object JoiReflectiveBridge {
         val cls = JoiAssistant::class.java
         val instance = runCatching { cls.getField("INSTANCE").get(null) }.getOrNull() ?: return
         for (m in cls.methods) {
+            val firstParam = m.parameterTypes.getOrNull(0)
             if ((m.name == "setMuted" || m.name == "setSilent") &&
                 m.parameterTypes.size == 1 &&
-                m.parameterTypes[0] == Boolean::class.javaPrimitiveType
+                firstParam == Boolean::class.javaPrimitiveType
             ) {
                 runCatching { m.invoke(instance, muted) }
                 return
@@ -2094,7 +2084,6 @@ private object HdArtworkEngine {
             return
         }
 
-        // Jeżeli to znana polska marka radiowa, od razu wyrenderuj ostry jak brzytwa wektor HD
         val hasKnownBrand = !isPodcast && HdBrandBadgeRenderer.isKnownPolishBrand(title)
         val initialBadge = HdBrandBadgeRenderer.renderBadge(title, subtitle, renderSize)
         imageView.setImageBitmap(initialBadge)
@@ -2114,7 +2103,6 @@ private object HdArtworkEngine {
                     val resolvedUrl = httpUrl ?: lookupHdArtworkUrlOnline(title, isPodcast)
                     if (!resolvedUrl.isNullOrBlank()) {
                         val downloaded = downloadBitmap(resolvedUrl)
-                        // Odrzucaj rozmyte mikro-ikonki (< 96px), zostawiając czysty wektor HD
                         if (downloaded != null && downloaded.width >= 96 && downloaded.height >= 96) {
                             rawBmp = roundSquareHdBitmap(downloaded, renderSize)
                             saveToDisk(cacheKey, rawBmp)
@@ -2140,7 +2128,6 @@ private object HdArtworkEngine {
     private fun extractUpgradedHttpUrl(uri: Uri?): String? {
         val raw = uri?.toString()?.trim() ?: return null
         if (!raw.startsWith("http://", true) && !raw.startsWith("https://", true)) return null
-        // Podnieś rozdzielczość okładek Apple Podcasts z 100x100/200x200 do pełnego 600x600 HD
         return raw
             .replace("100x100bb", "600x600bb")
             .replace("200x200bb", "600x600bb")
@@ -2151,14 +2138,14 @@ private object HdArtworkEngine {
         val cleanTitle = title.trim()
         if (cleanTitle.length < 2) return null
         val lookupKey = "${if (isPodcast) "P" else "R"}:${cleanTitle.lowercase(Locale.ROOT)}"
-        discoveredUrlCache[lookupKey]?.let { return it.ifEmpty { null } }
+        discoveredUrlCache.get(lookupKey)?.let { return it.ifEmpty { null } }
 
         val found: String? = if (isPodcast) {
             queryItunesHdCover(cleanTitle)
         } else {
             queryRadioBrowserFavicon(cleanTitle)
         }
-        discoveredUrlCache[lookupKey] = found.orEmpty()
+        discoveredUrlCache.put(lookupKey, found.orEmpty())
         return found
     }
 
@@ -2288,6 +2275,20 @@ private object HdArtworkEngine {
 
 private object HdBrandBadgeRenderer {
 
+    private data class StudioPalette(
+        val topColor: Int,
+        val bottomColor: Int,
+        val accentColor: Int
+    )
+
+    private val studioPalettes = listOf(
+        StudioPalette(Color.parseColor("#0F2942"), Color.parseColor("#081726"), Color.parseColor("#38BDF8")),
+        StudioPalette(Color.parseColor("#2E1538"), Color.parseColor("#160A1C"), Color.parseColor("#E879F9")),
+        StudioPalette(Color.parseColor("#331E0C"), Color.parseColor("#1A0F06"), Color.parseColor("#FF981A")),
+        StudioPalette(Color.parseColor("#0D2E2A"), Color.parseColor("#071A17"), Color.parseColor("#2DD4BF")),
+        StudioPalette(Color.parseColor("#331219"), Color.parseColor("#1A090D"), Color.parseColor("#FB7185"))
+    )
+
     fun isKnownPolishBrand(name: String): Boolean {
         val n = name.lowercase(Locale.forLanguageTag("pl-PL"))
         return n.contains("radio zet") || n == "zet" ||
@@ -2335,7 +2336,6 @@ private object HdBrandBadgeRenderer {
         }
 
         when {
-            // RADIO ZET — dokładnie jak na przesłanym wzorcu (czerwony kafel, małe "radio" nad ukośnym "ZET")
             n.contains("zet") && !n.contains("chilli") -> {
                 bgPaint.shader = LinearGradient(0f, 0f, 0f, f, Color.parseColor("#EF121F"), Color.parseColor("#C80815"), Shader.TileMode.CLAMP)
                 c.drawRoundRect(rect, r, r, bgPaint)
@@ -2349,7 +2349,6 @@ private object HdBrandBadgeRenderer {
                 c.drawText("ZET", f * 0.49f, f * 0.73f, txtPaint)
             }
 
-            // RADIO ESKA — jasne tło, pionowe RADIO i niebieskie eska z pomarańczowym akcentem
             n.contains("eska") -> {
                 val isRock = n.contains("rock")
                 bgPaint.color = if (isRock) Color.parseColor("#181A1F") else Color.parseColor("#F4F7FA")
@@ -2378,7 +2377,6 @@ private object HdBrandBadgeRenderer {
                 }
             }
 
-            // VOX FM
             n.contains("vox") -> {
                 bgPaint.shader = LinearGradient(0f, 0f, f, f, Color.parseColor("#0B78FF"), Color.parseColor("#0043B8"), Shader.TileMode.CLAMP)
                 c.drawRoundRect(rect, r, r, bgPaint)
@@ -2393,7 +2391,6 @@ private object HdBrandBadgeRenderer {
                 c.drawText("DANCE", f * 0.5f, f * 0.82f, txtPaint)
             }
 
-            // MELORADIO
             n.contains("melo") -> {
                 bgPaint.color = Color.parseColor("#C8F904")
                 c.drawRoundRect(rect, r, r, bgPaint)
@@ -2405,7 +2402,6 @@ private object HdBrandBadgeRenderer {
                 c.drawRoundRect(RectF(f * 0.22f, f * 0.66f, f * 0.78f, f * 0.71f), f * 0.02f, f * 0.02f, line)
             }
 
-            // ZŁOTE PRZEBOJE
             n.contains("złote") || n.contains("zlote") -> {
                 bgPaint.shader = LinearGradient(0f, 0f, f, f, Color.parseColor("#7E12D4"), Color.parseColor("#510894"), Shader.TileMode.CLAMP)
                 c.drawRoundRect(rect, r, r, bgPaint)
@@ -2420,7 +2416,6 @@ private object HdBrandBadgeRenderer {
                 c.drawText("▶▶", f * 0.5f, f * 0.85f, txtPaint)
             }
 
-            // RADIO PLUS
             n.contains("plus") -> {
                 bgPaint.color = Color.parseColor("#F5ECE6")
                 c.drawRoundRect(rect, r, r, bgPaint)
@@ -2433,7 +2428,6 @@ private object HdBrandBadgeRenderer {
                 c.drawText("RADIO", f * 0.5f, f * 0.76f, txtPaint)
             }
 
-            // RADIO 357
             n.contains("357") -> {
                 bgPaint.color = Color.parseColor("#FF6B00")
                 c.drawRoundRect(rect, r, r, bgPaint)
@@ -2443,7 +2437,6 @@ private object HdBrandBadgeRenderer {
                 c.drawText("357", f * 0.5f, f * 0.62f, txtPaint)
             }
 
-            // RADIO NOWY ŚWIAT
             n.contains("nowy świat") || n.contains("nowy swiat") || n == "rnś" -> {
                 bgPaint.color = Color.parseColor("#111827")
                 c.drawRoundRect(rect, r, r, bgPaint)
@@ -2455,7 +2448,6 @@ private object HdBrandBadgeRenderer {
                 c.drawText("RNŚ", f * 0.5f, f * 0.58f, txtPaint)
             }
 
-            // RMF FM / MAXX / CLASSIC
             n.contains("rmf") -> {
                 bgPaint.color = Color.parseColor("#FFD100")
                 c.drawRoundRect(rect, r, r, bgPaint)
@@ -2474,7 +2466,6 @@ private object HdBrandBadgeRenderer {
                 c.drawText(subTag, f * 0.5f, f * 0.78f, txtPaint)
             }
 
-            // TOK FM
             n.contains("tok") -> {
                 bgPaint.color = Color.parseColor("#06374A")
                 c.drawRoundRect(rect, r, r, bgPaint)
@@ -2487,7 +2478,6 @@ private object HdBrandBadgeRenderer {
                 c.drawText("FM", f * 0.5f, f * 0.78f, txtPaint)
             }
 
-            // ANTYRADIO
             n.contains("antyradio") -> {
                 bgPaint.color = Color.parseColor("#141416")
                 c.drawRoundRect(rect, r, r, bgPaint)
@@ -2500,23 +2490,23 @@ private object HdBrandBadgeRenderer {
                 c.drawText("RADIO", f * 0.5f, f * 0.72f, txtPaint)
             }
 
-            // UNIWERSALNA KARTA STUDYJNA HD (DLA POZOSTAŁYCH STACJI I PODCASTÓW ZANIM POBIERZE SIĘ OKŁADKA 600x600)
             else -> {
-                val palettes = listOf(
-                    intArrayOf(Color.parseColor("#0F2942"), Color.parseColor("#081726"), Color.parseColor("#38BDF8")),
-                    intArrayOf(Color.parseColor("#2E1538"), Color.parseColor("#160A1C"), Color.parseColor("#E879F9")),
-                    intArrayOf(Color.parseColor("#331E0C"), Color.parseColor("#1A0F06"), Color.parseColor("#FF981A")),
-                    intArrayOf(Color.parseColor("#0D2E2A"), Color.parseColor("#071A17"), Color.parseColor("#2DD4BF")),
-                    intArrayOf(Color.parseColor("#331219"), Color.parseColor("#1A090D"), Color.parseColor("#FB7185"))
+                val pal = studioPalettes.get(abs(title.hashCode()) % studioPalettes.size)
+                bgPaint.shader = LinearGradient(
+                    0f,
+                    0f,
+                    f,
+                    f,
+                    pal.topColor,
+                    pal.bottomColor,
+                    Shader.TileMode.CLAMP
                 )
-                val pal = palettes[abs(title.hashCode()) % palettes.size]
-                bgPaint.shader = LinearGradient(0f, 0f, f, f, pal[0], pal, Shader.TileMode.CLAMP)
                 c.drawRoundRect(rect, r, r, bgPaint)
 
                 val stroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
                     style = Paint.Style.STROKE
                     strokeWidth = f * 0.03f
-                    color = pal
+                    color = pal.accentColor
                     alpha = 150
                 }
                 c.drawRoundRect(
@@ -2527,8 +2517,11 @@ private object HdBrandBadgeRenderer {
                 )
 
                 val words = title.trim().split(Regex("\\s+")).filter { it.isNotEmpty() }
+                val firstWord = words.getOrNull(0).orEmpty()
+                val secondWord = words.getOrNull(1).orEmpty()
                 val monogram = when {
-                    words.size >= 2 -> "${words[0].first()}${words.first()}".uppercase(Locale.forLanguageTag("pl-PL"))
+                    firstWord.isNotEmpty() && secondWord.isNotEmpty() ->
+                        "${firstWord.first()}${secondWord.first()}".uppercase(Locale.forLanguageTag("pl-PL"))
                     title.length >= 3 -> title.take(3).uppercase(Locale.forLanguageTag("pl-PL"))
                     else -> title.uppercase(Locale.forLanguageTag("pl-PL"))
                 }
@@ -2539,7 +2532,7 @@ private object HdBrandBadgeRenderer {
                 c.drawText(monogram, f * 0.5f, f * 0.58f, txtPaint)
 
                 val shortSub = subtitle.take(8).uppercase(Locale.forLanguageTag("pl-PL"))
-                txtPaint.color = pal
+                txtPaint.color = pal.accentColor
                 txtPaint.typeface = Typeface.MONOSPACE
                 txtPaint.textSize = f * 0.12f
                 c.drawText(shortSub, f * 0.5f, f * 0.81f, txtPaint)
@@ -2633,7 +2626,6 @@ private class CompactVoightKampffView(context: Context) : View(context) {
         boxRect.set(1f, 1f, w - 1f, h - 1f)
         canvas.drawRoundRect(boxRect, rad, rad, bgPaint)
 
-        // Siatka oscyloskopu CRT
         val cols = 10
         for (i in 1 until cols) {
             val x = (w / cols) * i
@@ -2692,9 +2684,9 @@ private class CrtNoirBackdropView(context: Context) : View(context) {
     private val rainRunnable = object : Runnable {
         override fun run() {
             if (!animating) return
-            for (i in dropsY.indices) {
-                dropsY[i] += 0.018f
-                if (dropsY[i] > 1.08f) dropsY[i] = -0.08f
+            for (i in 0 until dropsY.size) {
+                val nextY = dropsY.get(i) + 0.018f
+                dropsY.set(i, if (nextY > 1.08f) -0.08f else nextY)
             }
             invalidate()
             postDelayed(this, 65L)
@@ -2743,14 +2735,12 @@ private class CrtNoirBackdropView(context: Context) : View(context) {
 
         canvas.drawRect(0f, 0f, w, h, bgPaint)
 
-        // Subtelne smugi deszczu w tle
-        for (i in dropsX.indices) {
-            val x = dropsX[i] * w
-            val y = dropsY[i] * h
+        for (i in 0 until dropsX.size) {
+            val x = dropsX.get(i) * w
+            val y = dropsY.get(i) * h
             canvas.drawLine(x, y, x - 8f, y + 36f, rainPaint)
         }
 
-        // Poziome linie skanowania monitora CRT
         var sy = 0f
         while (sy < h) {
             canvas.drawLine(0f, sy, w, sy, scanlinePaint)
