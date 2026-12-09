@@ -1867,6 +1867,13 @@ object RadioCommander {
         notifyUiState()
         return getCurrentStreamQualityLabel()
     }
+    fun getAvailableQualitiesForCurrentRadio(): List<StreamVariant> = getAvailableStreamVariants()
+
+    fun getActiveStreamQualityLabel(): String = getCurrentStreamShortBadge()
+
+    fun selectStreamQuality(index: Int): String = selectStreamQualityIndex(index)
+
+    fun selectStreamVariant(index: Int): String = selectStreamQualityIndex(index)
 
     fun cycleStreamQuality(): String {
         if (currentPodcastPreset != null) return "Podcast"
