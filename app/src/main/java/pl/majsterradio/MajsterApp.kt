@@ -59,7 +59,10 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import org.json.JSONArray
+import org.json.JSONObject
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.PI
 import kotlin.math.sin
 
@@ -197,6 +200,7 @@ class MainActivity : Activity() {
     private lateinit var fullDescBodyTv: TextView
 
     private val fallbackBitmapMemCache = object : LruCache<String, Bitmap>(96) {}
+    private val localEpisodesRamCache = ConcurrentHashMap<String, List<EpisodeItem>>()
     private var backInvokedCallbackObj: Any? = null
     private var backCallbackRegistered: Boolean = false
 
@@ -1235,7 +1239,7 @@ class MainActivity : Activity() {
                 if (catPreset != null) GridTileEntry.PresetRadio(catPreset)
                 else GridTileEntry.OnlineRadio(item.name, item.subtitle, item.streamUrl, item.artworkUrl)
             }
-            OnlineArtworkCache.prefetchUrlsInBackground(applicationContext, favs.map { it.artworkUrl }, 256)
+            OnlineArtworkCache.prefetchUrlsInBackground(applicationContext, favs.map { it.artworkUrl })
             submitGridTileEntries(entries, emptyMessage = "Brak ulubionych stacji. Kliknij ★ przy odtwarzanej stacji.", resetScroll = resetScroll)
             return
         }
@@ -1247,7 +1251,7 @@ class MainActivity : Activity() {
                 if (catPreset != null) GridTileEntry.PresetRadio(catPreset)
                 else GridTileEntry.OnlineRadio(item.name, item.subtitle, item.streamUrl, item.artworkUrl)
             }
-            OnlineArtworkCache.prefetchUrlsInBackground(applicationContext, recents.map { it.artworkUrl }, 256)
+            OnlineArtworkCache.prefetchUrlsInBackground(applicationContext, recents.map { it.artworkUrl })
             submitGridTileEntries(entries, emptyMessage = "Brak ostatnio słuchanych stacji.", resetScroll = resetScroll)
             return
         }
@@ -1265,7 +1269,7 @@ class MainActivity : Activity() {
                     GridTileEntry.OnlineRadio(hit.name, hit.subtitle, hit.streamUrl, hit.artworkUrl, hit.variants)
                 }
             }
-            OnlineArtworkCache.prefetchUrlsInBackground(applicationContext, stations.map { it.artworkUrl }, 256)
+            OnlineArtworkCache.prefetchUrlsInBackground(applicationContext, stations.map { it.artworkUrl })
             submitGridTileEntries(entries, emptyMessage = "Nie udało się pobrać stacji w tej kategorii.", resetScroll = resetScroll)
         }
     }
@@ -1274,7 +1278,7 @@ class MainActivity : Activity() {
         val chipId = selectedPodcastChipId
         if (chipId == "fav") {
             val favs = FavoritesAndRecentsStore.getFavoritePodcastsList(this)
-            OnlineArtworkCache.prefetchUrlsInBackground(applicationContext, favs.map { it.artworkUrl }, 300)
+            OnlineArtworkCache.prefetchUrlsInBackground(applicationContext, favs.map { it.artworkUrl })
             val entries = favs.map { GridTileEntry.PodcastChannel(it) }
             submitGridTileEntries(entries, emptyMessage = "Brak ulubionych podcastów. Kliknij ★ na kanale lub odtwarzaczu.", resetScroll = resetScroll)
             return
@@ -1288,7 +1292,7 @@ class MainActivity : Activity() {
                     resetScroll = resetScroll
                 )
             } else {
-                OnlineArtworkCache.prefetchUrlsInBackground(applicationContext, savedList.map { it.artworkUrl }, 300)
+                OnlineArtworkCache.prefetchUrlsInBackground(applicationContext, savedList.map { it.artworkUrl })
                 val rows = savedList.map { UiRow.SavedEpisodeCard(it) }
                 rowsAdapter.submitRows(rows, resetScroll = resetScroll)
             }
@@ -1299,7 +1303,7 @@ class MainActivity : Activity() {
 
         contentLoadJob = uiScope.launch {
             val channels = OnlineCatalogRepository.getPodcastsForCategory(applicationContext, chipId)
-            OnlineArtworkCache.prefetchUrlsInBackground(applicationContext, channels.map { it.artworkUrl }, 300)
+            OnlineArtworkCache.prefetchUrlsInBackground(applicationContext, channels.map { it.artworkUrl })
             val entries = channels.map { GridTileEntry.PodcastChannel(it) }
             submitGridTileEntries(entries, emptyMessage = "Brak podcastów w tej kategorii.", resetScroll = resetScroll)
         }
@@ -1316,6 +1320,70 @@ class MainActivity : Activity() {
         loadPodcastChannelEpisodes(preset, resetScroll = true)
     }
 
+    private fun getInstantCachedEpisodesLocal(preset: PodcastPreset): List<EpisodeItem> {
+        val key = normalizePl(preset.name)
+        if (key.isBlank()) return emptyList()
+        localEpisodesRamCache.get(key)?.takeIf { it.isNotEmpty() }?.let { return it }
+
+        return try {
+            val raw = getSharedPreferences("k2049_rss_episodes_cache_v2", Context.MODE_PRIVATE).getString("eps_$key", null)
+                ?: getSharedPreferences("majster_ep_ui_cache_v1", Context.MODE_PRIVATE).getString("eps_$key", null)
+                ?: return emptyList()
+            val arr = JSONArray(raw)
+            val out = ArrayList<EpisodeItem>(arr.length())
+            for (i in 0 until arr.length()) {
+                val o = arr.getJSONObject(i)
+                val u = o.optString("u")
+                if (u.startsWith("http")) {
+                    out.add(
+                        EpisodeItem(
+                            title = o.optString("t", "Odcinek #${i + 1}"),
+                            audioUrl = u,
+                            pubDate = o.optString("p", ""),
+                            durationLabel = o.optString("dl", ""),
+                            description = o.optString("desc", ""),
+                            durationMs = o.optLong("dm", 0L),
+                            artworkUrl = o.optString("art", "")
+                        )
+                    )
+                }
+            }
+            if (out.isNotEmpty()) {
+                localEpisodesRamCache.put(key, out)
+            }
+            out
+        } catch (_: Throwable) {
+            emptyList()
+        }
+    }
+
+    private fun saveInstantCachedEpisodesLocal(preset: PodcastPreset, list: List<EpisodeItem>) {
+        val key = normalizePl(preset.name)
+        if (key.isBlank() || list.isEmpty()) return
+        localEpisodesRamCache.put(key, list)
+        runCatching {
+            val arr = JSONArray()
+            list.take(50).forEach { ep: EpisodeItem ->
+                arr.put(
+                    JSONObject().apply {
+                        put("t", ep.title)
+                        put("u", ep.audioUrl)
+                        put("p", ep.pubDate)
+                        put("dl", ep.durationLabel)
+                        put("desc", ep.description.take(1800))
+                        put("dm", ep.durationMs)
+                        put("art", ep.artworkUrl)
+                    }
+                )
+            }
+            getSharedPreferences("majster_ep_ui_cache_v1", Context.MODE_PRIVATE)
+                .edit()
+                .putString("eps_$key", arr.toString())
+                .putLong("ts_$key", System.currentTimeMillis())
+                .apply()
+        }
+    }
+
     private fun loadPodcastChannelEpisodes(preset: PodcastPreset, resetScroll: Boolean) {
         val banner = UiRow.SectionBanner(
             title = preset.name,
@@ -1325,18 +1393,17 @@ class MainActivity : Activity() {
         )
 
         // 1. Błyskawiczny odczyt z pamięci telefonu / RAM (0 ms!)
-        val cachedEps = RadioCommander.getInstantCachedEpisodes(preset)
+        val cachedEps: List<EpisodeItem> = getInstantCachedEpisodesLocal(preset)
         if (cachedEps.isNotEmpty()) {
             val instantRows = ArrayList<UiRow>(cachedEps.size + 1)
             instantRows.add(banner)
-            cachedEps.forEachIndexed { idx, ep ->
+            cachedEps.forEachIndexed { idx: Int, ep: EpisodeItem ->
                 instantRows.add(UiRow.EpisodeCard(preset, ep, idx))
             }
             rowsAdapter.submitRows(instantRows, resetScroll = resetScroll)
             OnlineArtworkCache.prefetchUrlsInBackground(
                 applicationContext,
-                listOf(preset.artworkUrl) + cachedEps.take(35).map { it.artworkUrl },
-                300
+                listOf(preset.artworkUrl) + cachedEps.take(35).map { it.artworkUrl }
             )
         } else {
             rowsAdapter.submitRows(
@@ -1353,10 +1420,10 @@ class MainActivity : Activity() {
             if (openedPodcastChannel?.name != preset.name) return@launch
 
             if (freshEps.isNotEmpty()) {
+                saveInstantCachedEpisodesLocal(preset, freshEps)
                 OnlineArtworkCache.prefetchUrlsInBackground(
                     applicationContext,
-                    listOf(preset.artworkUrl) + freshEps.take(40).map { it.artworkUrl },
-                    300
+                    listOf(preset.artworkUrl) + freshEps.take(40).map { it.artworkUrl }
                 )
                 if (cachedEps.isEmpty() || freshEps.first().audioUrl != cachedEps.first().audioUrl || freshEps.size != cachedEps.size) {
                     val updatedRows = ArrayList<UiRow>(freshEps.size + 1)
@@ -1368,7 +1435,7 @@ class MainActivity : Activity() {
                             podcastForFavToggle = preset
                         )
                     )
-                    freshEps.forEachIndexed { idx, ep ->
+                    freshEps.forEachIndexed { idx: Int, ep: EpisodeItem ->
                         updatedRows.add(UiRow.EpisodeCard(preset, ep, idx))
                     }
                     rowsAdapter.submitRows(updatedRows, resetScroll = cachedEps.isEmpty())
@@ -1441,8 +1508,7 @@ class MainActivity : Activity() {
 
             OnlineArtworkCache.prefetchUrlsInBackground(
                 applicationContext,
-                onlineRadios.map { it.artworkUrl } + onlinePods.map { it.artworkUrl },
-                280
+                onlineRadios.map { it.artworkUrl } + onlinePods.map { it.artworkUrl }
             )
 
             val outRows = mutableListOf<UiRow>()
@@ -1983,11 +2049,10 @@ class MainActivity : Activity() {
     private fun playOnlineStationDirectly(entry: GridTileEntry.OnlineRadio) {
         uiScope.launch {
             val item = RadioCommander.prepareOnlineRadioStateForAuto(
-                name = entry.name,
-                subtitle = entry.subtitle,
-                streamUrl = entry.streamUrl,
-                artworkUrl = entry.artworkUrl,
-                variants = entry.variants
+                entry.name,
+                entry.subtitle,
+                entry.streamUrl,
+                entry.artworkUrl
             )
             val exo = RadioCommander.ensurePlayer(applicationContext)
             exo.setMediaItem(item)
