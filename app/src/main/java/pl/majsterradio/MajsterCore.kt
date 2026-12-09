@@ -87,9 +87,14 @@ import java.net.URLDecoder
 import java.net.URLEncoder
 import java.security.MessageDigest
 import java.text.Normalizer
+import java.text.SimpleDateFormat
+import java.util.Calendar
+import java.util.Date
 import java.util.Locale
+import java.util.TimeZone
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
+import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.roundToInt
 import kotlin.math.sin
@@ -140,6 +145,13 @@ private fun cleanHtmlDesc(raw: String?): String {
         .trim()
 }
 
+data class StreamVariant(
+    val label: String,
+    val url: String,
+    val bitrateKbps: Int = 128,
+    val codec: String = "MP3"
+)
+
 data class RadioPreset(
     val name: String,
     val code: String,
@@ -151,7 +163,8 @@ data class RadioPreset(
     val searchQuery: String = name,
     val directUrls: List<String> = emptyList(),
     val keywords: List<String> = listOf(normalizePl(name)),
-    val artworkUrl: String = ""
+    val artworkUrl: String = "",
+    val qualityVariants: List<StreamVariant> = emptyList()
 ) {
     val title: String get() = name
     val streamUrl: String get() = directUrls.firstOrNull().orEmpty()
@@ -170,7 +183,8 @@ data class PodcastPreset(
     val itunesQuery: String = name,
     val keywords: List<String> = listOf(normalizePl(name)),
     val artworkUrl: String = "",
-    val itunesId: String = ""
+    val itunesId: String = "",
+    val categoryId: String = ""
 ) {
     val title: String get() = name
     val feedUrl: String get() = rssUrls.firstOrNull().orEmpty()
@@ -213,85 +227,359 @@ data class OnlineRadioHit(
     val name: String,
     val streamUrl: String,
     val subtitle: String,
-    val artworkUrl: String = ""
+    val artworkUrl: String = "",
+    val variants: List<StreamVariant> = emptyList()
 )
 
 data class CatalogCategorySpec(
     val id: String,
     val title: String,
     val subtitle: String,
-    val queryOrTag: String
+    val queries: List<String>
 )
 
 object Catalog {
     val radios = listOf(
-        RadioPreset("Radio Eska", "eska", "ESKA", "#FF5E00", "#FFFFFF", "eska.pl, Warszawa, PL", "#FF8A00", "Radio Eska Warszawa",
-            listOf("https://ic1.smcdn.pl/2380-1.mp3", "https://ic2.smcdn.pl/2380-1.mp3", "https://radio.stream.smcdn.pl/icradio-p/2380-1.aac/playlist.m3u8"),
-            listOf("eska", "eske", "eski", "radio eska")),
-        RadioPreset("Radio ZET", "ZET", "ZET", "#E30613", "#FFFFFF", "radiozet.pl, Warszawa, PL", "#FF5252", "Radio ZET",
-            listOf("https://zt.cdn.eurozet.pl/zet-net.mp3", "https://n-15-12.dcs.redcdn.pl/sc/o2/Eurozet/live/audio.livx", "https://zet-net-01.cdn.eurozet.pl/zet-net.mp3"),
-            listOf("zet", "zetka", "zetke", "radio zet")),
-        RadioPreset("VOX FM", "VOX", "VOX", "#FF9800", "#FFFFFF", "voxfm.pl, W rytmie hitów", "#00DCEB", "VOX FM",
-            listOf("https://ic1.smcdn.pl/3990-1.mp3", "https://ic2.smcdn.pl/3990-1.mp3", "https://radio.stream.smcdn.pl/icradio-p/3990-1.aac/playlist.m3u8"),
-            listOf("vox", "woks", "voks", "vox fm")),
-        RadioPreset("Meloradio", "melo", "MELO", "#9C27B0", "#FFD54F", "meloradio.pl, Łagodne przeboje", "#AEEA00", "Meloradio",
-            listOf("https://ml.cdn.eurozet.pl/mel-net.mp3", "https://n-4-2.dcs.redcdn.pl/sc/o2/Eurozet/live/meloradio.livx"),
-            listOf("melo", "meloradio", "melo radio")),
-        RadioPreset("Złote Przeboje", "ZŁOTE", "ZLOTE", "#FFB300", "#1A1200", "zloteprzeboje.pl, Warszawa, PL", "#FFD54F", "Złote Przeboje",
+        RadioPreset(
+            "Radio Eska", "eska", "ESKA", "#FF5E00", "#FFFFFF", "eska.pl, Warszawa, PL", "#FF8A00", "Radio Eska Warszawa",
+            listOf("https://ic1.smcdn.pl/2380-1.mp3", "https://radio.stream.smcdn.pl/icradio-p/2380-1.aac/playlist.m3u8", "https://ic2.smcdn.pl/2380-1.mp3"),
+            listOf("eska", "eske", "eski", "radio eska"),
+            qualityVariants = listOf(
+                StreamVariant("128k MP3", "https://ic1.smcdn.pl/2380-1.mp3", 128, "MP3"),
+                StreamVariant("AAC+ EKO", "https://radio.stream.smcdn.pl/icradio-p/2380-1.aac/playlist.m3u8", 64, "AAC"),
+                StreamVariant("128k ZAPAS", "https://ic2.smcdn.pl/2380-1.mp3", 128, "MP3")
+            )
+        ),
+        RadioPreset(
+            "Radio ZET", "ZET", "ZET", "#E30613", "#FFFFFF", "radiozet.pl, Warszawa, PL", "#FF5252", "Radio ZET",
+            listOf("https://zt.cdn.eurozet.pl/zet-net.mp3", "https://zet-net-01.cdn.eurozet.pl/zet-net.mp3"),
+            listOf("zet", "zetka", "zetke", "radio zet"),
+            qualityVariants = listOf(
+                StreamVariant("128k MP3", "https://zt.cdn.eurozet.pl/zet-net.mp3", 128, "MP3"),
+                StreamVariant("128k CDN2", "https://zet-net-01.cdn.eurozet.pl/zet-net.mp3", 128, "MP3")
+            )
+        ),
+        RadioPreset(
+            "VOX FM", "VOX", "VOX", "#FF9800", "#FFFFFF", "voxfm.pl, W rytmie hitów", "#00DCEB", "VOX FM",
+            listOf("https://ic1.smcdn.pl/3990-1.mp3", "https://radio.stream.smcdn.pl/icradio-p/3990-1.aac/playlist.m3u8"),
+            listOf("vox", "woks", "voks", "vox fm"),
+            qualityVariants = listOf(
+                StreamVariant("128k MP3", "https://ic1.smcdn.pl/3990-1.mp3", 128, "MP3"),
+                StreamVariant("AAC+ EKO", "https://radio.stream.smcdn.pl/icradio-p/3990-1.aac/playlist.m3u8", 64, "AAC")
+            )
+        ),
+        RadioPreset(
+            "Meloradio", "melo", "MELO", "#9C27B0", "#FFD54F", "meloradio.pl, Łagodne przeboje", "#AEEA00", "Meloradio",
+            listOf("https://ml.cdn.eurozet.pl/mel-net.mp3"),
+            listOf("melo", "meloradio", "melo radio"),
+            qualityVariants = listOf(StreamVariant("128k MP3", "https://ml.cdn.eurozet.pl/mel-net.mp3", 128, "MP3"))
+        ),
+        RadioPreset(
+            "Złote Przeboje", "ZŁOTE", "ZLOTE", "#FFB300", "#1A1200", "zloteprzeboje.pl, Warszawa, PL", "#FFD54F", "Złote Przeboje",
             listOf("https://radiostream.pl/tuba9-1.mp3", "https://radiostream.pl/tuba8920-1.mp3"),
-            listOf("zlote", "zlote przeboje", "klasyki")),
-        RadioPreset("Radio 357", "357", "BOX", "#1D130B", "#FF8A00", "radio357.pl, Audycje autorskie", "#FF8A00", "Radio 357",
+            listOf("zlote", "zlote przeboje", "klasyki"),
+            qualityVariants = listOf(
+                StreamVariant("128k MP3", "https://radiostream.pl/tuba9-1.mp3", 128, "MP3"),
+                StreamVariant("96k EKO", "https://radiostream.pl/tuba8920-1.mp3", 96, "MP3")
+            )
+        ),
+        RadioPreset(
+            "Radio 357", "357", "BOX", "#1D130B", "#FF8A00", "radio357.pl, Audycje autorskie", "#FF8A00", "Radio 357",
             listOf("https://stream.rcs.revma.com/ye5kghkgcm0uv", "https://n17a-eu.rcs.revma.com/ye5kghkgcm0uv"),
-            listOf("357", "trzysta piecdziesiat", "radio 357")),
-        RadioPreset("Radio Nowy Świat", "RNŚ", "BOX", "#0B1D26", "#00DCEB", "nowyswiat.online, Warszawa, PL", "#00DCEB", "Radio Nowy Świat",
+            listOf("357", "trzysta piecdziesiat", "radio 357"),
+            qualityVariants = listOf(
+                StreamVariant("AAC+ HD", "https://stream.rcs.revma.com/ye5kghkgcm0uv", 128, "AAC"),
+                StreamVariant("AAC ZAPAS", "https://n17a-eu.rcs.revma.com/ye5kghkgcm0uv", 128, "AAC")
+            )
+        ),
+        RadioPreset(
+            "Radio Nowy Świat", "RNŚ", "BOX", "#0B1D26", "#00DCEB", "nowyswiat.online, Warszawa, PL", "#00DCEB", "Radio Nowy Świat",
             listOf("https://stream.rcs.revma.com/ypqt40u0x1zuv", "https://n07a-eu.rcs.revma.com/ypqt40u0x1zuv"),
-            listOf("nowy swiat", "rns", "radio nowy swiat")),
-        RadioPreset("TOK FM", "TOK", "BOX", "#0D3746", "#40C4FF", "tokfm.pl, Pierwsze Radio Informacyjne", "#00DCEB", "TOK FM",
-            listOf("https://radiostream.pl/tuba10-1.mp3"),
-            listOf("tok", "tok fm", "radio tok")),
-        RadioPreset("Plus Warszawa", "Plus+", "PLUS", "#FFD600", "#0B1B3D", "radioplus.pl, Warszawa 96,5 FM", "#FFD740", "Radio Plus Warszawa",
-            listOf("https://ic1.smcdn.pl/4000-1.mp3", "https://ic2.smcdn.pl/4000-1.mp3", "https://pl02.cdn.eurozet.pl/plu-waw.mp3"),
-            listOf("plus", "plus warszawa", "radio plus")),
-        RadioPreset("Radio Kolor", "103", "KOLOR", "#00ACC1", "#FFFFFF", "radiokolor.pl, Warszawa 103 FM", "#00E5FF", "Radio Kolor 103",
-            listOf("https://stream.radiokolor.pl:8000/kolor128.mp3", "http://stream.radiokolor.pl:8000/kolor128.mp3"),
-            listOf("kolor", "radio kolor", "sto trzy")),
-        RadioPreset("Radio FaMa", "FaMa", "FAMA", "#1E88E5", "#FFEB3B", "radiofama.com.pl, Muzyczna energia", "#40C4FF", "Radio FaMa",
-            listOf("https://stream2.nadaje.com:8076/;stream.mp3", "http://stream2.nadaje.com:8076/;"),
-            listOf("fama", "radio fama"))
+            listOf("nowy swiat", "rns", "radio nowy swiat"),
+            qualityVariants = listOf(
+                StreamVariant("AAC+ HD", "https://stream.rcs.revma.com/ypqt40u0x1zuv", 128, "AAC"),
+                StreamVariant("AAC ZAPAS", "https://n07a-eu.rcs.revma.com/ypqt40u0x1zuv", 128, "AAC")
+            )
+        ),
+        RadioPreset(
+            "TOK FM", "TOK", "BOX", "#0D3746", "#40C4FF", "tokfm.pl, Pierwsze Radio Informacyjne", "#00DCEB", "TOK FM",
+            listOf("https://radiostream.pl/tuba10-1.mp3", "https://radiostream.pl/tuba10-2.mp3"),
+            listOf("tok", "tok fm", "radio tok"),
+            qualityVariants = listOf(
+                StreamVariant("128k MP3", "https://radiostream.pl/tuba10-1.mp3", 128, "MP3"),
+                StreamVariant("64k EKO", "https://radiostream.pl/tuba10-2.mp3", 64, "MP3")
+            )
+        ),
+        RadioPreset(
+            "Plus Warszawa", "Plus+", "PLUS", "#FFD600", "#0B1B3D", "radioplus.pl, Warszawa 96,5 FM", "#FFD740", "Radio Plus Warszawa",
+            listOf("https://ic1.smcdn.pl/4000-1.mp3", "https://pl02.cdn.eurozet.pl/plu-waw.mp3"),
+            listOf("plus", "plus warszawa", "radio plus"),
+            qualityVariants = listOf(
+                StreamVariant("128k MP3", "https://ic1.smcdn.pl/4000-1.mp3", 128, "MP3"),
+                StreamVariant("128k ZAPAS", "https://pl02.cdn.eurozet.pl/plu-waw.mp3", 128, "MP3")
+            )
+        ),
+        RadioPreset(
+            "Radio Kolor", "103", "KOLOR", "#00ACC1", "#FFFFFF", "radiokolor.pl, Warszawa 103 FM", "#00E5FF", "Radio Kolor 103",
+            listOf("https://stream.radiokolor.pl:8000/kolor128.mp3"),
+            listOf("kolor", "radio kolor", "sto trzy"),
+            qualityVariants = listOf(StreamVariant("128k MP3", "https://stream.radiokolor.pl:8000/kolor128.mp3", 128, "MP3"))
+        ),
+        RadioPreset(
+            "Radio FaMa", "FaMa", "FAMA", "#1E88E5", "#FFEB3B", "radiofama.com.pl, Muzyczna energia", "#40C4FF", "Radio FaMa",
+            listOf("https://stream2.nadaje.com:8076/;stream.mp3"),
+            listOf("fama", "radio fama"),
+            qualityVariants = listOf(StreamVariant("128k MP3", "https://stream2.nadaje.com:8076/;stream.mp3", 128, "MP3"))
+        )
     )
 
     val podcasts = listOf(
         PodcastPreset("Przemek Górczyk", "PRZEMEK", "GÓRCZYK", "#2E1509", "#120804", "#FFAB40",
             "Długie rozmowy i wywiady", emptyList(), "Przemek Górczyk Podcast",
-            listOf("przemek", "gorczyk", "przemek gorczyk"), itunesId = "1570490820"),
-        PodcastPreset("Astrofaza", "ASTRO", "FAZA", "#0E293B", "#07131D", "#00DCEB",
-            "Kosmos i astrofizyka • Piotr Kosek", listOf("https://anchor.fm/s/4b58f7dc/podcast/rss"), "Astrofaza",
-            listOf("astrofaza", "astro faza", "kosmos"), itunesId = "1552645388"),
-        PodcastPreset("Radio Naukowe", "NAUKA", "2049", "#2C1029", "#130712", "#FF4081",
-            "Rozmowy z naukowcami • Karolina Głowacka", listOf("https://radionaukowe.pl/feed/podcast/"), "Radio Naukowe Karolina Głowacka",
-            listOf("radio naukowe", "naukowe", "glowacka"), itunesId = "1514046835"),
-        PodcastPreset("Dział Zagraniczny", "DZ", "REPORT", "#331A08", "#140903", "#FF9100",
-            "Reportaże ze świata • Maciej Okraszewski", listOf("https://anchor.fm/s/127b1050/podcast/rss"), "Dział Zagraniczny",
-            listOf("dzial zagraniczny", "zagraniczny", "okraszewski"), itunesId = "1496644462"),
-        PodcastPreset("Didaskalia", "DIDA", "SKALIA", "#1A2238", "#0A0E17", "#60A5FA",
-            "Geopolityka i wywiady • Patrycjusz Wyżga", emptyList(), "didaskalia Patrycjusz Wyżga",
-            listOf("didaskalia", "wyzga", "patrycjusz wyzga"), itunesId = "1653520813"),
-        PodcastPreset("Raport o stanie świata", "RAPORT", "ŚWIATA", "#2B190E", "#120A05", "#FB923C",
-            "Dariusz Rosiak • Wydarzenia na świecie", emptyList(), "Raport o stanie świata Dariusz Rosiak",
-            listOf("raport o stanie swiata", "rosiak", "dariusz rosiak"), itunesId = "1501713697"),
-        PodcastPreset("Kryminatorium", "KRYMI", "NATORIUM", "#2D0C14", "#120508", "#F43F5E",
-            "Zagadki kryminalne • Marcin Myszka", emptyList(), "Kryminatorium Marcin Myszka",
-            listOf("kryminatorium", "myszka", "marcin myszka"), itunesId = "1419184852"),
+            listOf("przemek", "gorczyk", "przemek gorczyk"), itunesId = "1570490820", categoryId = "p_talks"),
         PodcastPreset("Imponderabilia", "IMPONDE", "RABILIA", "#142822", "#07120F", "#34D399",
             "Długie rozmowy • Karol Paciorek", emptyList(), "Imponderabilia Karol Paciorek",
-            listOf("imponderabilia", "paciorek", "karol paciorek"), itunesId = "1440892623"),
+            listOf("imponderabilia", "paciorek", "karol paciorek"), itunesId = "1440892623", categoryId = "p_talks"),
         PodcastPreset("Podsiadło Kotarski", "PODSIADŁO", "KOTARSKI", "#261433", "#100817", "#EA80FC",
             "Dawid Podsiadło i Radek Kotarski", emptyList(), "Podsiadło Kotarski Podcast",
-            listOf("podsiadlo", "kotarski", "podsiadlo kotarski")),
+            listOf("podsiadlo", "kotarski", "podsiadlo kotarski"), categoryId = "p_talks"),
+        PodcastPreset("Dział Zagraniczny", "DZ", "REPORT", "#331A08", "#140903", "#FF9100",
+            "Reportaże ze świata • Maciej Okraszewski", listOf("https://anchor.fm/s/127b1050/podcast/rss"), "Dział Zagraniczny",
+            listOf("dzial zagraniczny", "zagraniczny", "okraszewski"), itunesId = "1496644462", categoryId = "p_geopolitics"),
+        PodcastPreset("Didaskalia", "DIDA", "SKALIA", "#1A2238", "#0A0E17", "#60A5FA",
+            "Geopolityka i wywiady • Patrycjusz Wyżga", emptyList(), "didaskalia Patrycjusz Wyżga",
+            listOf("didaskalia", "wyzga", "patrycjusz wyzga"), itunesId = "1653520813", categoryId = "p_geopolitics"),
+        PodcastPreset("Raport o stanie świata", "RAPORT", "ŚWIATA", "#2B190E", "#120A05", "#FB923C",
+            "Dariusz Rosiak • Wydarzenia na świecie", emptyList(), "Raport o stanie świata Dariusz Rosiak",
+            listOf("raport o stanie swiata", "rosiak", "dariusz rosiak"), itunesId = "1501713697", categoryId = "p_geopolitics"),
+        PodcastPreset("Astrofaza", "ASTRO", "FAZA", "#0E293B", "#07131D", "#00DCEB",
+            "Kosmos i astrofizyka • Piotr Kosek", listOf("https://anchor.fm/s/4b58f7dc/podcast/rss"), "Astrofaza",
+            listOf("astrofaza", "astro faza", "kosmos"), itunesId = "1552645388", categoryId = "p_science_tech"),
+        PodcastPreset("Radio Naukowe", "NAUKA", "2049", "#2C1029", "#130712", "#FF4081",
+            "Rozmowy z naukowcami • Karolina Głowacka", listOf("https://radionaukowe.pl/feed/podcast/"), "Radio Naukowe Karolina Głowacka",
+            listOf("radio naukowe", "naukowe", "glowacka"), itunesId = "1514046835", categoryId = "p_science_tech"),
         PodcastPreset("Nauka. To Lubię", "NAUKA", "TO LUBIĘ", "#0A223D", "#050F1C", "#40C4FF",
             "Popularyzacja nauki • dr Tomasz Rożek", emptyList(), "Nauka To Lubię Tomasz Rożek",
-            listOf("nauka to lubie", "rozek", "tomasz rozek"))
+            listOf("nauka to lubie", "rozek", "tomasz rozek"), categoryId = "p_science_tech"),
+        PodcastPreset("Kryminatorium", "KRYMI", "NATORIUM", "#2D0C14", "#120508", "#F43F5E",
+            "Zagadki kryminalne • Marcin Myszka", emptyList(), "Kryminatorium Marcin Myszka",
+            listOf("kryminatorium", "myszka", "marcin myszka"), itunesId = "1419184852", categoryId = "p_crime")
     )
+}
+
+// Silnik EPG (ramowka stacji czasu polskiego + zywa historia RDS na antenie czyszczona przy zmianie stacji)
+object RadioEpgEngine {
+    data class EpgSlot(val startMin: Int, val endMin: Int, val title: String)
+
+    private val liveRdsByStation = ConcurrentHashMap<String, MutableList<String>>()
+    private val scrapedScheduleCache = ConcurrentHashMap<String, Pair<Long, List<EpgSlot>>>()
+
+    fun recordLiveRds(stationName: String, rawTitle: String) {
+        val stKey = normalizePl(stationName)
+        val clean = rawTitle.trim()
+        if (stKey.isBlank() || clean.length < 3 || normalizePl(clean) == stKey) return
+        val fmt = SimpleDateFormat("HH:mm", Locale.ROOT).apply { timeZone = TimeZone.getTimeZone("Europe/Warsaw") }
+        val stamp = fmt.format(Date())
+        val list = liveRdsByStation.getOrPut(stKey) { ArrayList() }
+        synchronized(list) {
+            val topWithoutTime = list.firstOrNull()?.substringAfter(" • ", "") ?: ""
+            if (!topWithoutTime.equals(clean, ignoreCase = true)) {
+                list.add(0, "$stamp • $clean")
+                while (list.size > 6) list.removeAt(list.size - 1)
+            }
+        }
+    }
+
+    fun refreshOnlineEpgAsync(stationName: String, client: OkHttpClient) {
+        val norm = normalizePl(stationName)
+        val cached = scrapedScheduleCache.get(norm)
+        if (cached != null && System.currentTimeMillis() - cached.first < 20L * 60_000L) return
+        val url = when {
+            norm.contains("357") -> "https://radio357.pl/ramowka/"
+            norm.contains("nowy swiat") || norm == "rns" -> "https://nowyswiat.online/ramowka/"
+            norm.contains("tok") -> "https://audycje.tokfm.pl/ramowka"
+            else -> return
+        }
+        try {
+            val req = Request.Builder().url(url).header("User-Agent", "Mozilla/5.0 MajsterRadio/2.8").build()
+            client.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return
+                val html = resp.body?.string().orEmpty()
+                val regex = Regex("([01]?\\d|2[0-3]):([0-5]\\d)\\s*[-–]?\\s*(?:<[^>]{1,60}>\\s*){0,4}([^<\\n\\r]{4,68})")
+                val rawHits = ArrayList<Pair<Int, String>>()
+                for (m in regex.findAll(html)) {
+                    val h = m.groupValues.get(1).toIntOrNull() ?: continue
+                    val mn = m.groupValues.get(2).toIntOrNull() ?: continue
+                    val txt = cleanHtmlDesc(m.groupValues.get(3)).trim()
+                    if (txt.length in 4..64 && !txt.contains("{") && !txt.contains("function")) {
+                        val mins = h * 60 + mn
+                        if (rawHits.none { it.first == mins }) rawHits.add(mins to txt)
+                    }
+                    if (rawHits.size >= 30) break
+                }
+                if (rawHits.size >= 4) {
+                    val sorted = rawHits.sortedBy { it.first }
+                    val slots = ArrayList<EpgSlot>()
+                    for (i in sorted.indices) {
+                        val cur = sorted.get(i)
+                        val nextMin = sorted.getOrNull(i + 1)?.first ?: 1440
+                        if (nextMin > cur.first) slots.add(EpgSlot(cur.first, nextMin, cur.second))
+                    }
+                    if (slots.isNotEmpty()) scrapedScheduleCache.put(norm, System.currentTimeMillis() to slots)
+                }
+            }
+        } catch (_: Throwable) {}
+    }
+
+    fun buildEpgCardText(stationName: String, subtitle: String, qualityLabel: String): String {
+        val cal = Calendar.getInstance(TimeZone.getTimeZone("Europe/Warsaw"))
+        val nowMin = cal.get(Calendar.HOUR_OF_DAY) * 60 + cal.get(Calendar.MINUTE)
+        val dow = cal.get(Calendar.DAY_OF_WEEK)
+        val isWeekend = (dow == Calendar.SATURDAY || dow == Calendar.SUNDAY)
+
+        val norm = normalizePl(stationName)
+        val slots = scrapedScheduleCache.get(norm)?.second?.takeIf { it.isNotEmpty() }
+            ?: builtinScheduleFor(norm, isWeekend)
+
+        val sb = StringBuilder()
+        if (slots.isNotEmpty()) {
+            val idx = slots.indexOfFirst { nowMin in it.startMin until it.endMin }.let { if (it >= 0) it else 0 }
+            val cur = slots.get(idx)
+            val next1 = slots.get((idx + 1) % slots.size)
+            val next2 = slots.get((idx + 2) % slots.size)
+            sb.append("▶ TERAZ (${fmtHm(cur.startMin)}–${fmtHm(cur.endMin)}): ${cur.title}\n")
+            sb.append("⏭ NASTĘPNIE (${fmtHm(next1.startMin)}): ${next1.title}\n")
+            sb.append("🕒 PÓŹNIEJ (${fmtHm(next2.startMin)}): ${next2.title}")
+        } else {
+            sb.append("▶ PASMO NA ŻYWO (${fmtHm((nowMin / 60) * 60)}–${fmtHm(((nowMin / 60) + 1) * 60 % 1440)}): ${stationName.ifBlank { "Transmisja Live" }}")
+            if (subtitle.isNotBlank()) sb.append("\n📡 Profil stacji: $subtitle")
+        }
+
+        if (qualityLabel.isNotBlank()) {
+            sb.append("\n🎛 Strumień: $qualityLabel")
+        }
+
+        val rdsList = liveRdsByStation.get(norm)
+        val snapshot = if (rdsList != null) synchronized(rdsList) { rdsList.toList() } else emptyList()
+        if (snapshot.isNotEmpty()) {
+            sb.append("\n\nNA ANTENIE (RDS):\n")
+            sb.append(snapshot.joinToString("\n") { "• $it" })
+        }
+        return sb.toString()
+    }
+
+    private fun fmtHm(totalMin: Int): String {
+        val m = ((totalMin % 1440) + 1440) % 1440
+        return String.format(Locale.ROOT, "%02d:%02d", m / 60, m % 60)
+    }
+
+    private fun builtinScheduleFor(norm: String, weekend: Boolean): List<EpgSlot> {
+        return when {
+            norm.contains("tok") -> if (!weekend) listOf(
+                EpgSlot(0, 300, "Nocne Pasmo Podcastowe TOK FM"),
+                EpgSlot(300, 420, "Pierwsze Śniadanie w TOK-u"),
+                EpgSlot(420, 540, "Poranek Radia TOK FM"),
+                EpgSlot(540, 720, "Przedpołudnie i Magazyn TOK FM"),
+                EpgSlot(720, 900, "OFF Czarek / Połączenie"),
+                EpgSlot(900, 1080, "Popołudnie Radia TOK FM i Wywiady"),
+                EpgSlot(1080, 1200, "TOK 360 — Podsumowanie Dnia"),
+                EpgSlot(1200, 1440, "Wieczorne Audycje Autorskie i Nauka")
+            ) else listOf(
+                EpgSlot(0, 420, "Nocne Archiwum TOK FM"),
+                EpgSlot(420, 600, "Weekendowy Poranek TOK FM"),
+                EpgSlot(600, 840, "Magazyny Kulturalne i Społeczne"),
+                EpgSlot(840, 1140, "Popołudnie Publicystyczne i Świat"),
+                EpgSlot(1140, 1440, "Wieczór Reportażu i Nauki")
+            )
+            norm.contains("357") -> if (!weekend) listOf(
+                EpgSlot(0, 360, "Nocna Zmiana Radia 357"),
+                EpgSlot(360, 540, "Ranek w Radiu 357"),
+                EpgSlot(540, 720, "Kieruj się na Południe"),
+                EpgSlot(720, 960, "Pasmo Autorskie i Muzyczne 357"),
+                EpgSlot(960, 1140, "Popołudniówka 357"),
+                EpgSlot(1140, 1320, "Wieczorne Audycje Muzyczne (Lista / Autorskie)"),
+                EpgSlot(1320, 1440, "Nocne Brzmienia 357")
+            ) else listOf(
+                EpgSlot(0, 420, "Noc w Radiu 357"),
+                EpgSlot(420, 600, "leniwy Poranek Weekendowy 357"),
+                EpgSlot(600, 900, "Zakamarki / Audycje Autorskie"),
+                EpgSlot(900, 1200, "Popołudnie z Muzyką i Kulturą"),
+                EpgSlot(1200, 1440, "Wieczorne Setlisty Autorskie")
+            )
+            norm.contains("nowy swiat") || norm == "rns" -> if (!weekend) listOf(
+                EpgSlot(0, 360, "Nocne Pasmo Muzyczne RNŚ"),
+                EpgSlot(360, 540, "Poranna Manna / Nowy Świt"),
+                EpgSlot(540, 780, "W Środku Dnia — Rozmowy i Muzyka"),
+                EpgSlot(780, 960, "Popołudniowe Pasmo Autorskie"),
+                EpgSlot(960, 1140, "Puls Świata i Publicystyka"),
+                EpgSlot(1140, 1440, "Wieczorne Audycje Muzyczne RNŚ")
+            ) else listOf(
+                EpgSlot(0, 420, "Noc w Nowym Świecie"),
+                EpgSlot(420, 660, "Weekendowy Poranek RNŚ"),
+                EpgSlot(660, 1020, "Audycje Autorskie i Koncertowe"),
+                EpgSlot(1020, 1440, "Wieczór z Dobrą Muzyką")
+            )
+            norm.contains("zet") && !norm.contains("chilli") -> listOf(
+                EpgSlot(0, 330, "Noc z Radiem ZET"),
+                EpgSlot(330, 540, "Dzień Dobry Bardzo i Gość Radia ZET"),
+                EpgSlot(540, 840, "Siła Muzyki — Pasmo Przedpołudniowe"),
+                EpgSlot(840, 1080, "Uważam ZET — Popołudnie"),
+                EpgSlot(1080, 1320, "Lista Przebojów i Wieczór z Radiem ZET"),
+                EpgSlot(1320, 1440, "Siła Muzyki Nocą")
+            )
+            norm.contains("eska") -> listOf(
+                EpgSlot(0, 360, "Nocne Hity na Czasie"),
+                EpgSlot(360, 540, "Obudź się na Jankesa — Poranek ESKA"),
+                EpgSlot(540, 900, "Hity na Czasie w Pracy"),
+                EpgSlot(900, 1080, "Wrzuć na Luz — Popołudnie"),
+                EpgSlot(1080, 1260, "Impreska / Gorąca 20"),
+                EpgSlot(1260, 1440, "Wieczorne Hity ESKA")
+            )
+            norm.contains("rmf") && !norm.contains("classic") && !norm.contains("maxx") -> listOf(
+                EpgSlot(0, 330, "Dobra Noc w RMF FM"),
+                EpgSlot(330, 540, "Wstawaj, Szkoda Dnia i Poranna Rozmowa"),
+                EpgSlot(540, 840, "Byle do Piątku — Pasmo Dnia"),
+                EpgSlot(840, 1140, "Lepsza Połowa Dnia i Popołudniowa Rozmowa"),
+                EpgSlot(1140, 1440, "Poplista i Wieczorne Przeboje RMF FM")
+            )
+            norm.contains("vox") -> listOf(
+                EpgSlot(0, 360, "Noc w Rytmie Hitów"),
+                EpgSlot(360, 540, "Pierwsza Zmiana VOX FM"),
+                EpgSlot(540, 900, "W Rytmie Hitów — Dzień"),
+                EpgSlot(900, 1140, "To Jest Dzień w VOX FM"),
+                EpgSlot(1140, 1440, "Best Lista i Wieczorne Hity")
+            )
+            norm.contains("zlote") -> listOf(
+                EpgSlot(0, 360, "Złota Noc Przebojów"),
+                EpgSlot(360, 540, "Złote Przeboje na Dzień Dobry"),
+                EpgSlot(540, 900, "Muzyka Mojego Życia — Pasmo Dziennie"),
+                EpgSlot(900, 1140, "Dobre Popołudnie ze Złotymi Przebojami"),
+                EpgSlot(1140, 1440, "Wieczór Klasyków Lat 80. i 90.")
+            )
+            norm.contains("melo") -> listOf(
+                EpgSlot(0, 360, "Łagodna Noc w Meloradiu"),
+                EpgSlot(360, 600, "Dzień Dobry w Rytmie Slow"),
+                EpgSlot(600, 960, "Zwolnij Tempo — Przyjemna Muzyka"),
+                EpgSlot(960, 1200, "Popołudniowy Relaks w Meloradiu"),
+                EpgSlot(1200, 1440, "Wieczór Nastrojowych Przebojów")
+            )
+            norm.contains("plus") -> listOf(
+                EpgSlot(0, 360, "Noc z Nutą Nostalgii"),
+                EpgSlot(360, 540, "Kto Rano Wstaje + Sedno Sprawy"),
+                EpgSlot(540, 960, "Przeboje z Nutą Nostalgii"),
+                EpgSlot(960, 1200, "Popołudnie z Radiem Plus"),
+                EpgSlot(1200, 1440, "Prywatka z Radiem Plus")
+            )
+            norm.contains("antyradio") -> listOf(
+                EpgSlot(0, 360, "Najlepszy Rock na Świecie — Noc"),
+                EpgSlot(360, 600, "Ostry Dyżur / Poranek Antyradia"),
+                EpgSlot(600, 960, "Rock w Pracy — Klasyka Gitarowa"),
+                EpgSlot(960, 1200, "Odjechani — Popołudnie"),
+                EpgSlot(1200, 1440, "Wieczorne Audycje Rockowe")
+            )
+            else -> emptyList()
+        }
+    }
 }
 
 object OnlineArtworkCache {
@@ -321,7 +609,7 @@ object OnlineArtworkCache {
         if (!url.startsWith("http")) return null
         getCachedBytes(context, url)?.let { return it }
         return try {
-            val req = Request.Builder().url(url).header("User-Agent", "Mozilla/5.0 MajsterRadio/2.7").build()
+            val req = Request.Builder().url(url).header("User-Agent", "Mozilla/5.0 MajsterRadio/2.8").build()
             val rawBytes = artHttpClient.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) return null
                 resp.body?.bytes()
@@ -360,33 +648,34 @@ object OnlineArtworkCache {
 }
 
 object OnlineCatalogRepository {
-    private const val PREF_CACHE = "majster_online_catalog_cache_v3"
+    private const val PREF_CACHE = "majster_online_catalog_cache_v4"
     private const val CACHE_TTL_MS = 12L * 60L * 60L * 1000L
 
     private val radioMemCache = ConcurrentHashMap<String, List<OnlineRadioHit>>()
     private val podcastMemCache = ConcurrentHashMap<String, List<PodcastPreset>>()
     private val podcastRegistry = ConcurrentHashMap<String, PodcastPreset>()
+    private val radioVariantsRegistry = ConcurrentHashMap<String, List<StreamVariant>>()
     private val bgScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     val radioCategories = listOf(
-        CatalogCategorySpec("r_top_pl", "Top 100 Polska", "Najpopularniejsze polskie stacje na żywo", "TOP_PL"),
-        CatalogCategorySpec("r_rock", "Rock i Alternatywa", "Polski i światowy rock, gitara, alternatywa", "rock"),
-        CatalogCategorySpec("r_80s90s", "Lata 80 / 90 / Złote Hity", "Klasyki, oldies, przeboje sprzed lat", "80s"),
-        CatalogCategorySpec("r_pop_dance", "Pop, Dance i Klubowe", "Hity na czasie, dance, house, klubowe", "dance"),
-        CatalogCategorySpec("r_news", "Informacje i Publicystyka", "Wiadomości, rozmowy, publicystyka", "news"),
-        CatalogCategorySpec("r_chill_jazz", "Chillout, Jazz i Klasyka", "Muzyka filmowa, smooth jazz, relaks", "jazz"),
-        CatalogCategorySpec("r_regional", "Stacje Regionalne i Miejskie", "Rozgłośnie lokalne i akademickie z całej Polski", "REGIONAL")
+        CatalogCategorySpec("r_top_pl", "Top 100 Polska", "Najpopularniejsze polskie stacje na żywo", listOf("TOP_PL")),
+        CatalogCategorySpec("r_rock", "Rock i Alternatywa", "Polski i światowy rock, gitara, alternatywa", listOf("rock")),
+        CatalogCategorySpec("r_80s90s", "Lata 80 / 90 / Złote Hity", "Klasyki, oldies, przeboje sprzed lat", listOf("80s")),
+        CatalogCategorySpec("r_pop_dance", "Pop, Dance i Klubowe", "Hity na czasie, dance, house, klubowe", listOf("dance")),
+        CatalogCategorySpec("r_news", "Informacje i Publicystyka", "Wiadomości, rozmowy, publicystyka", listOf("news")),
+        CatalogCategorySpec("r_chill_jazz", "Chillout, Jazz i Klasyka", "Muzyka filmowa, smooth jazz, relaks", listOf("jazz")),
+        CatalogCategorySpec("r_regional", "Stacje Regionalne i Miejskie", "Rozgłośnie lokalne i akademickie z całej Polski", listOf("REGIONAL"))
     )
 
     val podcastCategories = listOf(
-        CatalogCategorySpec("p_top_pl", "Top Polska — Ranking", "Najpopularniejsze polskie podcasty", "TOP_PL"),
-        CatalogCategorySpec("p_talks", "Wywiady i Długie Rozmowy", "Polskie rozmowy z gośćmi i społeczeństwo", "rozmowy wywiady polska"),
-        CatalogCategorySpec("p_geopolitics", "Świat, Geopolityka i Polityka", "Raporty ze świata i polityka międzynarodowa", "geopolityka raport ze świata polityka"),
-        CatalogCategorySpec("p_science_tech", "Nauka, Kosmos i Technologia", "Polska nauka, astrofizyka i nowe technologie", "nauka kosmos fizyka technologia"),
-        CatalogCategorySpec("p_history", "Historia i Wojenne Historie", "Historia Polski i świata, II wojna światowa", "historia polski wojenne historie"),
-        CatalogCategorySpec("p_crime", "Kryminalne", "Polskie zagadki i sprawy kryminalne", "kryminalne zbrodnie śledztwo"),
-        CatalogCategorySpec("p_business", "Biznes, Finanse i Gospodarka", "Ekonomia, inwestowanie, polskie firmy", "biznes finanse gospodarka ekonomia"),
-        CatalogCategorySpec("p_moto_sport", "Motoryzacja, Sport i Podróże", "Samochody, piłka nożna, wyprawy", "motoryzacja piłka nożna podróże")
+        CatalogCategorySpec("p_top_pl", "Top Polska — Ranking", "Najpopularniejsze polskie podcasty", listOf("TOP_PL")),
+        CatalogCategorySpec("p_talks", "Wywiady i Rozmowy", "Polskie rozmowy z gośćmi i społeczeństwo", listOf("wywiady", "rozmowy", "społeczeństwo")),
+        CatalogCategorySpec("p_geopolitics", "Świat i Geopolityka", "Raporty ze świata i polityka międzynarodowa", listOf("geopolityka", "świat", "polityka")),
+        CatalogCategorySpec("p_science_tech", "Nauka, Kosmos i Tech", "Polska nauka, astrofizyka i nowe technologie", listOf("nauka", "kosmos", "technologia")),
+        CatalogCategorySpec("p_history", "Historia", "Historia Polski i świata, II wojna światowa", listOf("historia", "wojna", "dzieje")),
+        CatalogCategorySpec("p_crime", "Kryminalne", "Polskie zagadki i sprawy kryminalne", listOf("kryminalne", "zbrodnia", "śledztwo")),
+        CatalogCategorySpec("p_business", "Biznes i Gospodarka", "Ekonomia, finanse, inwestowanie, firmy", listOf("biznes", "finanse", "ekonomia")),
+        CatalogCategorySpec("p_moto_sport", "Sport, Moto i Podróże", "Piłka nożna, motoryzacja, wyprawy", listOf("sport", "motoryzacja", "podróże"))
     )
 
     private val accentPalette = listOf(
@@ -431,30 +720,67 @@ object OnlineCatalogRepository {
         val hasPlDiacritics = rawCombined.any { it in "ąćęłńóśźż" }
         val englishSignals = listOf(" the ", " with ", " and ", " of the ", " how to ", " hosted by ", " daily news", " episode ")
         if (!hasPlDiacritics && englishSignals.any { " $norm ".contains(it) }) return false
-
         if (hasPlDiacritics) return true
+
         val feedLow = feedUrl.lowercase(Locale.ROOT)
         if (feedLow.contains(".pl/") || feedLow.contains(".pl?") || feedLow.contains("polskie") || feedLow.contains("patronite")) return true
         if (polishMarkers.any { norm.contains(it) }) return true
 
         val words = norm.split(" ").filter { it.length >= 4 }
-        if (words.any {
-                it.endsWith("ski") || it.endsWith("ska") || it.endsWith("cki") || it.endsWith("cka") ||
-                    it.endsWith("wicz") || it.endsWith("czyk") || it.endsWith("czak") || it.endsWith("niak") ||
-                    it.endsWith("owski") || it.endsWith("owska") || it.endsWith("ewski") || it.endsWith("ewska")
-            }) return true
-
-        return false
+        return words.any {
+            it.endsWith("ski") || it.endsWith("ska") || it.endsWith("cki") || it.endsWith("cka") ||
+                it.endsWith("wicz") || it.endsWith("czyk") || it.endsWith("czak") || it.endsWith("niak") ||
+                it.endsWith("owski") || it.endsWith("owska") || it.endsWith("ewski") || it.endsWith("ewska")
+        }
     }
 
     fun warmUpInBackground(context: Context) {
         val app = context.applicationContext
+        Catalog.radios.forEach { r ->
+            if (r.qualityVariants.isNotEmpty()) radioVariantsRegistry.put(normalizePl(r.name), r.qualityVariants)
+        }
         Catalog.podcasts.forEach { registerPodcast(it) }
         FavoritesAndRecentsStore.getFavoritePodcastsList(app).forEach { registerPodcast(it) }
         bgScope.launch {
             runCatching { getRadiosForCategory(app, "r_top_pl") }
             runCatching { getPodcastsForCategory(app, "p_top_pl") }
         }
+    }
+
+    fun registerRadioVariants(name: String, variants: List<StreamVariant>) {
+        if (variants.isNotEmpty()) {
+            radioVariantsRegistry.put(normalizePl(name), variants)
+        }
+    }
+
+    fun getKnownVariantsForRadio(name: String, fallbackUrl: String = ""): List<StreamVariant> {
+        val norm = normalizePl(name)
+        Catalog.radios.firstOrNull { normalizePl(it.name) == norm }?.let { r ->
+            if (r.qualityVariants.isNotEmpty()) return r.qualityVariants
+        }
+        radioVariantsRegistry.get(norm)?.takeIf { it.isNotEmpty() }?.let { return it }
+        return if (fallbackUrl.startsWith("http")) listOf(StreamVariant(inferQualityLabel(fallbackUrl, 128, ""), fallbackUrl, 128, "STREAM")) else emptyList()
+    }
+
+    fun inferQualityLabel(url: String, bitrate: Int, codec: String): String {
+        val cUp = codec.uppercase(Locale.ROOT).let {
+            when {
+                it.contains("AAC") -> "AAC"
+                it.contains("OGG") || it.contains("OPUS") -> "OGG"
+                it.contains("MP3") || it.contains("MPEG") -> "MP3"
+                url.contains(".aac", ignoreCase = true) || url.contains("m3u8", ignoreCase = true) -> "AAC"
+                else -> "MP3"
+            }
+        }
+        val kbps = when {
+            bitrate in 24..512 -> bitrate
+            url.contains("320") -> 320
+            url.contains("192") -> 192
+            url.contains("64") -> 64
+            url.contains("96") -> 96
+            else -> 128
+        }
+        return "${kbps}k $cUp"
     }
 
     fun registerPodcast(preset: PodcastPreset) {
@@ -471,19 +797,6 @@ object OnlineCatalogRepository {
                 return it
             }
         return null
-    }
-
-    fun getAllKnownRadiosMerged(context: Context): List<OnlineRadioHit> {
-        val out = LinkedHashMap<String, OnlineRadioHit>()
-        Catalog.radios.forEach { r ->
-            out.put(normalizePl(r.name), OnlineRadioHit(r.name, r.directUrls.firstOrNull().orEmpty(), r.subtitle, r.artworkUrl))
-        }
-        val cachedTop = radioMemCache.get("r_top_pl") ?: loadRadioListFromPrefs(context, "r_top_pl")
-        cachedTop.forEach { hit ->
-            val key = normalizePl(hit.name)
-            if (!out.containsKey(key)) out.put(key, hit)
-        }
-        return out.values.toList()
     }
 
     fun getAllKnownPodcastsMerged(context: Context): List<PodcastPreset> {
@@ -507,22 +820,26 @@ object OnlineCatalogRepository {
         val savedAt = prefs.getLong("ts_$categoryId", 0L)
         val cachedDisk = loadRadioListFromPrefs(context, categoryId)
         if (cachedDisk.isNotEmpty() && System.currentTimeMillis() - savedAt < CACHE_TTL_MS) {
+            cachedDisk.forEach { registerRadioVariants(it.name, it.variants) }
             radioMemCache.put(categoryId, cachedDisk)
             return cachedDisk
         }
         val fetched = withContext(Dispatchers.IO) { fetchRadioCategoryFromNetwork(categoryId) }
         if (fetched.isNotEmpty()) {
             val merged = if (categoryId == "r_top_pl") {
-                val base = Catalog.radios.map { OnlineRadioHit(it.name, it.directUrls.firstOrNull().orEmpty(), it.subtitle, it.artworkUrl) }
+                val base = Catalog.radios.map {
+                    OnlineRadioHit(it.name, it.directUrls.firstOrNull().orEmpty(), it.subtitle, it.artworkUrl, it.qualityVariants)
+                }
                 val seen = base.map { normalizePl(it.name) }.toMutableSet()
                 base + fetched.filter { seen.add(normalizePl(it.name)) }
             } else fetched
+            merged.forEach { registerRadioVariants(it.name, it.variants) }
             radioMemCache.put(categoryId, merged)
             saveRadioListToPrefs(context, categoryId, merged)
             return merged
         }
         return cachedDisk.ifEmpty {
-            Catalog.radios.map { OnlineRadioHit(it.name, it.directUrls.firstOrNull().orEmpty(), it.subtitle, it.artworkUrl) }
+            Catalog.radios.map { OnlineRadioHit(it.name, it.directUrls.firstOrNull().orEmpty(), it.subtitle, it.artworkUrl, it.qualityVariants) }
         }
     }
 
@@ -531,17 +848,34 @@ object OnlineCatalogRepository {
         val prefs = context.getSharedPreferences(PREF_CACHE, Context.MODE_PRIVATE)
         val savedAt = prefs.getLong("ts_$categoryId", 0L)
         val cachedDisk = loadPodcastListFromPrefs(context, categoryId)
-        if (cachedDisk.isNotEmpty() && System.currentTimeMillis() - savedAt < CACHE_TTL_MS) {
+        if (cachedDisk.size >= 8 && System.currentTimeMillis() - savedAt < CACHE_TTL_MS) {
             cachedDisk.forEach { registerPodcast(it) }
             podcastMemCache.put(categoryId, cachedDisk)
             return cachedDisk
         }
+
         val spec = podcastCategories.firstOrNull { it.id == categoryId }
         val fetched = withContext(Dispatchers.IO) {
             if (categoryId == "p_top_pl" || spec == null) {
                 fetchAppleTopPolishPodcasts(limit = 90)
             } else {
-                searchItunesPodcastsOnline(spec.queryOrTag, limit = 85, strictPolishOnly = true)
+                val combined = ArrayList<PodcastPreset>()
+                val seen = HashSet<String>()
+                // Najpierw sprawdzone kanaly przypisane dokladnie do TEJ kategorii
+                Catalog.podcasts.filter { it.categoryId == categoryId }.forEach { p ->
+                    registerPodcast(p)
+                    if (seen.add(normalizePl(p.name))) combined.add(p)
+                }
+                // Nastepnie osobne krotkie zapytania kierunkowe w iTunes PL (zamiast jednego 5-wyrazowego AND)
+                for (q in spec.queries) {
+                    val hits = searchItunesPodcastsOnline(q, limit = 35, strictPolishOnly = true)
+                    for (h in hits) {
+                        if (categoryId == "p_science_tech" && normalizePl(h.name).contains("cejrowski")) continue
+                        if (seen.add(normalizePl(h.name))) combined.add(h)
+                    }
+                    if (combined.size >= 60) break
+                }
+                combined
             }
         }
         if (fetched.isNotEmpty()) {
@@ -550,7 +884,7 @@ object OnlineCatalogRepository {
             savePodcastListToPrefs(context, categoryId, fetched)
             return fetched
         }
-        return cachedDisk.ifEmpty { Catalog.podcasts }
+        return Catalog.podcasts.filter { it.categoryId == categoryId }.ifEmpty { Catalog.podcasts.take(4) }
     }
 
     fun searchPolishPodcasts(query: String, limit: Int = 25): List<PodcastPreset> =
@@ -558,7 +892,14 @@ object OnlineCatalogRepository {
 
     fun searchRadiosOnline(query: String, limit: Int = 20): List<RadioPreset> =
         RadioCommander.searchRadioBrowserStations(query, limit).map { hit ->
-            RadioPreset(name = hit.name, code = hit.name.take(4).uppercase(Locale.ROOT), subtitle = hit.subtitle, directUrls = listOf(hit.streamUrl), artworkUrl = hit.artworkUrl)
+            RadioPreset(
+                name = hit.name,
+                code = hit.name.take(4).uppercase(Locale.ROOT),
+                subtitle = hit.subtitle,
+                directUrls = hit.variants.map { it.url }.ifEmpty { listOf(hit.streamUrl) },
+                artworkUrl = hit.artworkUrl,
+                qualityVariants = hit.variants
+            )
         }
 
     fun searchItunesPodcastsOnline(query: String, limit: Int = 40, strictPolishOnly: Boolean = true): List<PodcastPreset> {
@@ -566,10 +907,10 @@ object OnlineCatalogRepository {
         val out = mutableListOf<PodcastPreset>()
         val seen = HashSet<String>()
         try {
-            val reqLimit = (limit * 2).coerceIn(25, 160)
+            val reqLimit = (limit * 2).coerceIn(30, 150)
             val enc = URLEncoder.encode(query, "UTF-8")
             val url = "https://itunes.apple.com/search?term=$enc&country=PL&media=podcast&entity=podcast&limit=$reqLimit"
-            val req = Request.Builder().url(url).header("User-Agent", "MajsterRadio/2.7").build()
+            val req = Request.Builder().url(url).header("User-Agent", "MajsterRadio/2.8").build()
             RadioCommander.httpClient.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) return emptyList()
                 val arr = JSONObject(resp.body?.string().orEmpty()).optJSONArray("results") ?: return emptyList()
@@ -579,13 +920,11 @@ object OnlineCatalogRepository {
                     val feed = o.optString("feedUrl").trim()
                     val artist = o.optString("artistName").trim()
                     val genre = o.optString("primaryGenreName").trim()
-                    val country = o.optString("country").trim()
                     val idStr = o.optLong("collectionId", 0L).takeIf { it > 0L }?.toString().orEmpty()
                     val rawArt = o.optString("artworkUrl600").ifBlank { o.optString("artworkUrl100") }.trim()
                     val art600 = rawArt.replace("100x100bb", "600x600bb").replace("http://", "https://")
 
                     if (strictPolishOnly && !isPolishPodcast(title, artist, feed)) continue
-                    if (country.isNotBlank() && !country.equals("POL", ignoreCase = true) && !country.equals("PL", ignoreCase = true) && !isPolishPodcast(title, artist, feed)) continue
 
                     val normTitle = normalizePl(title)
                     if (title.isNotBlank() && (feed.startsWith("http") || idStr.isNotBlank()) && seen.add(normTitle)) {
@@ -617,7 +956,7 @@ object OnlineCatalogRepository {
         if (itunesId.isBlank()) return null
         return try {
             val url = "https://itunes.apple.com/lookup?id=${URLEncoder.encode(itunesId, "UTF-8")}&country=PL&entity=podcast"
-            val req = Request.Builder().url(url).header("User-Agent", "MajsterRadio/2.7").build()
+            val req = Request.Builder().url(url).header("User-Agent", "MajsterRadio/2.8").build()
             RadioCommander.httpClient.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) return null
                 val arr = JSONObject(resp.body?.string().orEmpty()).optJSONArray("results") ?: return null
@@ -645,7 +984,7 @@ object OnlineCatalogRepository {
         )
         for (chartUrl in chartUrls) {
             try {
-                val req = Request.Builder().url(chartUrl).header("User-Agent", "MajsterRadio/2.7").build()
+                val req = Request.Builder().url(chartUrl).header("User-Agent", "MajsterRadio/2.8").build()
                 RadioCommander.httpClient.newCall(req).execute().use { resp ->
                     if (!resp.isSuccessful) return@use
                     val root = JSONObject(resp.body?.string().orEmpty()).optJSONObject("feed") ?: return@use
@@ -664,16 +1003,7 @@ object OnlineCatalogRepository {
                                 .replace("http://", "https://")
                             val norm = normalizePl(name)
                             if (name.isNotBlank() && idStr.isNotBlank() && seen.add(norm)) {
-                                out.add(
-                                    buildDynamicPodcastPreset(
-                                        name = name,
-                                        subtitle = if (artist.isNotBlank()) "Top PL #$rank • $artist" else "Top Polska #$rank",
-                                        rssUrl = "",
-                                        artworkUrl = rawArt,
-                                        itunesId = idStr,
-                                        colorSeed = i
-                                    )
-                                )
+                                out.add(buildDynamicPodcastPreset(name, if (artist.isNotBlank()) "Top PL #$rank • $artist" else "Top Polska #$rank", "", rawArt, idStr, i))
                                 rank++
                             }
                         }
@@ -692,16 +1022,7 @@ object OnlineCatalogRepository {
                                 val art = rawArt.replace("170x170bb", "600x600bb").replace("http://", "https://")
                                 val norm = normalizePl(name)
                                 if (name.isNotBlank() && idStr.isNotBlank() && seen.add(norm)) {
-                                    out.add(
-                                        buildDynamicPodcastPreset(
-                                            name = name,
-                                            subtitle = if (artist.isNotBlank()) "Top PL #$rank • $artist" else "Top Polska #$rank",
-                                            rssUrl = "",
-                                            artworkUrl = art,
-                                            itunesId = idStr,
-                                            colorSeed = i
-                                        )
-                                    )
+                                    out.add(buildDynamicPodcastPreset(name, if (artist.isNotBlank()) "Top PL #$rank • $artist" else "Top Polska #$rank", "", art, idStr, i))
                                     rank++
                                 }
                             }
@@ -713,7 +1034,7 @@ object OnlineCatalogRepository {
         }
 
         if (out.size < 35) {
-            searchItunesPodcastsOnline("polski podcast rozmowy", limit = limit, strictPolishOnly = true).forEach { p ->
+            searchItunesPodcastsOnline("rozmowy", limit = limit, strictPolishOnly = true).forEach { p ->
                 if (seen.add(normalizePl(p.name))) out.add(p)
             }
         }
@@ -723,18 +1044,18 @@ object OnlineCatalogRepository {
     private fun fetchRadioCategoryFromNetwork(categoryId: String): List<OnlineRadioHit> {
         val mirrors = listOf("de1.api.radio-browser.info", "fi1.api.radio-browser.info", "at1.api.radio-browser.info")
         val path = when (categoryId) {
-            "r_top_pl" -> "/json/stations/search?countrycode=PL&hidebroken=true&order=clickcount&reverse=true&limit=120"
-            "r_rock" -> "/json/stations/search?countrycode=PL&tag=rock&hidebroken=true&order=clickcount&reverse=true&limit=85"
-            "r_80s90s" -> "/json/stations/search?countrycode=PL&tag=80s&hidebroken=true&order=clickcount&reverse=true&limit=80"
-            "r_pop_dance" -> "/json/stations/search?countrycode=PL&tag=dance&hidebroken=true&order=clickcount&reverse=true&limit=85"
-            "r_news" -> "/json/stations/search?countrycode=PL&tag=news&hidebroken=true&order=clickcount&reverse=true&limit=70"
-            "r_chill_jazz" -> "/json/stations/search?countrycode=PL&tag=jazz&hidebroken=true&order=clickcount&reverse=true&limit=70"
-            "r_regional" -> "/json/stations/search?countrycode=PL&hidebroken=true&order=votes&reverse=true&limit=100"
-            else -> "/json/stations/search?countrycode=PL&hidebroken=true&order=clickcount&reverse=true&limit=90"
+            "r_top_pl" -> "/json/stations/search?countrycode=PL&hidebroken=true&order=clickcount&reverse=true&limit=180"
+            "r_rock" -> "/json/stations/search?countrycode=PL&tag=rock&hidebroken=true&order=clickcount&reverse=true&limit=110"
+            "r_80s90s" -> "/json/stations/search?countrycode=PL&tag=80s&hidebroken=true&order=clickcount&reverse=true&limit=100"
+            "r_pop_dance" -> "/json/stations/search?countrycode=PL&tag=dance&hidebroken=true&order=clickcount&reverse=true&limit=110"
+            "r_news" -> "/json/stations/search?countrycode=PL&tag=news&hidebroken=true&order=clickcount&reverse=true&limit=90"
+            "r_chill_jazz" -> "/json/stations/search?countrycode=PL&tag=jazz&hidebroken=true&order=clickcount&reverse=true&limit=90"
+            "r_regional" -> "/json/stations/search?countrycode=PL&hidebroken=true&order=votes&reverse=true&limit=130"
+            else -> "/json/stations/search?countrycode=PL&hidebroken=true&order=clickcount&reverse=true&limit=110"
         }
         for (host in mirrors) {
             try {
-                val req = Request.Builder().url("https://$host$path").header("User-Agent", "MajsterRadio/2.7").build()
+                val req = Request.Builder().url("https://$host$path").header("User-Agent", "MajsterRadio/2.8").build()
                 RadioCommander.httpClient.newCall(req).execute().use { resp ->
                     if (resp.isSuccessful) {
                         val parsed = parseRadioBrowserArray(resp.body?.string().orEmpty())
@@ -746,10 +1067,16 @@ object OnlineCatalogRepository {
         return emptyList()
     }
 
+    // Grupowanie wielu strumieni tej samej stacji (np. 320k MP3 / 128k MP3 / 64k AAC+) w liste wariantow jakosci
     fun parseRadioBrowserArray(jsonStr: String): List<OnlineRadioHit> {
         if (jsonStr.isBlank()) return emptyList()
-        val out = mutableListOf<OnlineRadioHit>()
-        val seenNames = HashSet<String>()
+        data class GroupedBuilder(
+            val displayName: String,
+            var subtitle: String,
+            var artworkUrl: String,
+            val variants: MutableList<StreamVariant>
+        )
+        val grouped = LinkedHashMap<String, GroupedBuilder>()
         try {
             val arr = JSONArray(jsonStr)
             for (i in 0 until arr.length()) {
@@ -757,25 +1084,56 @@ object OnlineCatalogRepository {
                 val stream = obj.optString("url_resolved").trim().ifBlank { obj.optString("url").trim() }
                 val rawName = obj.optString("name").trim().replace(Regex("\\s+"), " ").removePrefix("_").trim()
                 if (!stream.startsWith("http") || rawName.length < 2) continue
-                val dedupKey = normalizePl(rawName)
-                if (!seenNames.add(dedupKey)) continue
-                val state = obj.optString("state").trim()
-                val tags = obj.optString("tags").split(",").map { it.trim() }.filter { it.length in 3..18 }.take(2).joinToString(" • ")
-                val homepage = obj.optString("homepage").trim().removePrefix("https://").removePrefix("http://").removePrefix("www.").substringBefore("/")
-                val favicon = obj.optString("favicon").trim()
-                val subtitle = buildString {
-                    if (homepage.isNotBlank() && homepage.contains(".")) append(homepage)
-                    else if (tags.isNotBlank()) append(tags)
-                    if (state.isNotBlank()) {
-                        if (isNotEmpty()) append(", ")
-                        append(state)
+
+                // Oczyszczamy dopiski typu "(128kbit/s)" z nazwy wyswietlanej, zachowujac wariant jakosci w srodku
+                val cleanDisplayName = rawName.replace(Regex("\\(\\d+\\s*kbit[^)]*\\)", RegexOption.IGNORE_CASE), "").trim().ifBlank { rawName }
+                val dedupKey = normalizePl(cleanDisplayName)
+                if (dedupKey.isBlank()) continue
+
+                val bitrate = obj.optInt("bitrate", 0).let { if (it in 24..512) it else 128 }
+                val codec = obj.optString("codec", "MP3").trim()
+                val qLabel = inferQualityLabel(stream, bitrate, codec)
+                val variant = StreamVariant(qLabel, stream, bitrate, codec)
+
+                val existing = grouped.get(dedupKey)
+                if (existing != null) {
+                    if (existing.variants.none { it.url == stream || it.label == qLabel }) {
+                        existing.variants.add(variant)
                     }
-                    if (isEmpty()) append("Polska, PL")
+                    if (existing.artworkUrl.isBlank()) {
+                        val fav = obj.optString("favicon").trim()
+                        if (fav.startsWith("http")) existing.artworkUrl = fav
+                    }
+                } else {
+                    val state = obj.optString("state").trim()
+                    val tags = obj.optString("tags").split(",").map { it.trim() }.filter { it.length in 3..18 }.take(2).joinToString(" • ")
+                    val homepage = obj.optString("homepage").trim().removePrefix("https://").removePrefix("http://").removePrefix("www.").substringBefore("/")
+                    val favicon = obj.optString("favicon").trim()
+                    val subtitle = buildString {
+                        if (homepage.isNotBlank() && homepage.contains(".")) append(homepage)
+                        else if (tags.isNotBlank()) append(tags)
+                        if (state.isNotBlank()) {
+                            if (isNotEmpty()) append(", ")
+                            append(state)
+                        }
+                        if (isEmpty()) append("Polska, PL")
+                    }
+                    grouped.put(dedupKey, GroupedBuilder(cleanDisplayName, subtitle, favicon, mutableListOf(variant)))
                 }
-                out.add(OnlineRadioHit(rawName, stream, subtitle, favicon))
             }
         } catch (_: Exception) {}
-        return out
+
+        return grouped.values.map { g ->
+            val sortedVars = g.variants.sortedByDescending { it.bitrateKbps }
+            registerRadioVariants(g.displayName, sortedVars)
+            OnlineRadioHit(
+                name = g.displayName,
+                streamUrl = sortedVars.first().url,
+                subtitle = g.subtitle,
+                artworkUrl = g.artworkUrl,
+                variants = sortedVars
+            )
+        }
     }
 
     fun buildDynamicPodcastPreset(
@@ -809,8 +1167,14 @@ object OnlineCatalogRepository {
     private fun saveRadioListToPrefs(context: Context, key: String, list: List<OnlineRadioHit>) {
         val arr = JSONArray()
         list.take(120).forEach { r ->
+            val vArr = JSONArray()
+            r.variants.take(5).forEach { v ->
+                vArr.put(JSONObject().apply {
+                    put("l", v.label); put("u", v.url); put("b", v.bitrateKbps); put("c", v.codec)
+                })
+            }
             arr.put(JSONObject().apply {
-                put("n", r.name); put("u", r.streamUrl); put("s", r.subtitle); put("a", r.artworkUrl)
+                put("n", r.name); put("u", r.streamUrl); put("s", r.subtitle); put("a", r.artworkUrl); put("v", vArr)
             })
         }
         context.getSharedPreferences(PREF_CACHE, Context.MODE_PRIVATE).edit()
@@ -826,7 +1190,21 @@ object OnlineCatalogRepository {
                 val o = arr.getJSONObject(i)
                 val n = o.optString("n")
                 val u = o.optString("u")
-                if (n.isNotBlank() && u.startsWith("http")) out.add(OnlineRadioHit(n, u, o.optString("s"), o.optString("a")))
+                if (n.isNotBlank() && u.startsWith("http")) {
+                    val vars = mutableListOf<StreamVariant>()
+                    val vArr = o.optJSONArray("v")
+                    if (vArr != null) {
+                        for (j in 0 until vArr.length()) {
+                            val vo = vArr.getJSONObject(j)
+                            val vu = vo.optString("u")
+                            if (vu.startsWith("http")) {
+                                vars.add(StreamVariant(vo.optString("l", "128k MP3"), vu, vo.optInt("b", 128), vo.optString("c", "MP3")))
+                            }
+                        }
+                    }
+                    if (vars.isEmpty()) vars.add(StreamVariant(inferQualityLabel(u, 128, ""), u, 128, "MP3"))
+                    out.add(OnlineRadioHit(n, u, o.optString("s"), o.optString("a"), vars))
+                }
             }
         } catch (_: Exception) {}
         return out
@@ -834,7 +1212,7 @@ object OnlineCatalogRepository {
 
     private fun savePodcastListToPrefs(context: Context, key: String, list: List<PodcastPreset>) {
         val arr = JSONArray()
-        list.take(90).forEach { p ->
+        list.take(80).forEach { p ->
             arr.put(JSONObject().apply {
                 put("n", p.name); put("s", p.subtitle); put("rss", p.rssUrls.firstOrNull().orEmpty())
                 put("art", p.artworkUrl); put("id", p.itunesId)
@@ -962,11 +1340,8 @@ object FavoritesAndRecentsStore {
         val arr = JSONArray()
         current.take(60).forEach { p ->
             arr.put(JSONObject().apply {
-                put("name", p.name)
-                put("subtitle", p.subtitle)
-                put("rssUrl", p.rssUrls.firstOrNull().orEmpty())
-                put("artworkUrl", p.artworkUrl)
-                put("itunesId", p.itunesId)
+                put("name", p.name); put("subtitle", p.subtitle); put("rssUrl", p.rssUrls.firstOrNull().orEmpty())
+                put("artworkUrl", p.artworkUrl); put("itunesId", p.itunesId)
             })
         }
         context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE).edit().putString(KEY_FAV_PODCASTS_V2, arr.toString()).apply()
@@ -1391,6 +1766,7 @@ object RadioCommander {
     val currentArtworkUrl: String get() = currentArtUrl
     val currentLiveTrackTitle: String get() = statusDetail
 
+    private var currentStreamVariants: List<StreamVariant> = emptyList()
     private var currentStreamQueue: List<String> = emptyList()
     private var currentStreamIndex: Int = 0
     private var currentArtBytes: ByteArray? = null
@@ -1451,6 +1827,73 @@ object RadioCommander {
             JoiAssistant.init(app)
             mainHandler.postDelayed(progressSaveRunnable, 2000L)
         }
+    }
+
+    fun getCurrentStreamQualityLabel(): String {
+        if (currentPodcastPreset != null) return "PODCAST"
+        val v = currentStreamVariants.getOrNull(currentStreamIndex)
+        if (v != null) {
+            return if (currentStreamVariants.size > 1) "${v.label} (${currentStreamIndex + 1}/${currentStreamVariants.size})" else v.label
+        }
+        return "128k LIVE"
+    }
+
+    fun getCurrentStreamShortBadge(): String {
+        if (currentPodcastPreset != null) return "RSS"
+        val v = currentStreamVariants.getOrNull(currentStreamIndex)
+        return v?.label ?: "128k MP3"
+    }
+
+    fun getAvailableStreamVariants(): List<StreamVariant> = currentStreamVariants
+
+    fun selectStreamQualityIndex(index: Int): String {
+        if (currentPodcastPreset != null || currentStreamVariants.isEmpty()) return getCurrentStreamShortBadge()
+        val safeIdx = index.coerceIn(0, currentStreamVariants.size - 1)
+        currentStreamIndex = safeIdx
+        val chosen = currentStreamVariants.get(safeIdx)
+        val stName = currentStationTitle
+        val stSub = currentStationSubtitle
+        playUrlInternal(
+            url = chosen.url,
+            title = stName,
+            sub = stSub,
+            artBytes = currentArtBytes,
+            seekMs = 0L,
+            artUrl = currentArtUrl,
+            description = "",
+            stationOrShow = stName,
+            isPodcast = false
+        )
+        notifyUiState()
+        return getCurrentStreamQualityLabel()
+    }
+
+    fun cycleStreamQuality(): String {
+        if (currentPodcastPreset != null) return "Podcast"
+        if (currentStreamVariants.size <= 1) {
+            val stName = currentStationTitle
+            scope.launch(Dispatchers.IO) {
+                val hits = searchRadioBrowserStations(stName, limit = 8)
+                val extra = hits.flatMap { it.variants }
+                if (extra.size > 1) {
+                    withContext(Dispatchers.Main) {
+                        val merged = (currentStreamVariants + extra).distinctBy { it.label }
+                        currentStreamVariants = merged
+                        currentStreamQueue = merged.map { it.url }
+                        if (merged.size > 1) selectStreamQualityIndex((currentStreamIndex + 1) % merged.size)
+                    }
+                }
+            }
+            return "${getCurrentStreamShortBadge()} (jedyny dostępny strumień tej stacji)"
+        }
+        val nextIdx = (currentStreamIndex + 1) % currentStreamVariants.size
+        return selectStreamQualityIndex(nextIdx)
+    }
+
+    fun getCurrentRadioEpgCard(): String {
+        val stName = currentStationTitle.ifBlank { channelTitle }
+        val stSub = currentStationSubtitle
+        return RadioEpgEngine.buildEpgCardText(stName, stSub, getCurrentStreamQualityLabel())
     }
 
     fun isCarUiMode(ctx: Context): Boolean = try {
@@ -1554,7 +1997,7 @@ object RadioCommander {
         }
         val onlineHit = currentOnlineRadioHit
         if (onlineHit != null && onlineHit.streamUrl.startsWith("http")) {
-            playUrlInternal(onlineHit.streamUrl, onlineHit.name, onlineHit.subtitle, currentArtBytes, 0L, onlineHit.artworkUrl)
+            playUrlInternal(onlineHit.streamUrl, onlineHit.name, onlineHit.subtitle, currentArtBytes, 0L, onlineHit.artworkUrl, "", onlineHit.name, false)
             return
         }
         val radio = lastActiveRadioPreset ?: Catalog.radios.firstOrNull { "R:${it.name}" == activeId }
@@ -1688,7 +2131,7 @@ object RadioCommander {
         player?.let { return it }
 
         val httpFactory = DefaultHttpDataSource.Factory()
-            .setUserAgent("Mozilla/5.0 (Linux; Android 14) MajsterRadio/2.7")
+            .setUserAgent("Mozilla/5.0 (Linux; Android 14) MajsterRadio/2.8")
             .setAllowCrossProtocolRedirects(true)
             .setConnectTimeoutMs(12000)
             .setReadTimeoutMs(18000)
@@ -1728,7 +2171,9 @@ object RadioCommander {
             override fun onMediaMetadataChanged(mediaMetadata: MediaMetadata) {
                 if (currentPodcastPreset == null) {
                     val liveTrack = mediaMetadata.title?.toString()?.trim().orEmpty()
-                    if (liveTrack.length > 2 && !liveTrack.equals(channelTitle, ignoreCase = true)) {
+                    val stName = currentStationTitle
+                    if (liveTrack.length > 2 && !liveTrack.equals(stName, ignoreCase = true)) {
+                        RadioEpgEngine.recordLiveRds(stName, liveTrack)
                         statusDetail = "NA ŻYWO: $liveTrack"
                         notifyUiState()
                     }
@@ -1739,7 +2184,7 @@ object RadioCommander {
                 saveSnapshotNow()
                 if (currentStreamIndex + 1 < currentStreamQueue.size) {
                     currentStreamIndex++
-                    playUrlInternal(currentStreamQueue.get(currentStreamIndex), channelTitle, frequencyTag, currentArtBytes, 0L, currentArtUrl)
+                    playUrlInternal(currentStreamQueue.get(currentStreamIndex), channelTitle, frequencyTag, currentArtBytes, 0L, currentArtUrl, "", channelTitle, currentPodcastPreset != null)
                 } else {
                     isPlaying = false
                     waitingForNetworkRecovery = true
@@ -1819,7 +2264,7 @@ object RadioCommander {
     fun setAudioDucked(ducked: Boolean) {
         audioDuckedState = ducked
         mainHandler.post {
-            player?.volume = if (ducked) (userGain * 0.16f).coerceAtLeast(0.04f) else userGain
+            player?.volume = if (ducked) (userGain * 0.22f).coerceAtLeast(0.05f) else userGain
         }
     }
 
@@ -1869,6 +2314,23 @@ object RadioCommander {
         notifyUiState()
     }
 
+    private fun applyRadioVariantsForStation(name: String, urls: List<String>, explicitVariants: List<StreamVariant> = emptyList()) {
+        val resolved = when {
+            explicitVariants.isNotEmpty() -> explicitVariants
+            else -> {
+                val known = OnlineCatalogRepository.getKnownVariantsForRadio(name, urls.firstOrNull().orEmpty())
+                if (known.isNotEmpty()) known
+                else urls.map { StreamVariant(OnlineCatalogRepository.inferQualityLabel(it, 128, ""), it, 128, "MP3") }
+            }
+        }
+        currentStreamVariants = resolved
+        currentStreamQueue = resolved.map { it.url }.ifEmpty { urls }
+        currentStreamIndex = 0
+        scope.launch(Dispatchers.IO) {
+            RadioEpgEngine.refreshOnlineEpgAsync(name, httpClient)
+        }
+    }
+
     fun buildPlayableMediaItem(
         mediaId: String,
         streamUrl: String,
@@ -1877,12 +2339,18 @@ object RadioCommander {
         artBytes: ByteArray?,
         artUrl: String = "",
         description: String = "",
-        stationOrShow: String = ""
+        stationOrShow: String = "",
+        isPodcast: Boolean = false
     ): MediaItem {
         val extras = Bundle().apply {
-            if (description.isNotBlank()) {
+            putBoolean("is_podcast", isPodcast)
+            putString("station_name", stationOrShow.ifBlank { title })
+            if (isPodcast && description.isNotBlank()) {
                 putString("full_description", description)
                 putString("short_description", description.take(220))
+            } else if (!isPodcast) {
+                putString("stream_quality_label", getCurrentStreamShortBadge())
+                putInt("variants_count", currentStreamVariants.size)
             }
         }
         val metaBuilder = MediaMetadata.Builder()
@@ -1891,7 +2359,7 @@ object RadioCommander {
             .setStation(stationOrShow.ifBlank { title })
             .setDisplayTitle(title)
             .setSubtitle(subtitle)
-            .setDescription(description)
+            .setDescription(if (isPodcast) description else "")
             .setExtras(extras)
             .setIsPlayable(true)
             .setIsBrowsable(false)
@@ -1913,7 +2381,8 @@ object RadioCommander {
         seekMs: Long,
         artUrl: String = "",
         description: String = "",
-        stationOrShow: String = ""
+        stationOrShow: String = "",
+        isPodcast: Boolean = false
     ) {
         val ctx = appContext ?: return
         waitingForNetworkRecovery = false
@@ -1923,10 +2392,10 @@ object RadioCommander {
         currentArtUrl = artUrl
         syncPreferredBluetoothDeviceOnPlayer()
 
-        val item = buildPlayableMediaItem(url, url, title, sub, currentArtBytes, artUrl, description, stationOrShow)
+        val item = buildPlayableMediaItem(url, url, title, sub, currentArtBytes, artUrl, description, stationOrShow, isPodcast)
         exo.setMediaItem(item)
         exo.prepare()
-        exo.volume = if (audioDuckedState) (userGain * 0.16f).coerceAtLeast(0.04f) else userGain
+        exo.volume = if (audioDuckedState) (userGain * 0.22f).coerceAtLeast(0.05f) else userGain
         if (seekMs > 3000L) exo.seekTo(seekMs)
 
         if (btVoiceSessionInProgress && JoiAssistant.isSessionActive) {
@@ -2004,8 +2473,8 @@ object RadioCommander {
         frequencyTag = "FM • ${preset.code.uppercase(Locale.ROOT)}"
         channelTitle = preset.name
         statusDetail = "${preset.subtitle} • NA ŻYWO"
-        currentStreamQueue = preset.directUrls
-        currentStreamIndex = 0
+        applyRadioVariantsForStation(preset.name, preset.directUrls, preset.qualityVariants)
+
         appContext?.let { ctx ->
             FavoritesAndRecentsStore.recordRecentRadio(ctx, preset.name, preset.subtitle, preset.directUrls.firstOrNull().orEmpty(), preset.artworkUrl, true)
             onAutoCatalogChanged?.invoke()
@@ -2014,7 +2483,7 @@ object RadioCommander {
         currentArtBytes = art
         currentArtUrl = preset.artworkUrl
         notifyUiState()
-        return buildPlayableMediaItem("radio:${preset.name}", preset.directUrls.first(), preset.name, preset.subtitle, art, preset.artworkUrl, "", preset.name)
+        return buildPlayableMediaItem("radio:${preset.name}", currentStreamQueue.first(), preset.name, preset.subtitle, art, preset.artworkUrl, "", preset.name, false)
     }
 
     suspend fun prepareOnlineRadioStateForAuto(name: String, subtitle: String, streamUrl: String, artworkUrl: String = ""): MediaItem {
@@ -2024,6 +2493,7 @@ object RadioCommander {
         if (ctx != null && artworkUrl.startsWith("http")) {
             scope.launch(Dispatchers.IO) { OnlineArtworkCache.fetchAndCacheBytes(ctx, artworkUrl, 256) }
         }
+        val knownVars = OnlineCatalogRepository.getKnownVariantsForRadio(name, streamUrl)
 
         return withContext(Dispatchers.Main) {
             saveSnapshotNow()
@@ -2032,13 +2502,12 @@ object RadioCommander {
             currentEpisodeItem = null
             lastActiveRadioPreset = null
             lastCustomRadioQuery = name
-            currentOnlineRadioHit = OnlineRadioHit(name, streamUrl, subtitle, artworkUrl)
+            currentOnlineRadioHit = OnlineRadioHit(name, streamUrl, subtitle, artworkUrl, knownVars)
             activeId = ""
             frequencyTag = "ONLINE • LIVE"
             channelTitle = name
             statusDetail = subtitle.ifBlank { "Polskie Radio Online" }
-            currentStreamQueue = listOf(streamUrl)
-            currentStreamIndex = 0
+            applyRadioVariantsForStation(name, listOf(streamUrl), knownVars)
             ctx?.let { c ->
                 FavoritesAndRecentsStore.recordRecentRadio(c, name, subtitle.ifBlank { "Polskie Radio Online" }, streamUrl, artworkUrl, false)
                 onAutoCatalogChanged?.invoke()
@@ -2048,12 +2517,14 @@ object RadioCommander {
             notifyUiState()
             buildPlayableMediaItem(
                 mediaId = "online_radio:${URLEncoder.encode(name, "UTF-8")}:::${URLEncoder.encode(streamUrl, "UTF-8")}",
-                streamUrl = streamUrl,
+                streamUrl = currentStreamQueue.firstOrNull() ?: streamUrl,
                 title = name,
                 subtitle = subtitle.ifBlank { "Polskie Radio Online" },
                 artBytes = instantArtBytes,
                 artUrl = artworkUrl,
-                stationOrShow = name
+                description = "",
+                stationOrShow = name,
+                isPodcast = false
             )
         }
     }
@@ -2074,6 +2545,7 @@ object RadioCommander {
             currentPodcastPreset = preset
             currentEpisodeItem = ep
             currentOnlineRadioHit = null
+            currentStreamVariants = emptyList()
             activeId = "P:${preset.name}"
             frequencyTag = "PODCAST • RSS"
             channelTitle = preset.name
@@ -2093,7 +2565,8 @@ object RadioCommander {
                 artBytes = instantArtBytes,
                 artUrl = artUrl,
                 description = ep.description,
-                stationOrShow = preset.name
+                stationOrShow = preset.name,
+                isPodcast = true
             )
             item to resumeMs
         }
@@ -2109,6 +2582,7 @@ object RadioCommander {
         lastCustomRadioQuery = null
         activeId = "R:${preset.name}"
         frequencyTag = "FM • ${preset.code.uppercase(Locale.ROOT)}"
+        applyRadioVariantsForStation(preset.name, preset.directUrls, preset.qualityVariants)
         updateStatus(preset.name, "${preset.subtitle} • TRANSMISJA LIVE")
         if (speakConfirm) speak("Włączam ${preset.name}")
 
@@ -2119,10 +2593,8 @@ object RadioCommander {
         val art = CarArtGenerator.getRadioLogoBytes(preset)
         currentArtBytes = art
         currentArtUrl = preset.artworkUrl
-        if (preset.directUrls.isNotEmpty()) {
-            currentStreamQueue = preset.directUrls
-            currentStreamIndex = 0
-            playUrlInternal(preset.directUrls.first(), preset.name, preset.subtitle, art, 0L, preset.artworkUrl, "", preset.name)
+        if (currentStreamQueue.isNotEmpty()) {
+            playUrlInternal(currentStreamQueue.first(), preset.name, preset.subtitle, art, 0L, preset.artworkUrl, "", preset.name, false)
         } else {
             playOnlineRadioByName(preset.name, speakConfirm = false)
         }
@@ -2153,12 +2625,11 @@ object RadioCommander {
         val displayTitle = query.trim().ifBlank { "Radio" }
         updateStatus(displayTitle, "Wyszukiwanie stacji $displayTitle...")
         scope.launch {
-            val hits = withContext(Dispatchers.IO) { searchRadioBrowserStations(query, limit = 6) }
+            val hits = withContext(Dispatchers.IO) { searchRadioBrowserStations(query, limit = 10) }
             if (hits.isNotEmpty()) {
                 val best = hits.first()
                 currentOnlineRadioHit = best
-                currentStreamQueue = hits.map { it.streamUrl }
-                currentStreamIndex = 0
+                applyRadioVariantsForStation(best.name, listOf(best.streamUrl), best.variants)
                 statusDetail = "${best.subtitle} • NA ŻYWO"
                 val ctx = appContext
                 val art = (if (ctx != null) OnlineArtworkCache.getCachedBytes(ctx, best.artworkUrl) else null)
@@ -2174,7 +2645,7 @@ object RadioCommander {
                 }
                 if (speakConfirm) speak("Włączam ${best.name}")
                 notifyUiState()
-                playUrlInternal(best.streamUrl, best.name, best.subtitle, art, 0L, best.artworkUrl, "", best.name)
+                playUrlInternal(currentStreamQueue.firstOrNull() ?: best.streamUrl, best.name, best.subtitle, art, 0L, best.artworkUrl, "", best.name, false)
             } else {
                 updateStatus("BRAK SYGNAŁU", "Nie znaleziono stacji: $query")
             }
@@ -2201,9 +2672,11 @@ object RadioCommander {
                 playRadioPreset(catMatch, speakConfirm)
                 return
             } else if (nextFav.streamUrl.startsWith("http")) {
-                currentOnlineRadioHit = OnlineRadioHit(nextFav.name, nextFav.streamUrl, nextFav.subtitle, nextFav.artworkUrl)
+                val vars = OnlineCatalogRepository.getKnownVariantsForRadio(nextFav.name, nextFav.streamUrl)
+                currentOnlineRadioHit = OnlineRadioHit(nextFav.name, nextFav.streamUrl, nextFav.subtitle, nextFav.artworkUrl, vars)
+                applyRadioVariantsForStation(nextFav.name, listOf(nextFav.streamUrl), vars)
                 val art = CarArtGenerator.getOnlineStationFallbackBytes(nextFav.name)
-                playUrlInternal(nextFav.streamUrl, nextFav.name, nextFav.subtitle, art, 0L, nextFav.artworkUrl, "", nextFav.name)
+                playUrlInternal(nextFav.streamUrl, nextFav.name, nextFav.subtitle, art, 0L, nextFav.artworkUrl, "", nextFav.name, false)
                 return
             }
         }
@@ -2223,9 +2696,11 @@ object RadioCommander {
                 playRadioPreset(catMatch, speakConfirm)
                 return
             } else if (prevFav.streamUrl.startsWith("http")) {
-                currentOnlineRadioHit = OnlineRadioHit(prevFav.name, prevFav.streamUrl, prevFav.subtitle, prevFav.artworkUrl)
+                val vars = OnlineCatalogRepository.getKnownVariantsForRadio(prevFav.name, prevFav.streamUrl)
+                currentOnlineRadioHit = OnlineRadioHit(prevFav.name, prevFav.streamUrl, prevFav.subtitle, prevFav.artworkUrl, vars)
+                applyRadioVariantsForStation(prevFav.name, listOf(prevFav.streamUrl), vars)
                 val art = CarArtGenerator.getOnlineStationFallbackBytes(prevFav.name)
-                playUrlInternal(prevFav.streamUrl, prevFav.name, prevFav.subtitle, art, 0L, prevFav.artworkUrl, "", prevFav.name)
+                playUrlInternal(prevFav.streamUrl, prevFav.name, prevFav.subtitle, art, 0L, prevFav.artworkUrl, "", prevFav.name, false)
                 return
             }
         }
@@ -2273,6 +2748,7 @@ object RadioCommander {
         currentPodcastPreset = preset
         currentEpisodeItem = ep
         currentOnlineRadioHit = null
+        currentStreamVariants = emptyList()
         activeId = "P:${preset.name}"
         frequencyTag = "PODCAST • RSS"
 
@@ -2288,7 +2764,7 @@ object RadioCommander {
         val resumeTag = if (resumeMs > 10000L) " (od ${resumeMs / 60000L} min)" else ""
         updateStatus(preset.name, "ODCINEK$resumeTag: ${ep.title}")
         if (speakConfirm) speak("Odtwarzam ${preset.name}")
-        playUrlInternal(ep.audioUrl, ep.title, preset.name, art, resumeMs, artUrl, ep.description, preset.name)
+        playUrlInternal(ep.audioUrl, ep.title, preset.name, art, resumeMs, artUrl, ep.description, preset.name, true)
 
         if (artUrl.startsWith("http")) {
             scope.launch(Dispatchers.IO) { OnlineArtworkCache.fetchAndCacheBytes(ctx, artUrl, 256) }
@@ -2336,13 +2812,13 @@ object RadioCommander {
         JoiAssistant.handleTextCommand(ctx, rawText)
     }
 
-    fun searchRadioBrowserStations(query: String, limit: Int = 12): List<OnlineRadioHit> {
+    fun searchRadioBrowserStations(query: String, limit: Int = 18): List<OnlineRadioHit> {
         val mirrors = listOf("de1.api.radio-browser.info", "fi1.api.radio-browser.info", "at1.api.radio-browser.info")
         val enc = URLEncoder.encode(query, "UTF-8")
         for (host in mirrors) {
             try {
                 val url = "https://$host/json/stations/search?name=$enc&countrycode=PL&hidebroken=true&order=clickcount&reverse=true&limit=$limit"
-                val req = Request.Builder().url(url).header("User-Agent", "MajsterRadio/2.7").build()
+                val req = Request.Builder().url(url).header("User-Agent", "MajsterRadio/2.8").build()
                 httpClient.newCall(req).execute().use { resp ->
                     if (resp.isSuccessful) {
                         val parsed = OnlineCatalogRepository.parseRadioBrowserArray(resp.body?.string().orEmpty())
@@ -2358,7 +2834,7 @@ object RadioCommander {
         return try {
             val enc = URLEncoder.encode(query, "UTF-8")
             val url = "https://itunes.apple.com/search?term=$enc&media=podcast&country=PL&limit=6"
-            val req = Request.Builder().url(url).header("User-Agent", "MajsterRadio/2.7").build()
+            val req = Request.Builder().url(url).header("User-Agent", "MajsterRadio/2.8").build()
             httpClient.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) return null
                 val results = JSONObject(resp.body?.string().orEmpty()).optJSONArray("results") ?: return null
@@ -2376,7 +2852,7 @@ object RadioCommander {
         try {
             val req = Request.Builder()
                 .url(rssUrl)
-                .header("User-Agent", "Mozilla/5.0 MajsterRadio/2.7")
+                .header("User-Agent", "Mozilla/5.0 MajsterRadio/2.8")
                 .header("Accept", "application/rss+xml, application/xml, text/xml, */*")
                 .build()
             httpClient.newCall(req).execute().use { resp ->
@@ -2490,6 +2966,7 @@ class PlaybackService : MediaLibraryService() {
 
         private const val ACTION_TOGGLE_FAVORITE_AUTO = "pl.majsterradio.ACTION_TOGGLE_FAVORITE"
         private const val ACTION_TOGGLE_FAVORITE_UI = "ACTION_TOGGLE_FAVORITE"
+        private const val ACTION_CYCLE_QUALITY = "ACTION_CYCLE_QUALITY"
 
         private const val EXTRA_SEARCH_SUPPORTED = "android.media.browse.SEARCH_SUPPORTED"
         private const val EXTRA_STYLE_SUPPORTED = "android.media.browse.CONTENT_STYLE_SUPPORTED"
@@ -2517,6 +2994,7 @@ class PlaybackService : MediaLibraryService() {
                 val sessionCommands = base.availableSessionCommands.buildUpon()
                     .add(SessionCommand(ACTION_TOGGLE_FAVORITE_AUTO, Bundle.EMPTY))
                     .add(SessionCommand(ACTION_TOGGLE_FAVORITE_UI, Bundle.EMPTY))
+                    .add(SessionCommand(ACTION_CYCLE_QUALITY, Bundle.EMPTY))
                     .build()
                 return MediaSession.ConnectionResult.AcceptedResultBuilder(session)
                     .setAvailableSessionCommands(sessionCommands)
@@ -2532,9 +3010,13 @@ class PlaybackService : MediaLibraryService() {
                 args: Bundle
             ): ListenableFuture<SessionResult> {
                 if (customCommand.customAction == ACTION_TOGGLE_FAVORITE_AUTO || customCommand.customAction == ACTION_TOGGLE_FAVORITE_UI) {
-                    RadioCommander.toggleCurrentItemFavorite(this@PlaybackService)
+                    val nowFav = RadioCommander.toggleCurrentItemFavorite(this@PlaybackService)
                     updateFavoriteLayoutAndNotifyBrowsers()
-                    return Futures.immediateFuture(SessionResult(SessionResult.RESULT_SUCCESS))
+                    return Futures.immediateFuture(SessionResult(SessionResult.RESULT_SUCCESS, Bundle().apply { putBoolean("is_fav", nowFav) }))
+                }
+                if (customCommand.customAction == ACTION_CYCLE_QUALITY) {
+                    val label = RadioCommander.cycleStreamQuality()
+                    return Futures.immediateFuture(SessionResult(SessionResult.RESULT_SUCCESS, Bundle().apply { putString("quality_label", label) }))
                 }
                 return super.onCustomCommand(session, controller, customCommand, args)
             }
@@ -2625,7 +3107,7 @@ class PlaybackService : MediaLibraryService() {
                     val future = SettableFuture.create<LibraryResult<ImmutableList<MediaItem>>>()
                     serviceScope.launch {
                         val channels = OnlineCatalogRepository.getPodcastsForCategory(this@PlaybackService, catId)
-                        val out = channels.take(80).map { pod -> buildPodcastChannelBrowsableItem(pod) }
+                        val out = channels.take(70).map { pod -> buildPodcastChannelBrowsableItem(pod) }
                         future.set(LibraryResult.ofItemList(ImmutableList.copyOf(paginate(out, page, pageSize)), params))
                     }
                     return future
@@ -2649,6 +3131,7 @@ class PlaybackService : MediaLibraryService() {
                                 if (ep.durationLabel.isNotBlank()) append(" • ${ep.durationLabel}")
                             }
                             val epExtras = Bundle().apply {
+                                putBoolean("is_podcast", true)
                                 putString("full_description", ep.description)
                                 putString("short_description", ep.description.take(220))
                             }
@@ -2734,6 +3217,7 @@ class PlaybackService : MediaLibraryService() {
                                     .setTitle(s.episodeTitle)
                                     .setArtist(s.podcastName)
                                     .setSubtitle("${s.podcastName} • ↺ od $min min")
+                                    .setExtras(Bundle().apply { putBoolean("is_podcast", true) })
                                     .setIsBrowsable(false)
                                     .setIsPlayable(true)
                                 if (httpsArt != null) meta.setArtworkUri(Uri.parse(httpsArt))
@@ -2748,13 +3232,13 @@ class PlaybackService : MediaLibraryService() {
                             Catalog.podcasts.take(6).forEach { p -> items.add(buildPodcastChannelBrowsableItem(p)) }
                         }
                     }
+                    // WYLACZNIE kategorie tematyczne pod_cat:* (bez pojedynczych podcastow na pasku kategorii!)
                     POD_SUB_CATALOG -> {
                         val topIcon = CarArtGenerator.getTabIconPngBytes(CarArtGenerator.ICON_TOP)
                         val podIcon = CarArtGenerator.getTabIconPngBytes(CarArtGenerator.ICON_PODCAST)
                         OnlineCatalogRepository.podcastCategories.forEachIndexed { idx, cat ->
                             items.add(browsableTabOrFolder("pod_cat:${cat.id}", cat.title, cat.subtitle, MediaMetadata.MEDIA_TYPE_FOLDER_PODCASTS, STYLE_GRID, STYLE_LIST, if (idx == 0) topIcon else podIcon, "Polskie Podcasty — Kategorie"))
                         }
-                        Catalog.podcasts.forEach { p -> items.add(buildPodcastChannelBrowsableItem(p, groupTitle = "Wybrane Kanały Startowe")) }
                     }
                 }
                 return Futures.immediateFuture(LibraryResult.ofItemList(ImmutableList.copyOf(paginate(items, page, pageSize)), params))
@@ -2905,32 +3389,39 @@ class PlaybackService : MediaLibraryService() {
     }
 
     private fun performAutoLibrarySearch(rawQuery: String, playablePodcastsForAppSearch: Boolean): List<MediaItem> {
-        val q = rawQuery.trim()
+        val rawTrim = rawQuery.trim()
+        val radioOnly = rawTrim.startsWith("RADIO::", ignoreCase = true)
+        val podOnly = rawTrim.startsWith("PODCAST::", ignoreCase = true)
+        val q = rawTrim.removePrefix("RADIO::").removePrefix("PODCAST::").trim()
         val norm = normalizePl(q)
         if (norm.isBlank()) return Catalog.radios.take(8).map { buildRadioPlayableItem(it, groupTitle = "Stacje radiowe") }
         val out = mutableListOf<MediaItem>()
 
-        Catalog.radios.filter { r ->
-            normalizePl(r.name).contains(norm) || normalizePl(r.subtitle).contains(norm) || r.keywords.any { it.contains(norm) || norm.contains(it) }
-        }.forEach { out.add(buildRadioPlayableItem(it, groupTitle = "Stacje radiowe")) }
+        if (!podOnly) {
+            Catalog.radios.filter { r ->
+                normalizePl(r.name).contains(norm) || normalizePl(r.subtitle).contains(norm) || r.keywords.any { it.contains(norm) || norm.contains(it) }
+            }.forEach { out.add(buildRadioPlayableItem(it, groupTitle = "Stacje radiowe")) }
 
-        RadioCommander.searchRadioBrowserStations(q, limit = 16).forEach { hit ->
-            val exists = out.any { normalizePl(it.mediaMetadata.title?.toString()) == normalizePl(hit.name) }
-            if (!exists) out.add(buildOnlineRadioPlayableItem(hit.name, hit.subtitle, hit.streamUrl, hit.artworkUrl, groupTitle = "Stacje radiowe"))
+            RadioCommander.searchRadioBrowserStations(q, limit = 16).forEach { hit ->
+                val exists = out.any { normalizePl(it.mediaMetadata.title?.toString()) == normalizePl(hit.name) }
+                if (!exists) out.add(buildOnlineRadioPlayableItem(hit.name, hit.subtitle, hit.streamUrl, hit.artworkUrl, groupTitle = "Stacje radiowe"))
+            }
         }
 
-        Catalog.podcasts.filter { p ->
-            normalizePl(p.name).contains(norm) || normalizePl(p.subtitle).contains(norm) || p.keywords.any { it.contains(norm) || norm.contains(it) }
-        }.forEach { p ->
-            if (playablePodcastsForAppSearch) out.add(buildPodcastSearchPlayableItem(p))
-            else out.add(buildPodcastChannelBrowsableItem(p, groupTitle = "Polskie Podcasty"))
-        }
+        if (!radioOnly) {
+            Catalog.podcasts.filter { p ->
+                normalizePl(p.name).contains(norm) || normalizePl(p.subtitle).contains(norm) || p.keywords.any { it.contains(norm) || norm.contains(it) }
+            }.forEach { p ->
+                if (playablePodcastsForAppSearch) out.add(buildPodcastSearchPlayableItem(p))
+                else out.add(buildPodcastChannelBrowsableItem(p, groupTitle = "Polskie Podcasty"))
+            }
 
-        OnlineCatalogRepository.searchItunesPodcastsOnline(q, limit = 16, strictPolishOnly = true).forEach { pod ->
-            val exists = out.any { normalizePl(it.mediaMetadata.title?.toString()) == normalizePl(pod.name) }
-            if (!exists) {
-                if (playablePodcastsForAppSearch) out.add(buildPodcastSearchPlayableItem(pod))
-                else out.add(buildPodcastChannelBrowsableItem(pod, groupTitle = "Polskie Podcasty"))
+            OnlineCatalogRepository.searchItunesPodcastsOnline(q, limit = 16, strictPolishOnly = true).forEach { pod ->
+                val exists = out.any { normalizePl(it.mediaMetadata.title?.toString()) == normalizePl(pod.name) }
+                if (!exists) {
+                    if (playablePodcastsForAppSearch) out.add(buildPodcastSearchPlayableItem(pod))
+                    else out.add(buildPodcastChannelBrowsableItem(pod, groupTitle = "Polskie Podcasty"))
+                }
             }
         }
 
@@ -2942,6 +3433,7 @@ class PlaybackService : MediaLibraryService() {
             .setTitle(p.name)
             .setArtist(p.name)
             .setSubtitle("▶ Najnowszy odcinek • ${p.subtitle}")
+            .setExtras(Bundle().apply { putBoolean("is_podcast", true) })
             .setIsBrowsable(false)
             .setIsPlayable(true)
         val cachedBytes = OnlineArtworkCache.getCachedBytes(this, p.artworkUrl)
@@ -2958,13 +3450,17 @@ class PlaybackService : MediaLibraryService() {
 
     private fun buildRadioPlayableItem(r: RadioPreset, groupTitle: String? = null): MediaItem {
         val art = CarArtGenerator.getRadioLogoBytes(r)
+        val extras = Bundle().apply {
+            putBoolean("is_podcast", false)
+            if (!groupTitle.isNullOrBlank()) putString(EXTRA_GROUP_TITLE_HINT, groupTitle)
+        }
         val meta = MediaMetadata.Builder()
             .setTitle(r.name)
             .setSubtitle(r.subtitle)
             .setArtworkData(art, MediaMetadata.PICTURE_TYPE_FRONT_COVER)
+            .setExtras(extras)
             .setIsBrowsable(false)
             .setIsPlayable(true)
-        if (!groupTitle.isNullOrBlank()) meta.setExtras(Bundle().apply { putString(EXTRA_GROUP_TITLE_HINT, groupTitle) })
         return MediaItem.Builder().setMediaId("radio:${r.name}").setMediaMetadata(meta.build()).build()
     }
 
@@ -2973,9 +3469,14 @@ class PlaybackService : MediaLibraryService() {
         val encSub = URLEncoder.encode(subtitle, "UTF-8")
         val encUrl = URLEncoder.encode(streamUrl, "UTF-8")
         val encArt = URLEncoder.encode(artworkUrl, "UTF-8")
+        val extras = Bundle().apply {
+            putBoolean("is_podcast", false)
+            if (!groupTitle.isNullOrBlank()) putString(EXTRA_GROUP_TITLE_HINT, groupTitle)
+        }
         val meta = MediaMetadata.Builder()
             .setTitle(name)
             .setSubtitle(subtitle.ifBlank { "Polskie Radio Online" })
+            .setExtras(extras)
             .setIsBrowsable(false)
             .setIsPlayable(true)
         val cachedBytes = OnlineArtworkCache.getCachedBytes(this, artworkUrl)
@@ -2984,12 +3485,12 @@ class PlaybackService : MediaLibraryService() {
             artworkUrl.startsWith("https://") -> meta.setArtworkUri(Uri.parse(artworkUrl))
             else -> meta.setArtworkData(CarArtGenerator.getOnlineStationFallbackBytes(name), MediaMetadata.PICTURE_TYPE_FRONT_COVER)
         }
-        if (!groupTitle.isNullOrBlank()) meta.setExtras(Bundle().apply { putString(EXTRA_GROUP_TITLE_HINT, groupTitle) })
         return MediaItem.Builder().setMediaId("online_radio:$encName:::$encSub:::$encUrl:::$encArt").setMediaMetadata(meta.build()).build()
     }
 
     private fun buildPodcastChannelBrowsableItem(p: PodcastPreset, groupTitle: String? = null): MediaItem {
         val extras = Bundle().apply {
+            putBoolean("is_podcast", true)
             putInt(EXTRA_PLAYABLE_HINT, STYLE_LIST)
             if (!groupTitle.isNullOrBlank()) putString(EXTRA_GROUP_TITLE_HINT, groupTitle)
         }
@@ -3174,12 +3675,14 @@ class VoiceGuardService : Service() {
         workerThread = Thread {
             val sr = 16000
             val minBuf = AudioRecord.getMinBufferSize(sr, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT).coerceAtLeast(3200)
-            val frame = ShortArray(1024)
-            var rollingFloor = 0.016f
+            // Szybkie ramki 512 probek (32 ms) — 3 ramki = 96 ms reakcji, nie ucina slowa "Joi"!
+            val frame = ShortArray(512)
+            var rollingFloor = 0.014f
 
             while (running && !Thread.currentThread().isInterrupted) {
-                if (JoiAssistant.isSessionActive) {
-                    try { Thread.sleep(300) } catch (_: InterruptedException) { break }
+                // Czekamy az Joi calkowicie skonczy sluchac/mowic + 1.4 s bufora ochronnego
+                if (JoiAssistant.isSessionActive || SystemClock.elapsedRealtime() - JoiAssistant.lastSessionEndedElapsedMs < 1400L) {
+                    try { Thread.sleep(160) } catch (_: InterruptedException) { break }
                     continue
                 }
 
@@ -3195,7 +3698,7 @@ class VoiceGuardService : Service() {
 
                 if (rec == null || rec.state != AudioRecord.STATE_INITIALIZED) {
                     runCatching { rec?.release() }
-                    try { Thread.sleep(1000) } catch (_: InterruptedException) { break }
+                    try { Thread.sleep(900) } catch (_: InterruptedException) { break }
                     continue
                 }
 
@@ -3207,25 +3710,33 @@ class VoiceGuardService : Service() {
                 var triggeredWake = false
                 try {
                     rec.startRecording()
-                    var speechFrames = 0
+                    var voiceFrames = 0
                     while (running && !Thread.currentThread().isInterrupted && !JoiAssistant.isSessionActive) {
                         val n = rec.read(frame, 0, frame.size)
                         if (n <= 0) continue
                         var sumSq = 0.0
+                        var zeroCrossings = 0
+                        var prevSample = frame.get(0).toInt()
                         for (i in 0 until n) {
-                            val v = frame.get(i) / 32768.0
+                            val cur = frame.get(i).toInt()
+                            if ((cur >= 0 && prevSample < 0) || (cur < 0 && prevSample >= 0)) zeroCrossings++
+                            prevSample = cur
+                            val v = cur / 32768.0
                             sumSq += v * v
                         }
                         val rms = sqrt(sumSq / n).toFloat()
-                        if (rms > (rollingFloor * 3.1f).coerceAtLeast(0.042f)) {
-                            speechFrames++
-                            if (speechFrames >= 7) {
+                        val zcr = zeroCrossings.toFloat() / n.toFloat()
+                        // Pasmo ludzkiej mowy (zcr 0.025..0.38 odrzuca gluche stukniecia i wysoki szum)
+                        val isSpeechBand = zcr in 0.025f..0.38f
+                        if (isSpeechBand && rms > (rollingFloor * 2.5f).coerceAtLeast(0.026f)) {
+                            voiceFrames++
+                            if (voiceFrames >= 3) {
                                 triggeredWake = true
                                 break
                             }
                         } else {
-                            speechFrames = 0
-                            rollingFloor = (rollingFloor * 0.96f + rms * 0.04f).coerceIn(0.008f, 0.08f)
+                            voiceFrames = 0
+                            rollingFloor = (rollingFloor * 0.96f + rms * 0.04f).coerceIn(0.007f, 0.07f)
                         }
                     }
                     runCatching { rec.stop() }
@@ -3238,7 +3749,10 @@ class VoiceGuardService : Service() {
 
                 if (triggeredWake && running) {
                     JoiAssistant.onBackgroundWakeDetected(applicationContext)
-                    try { Thread.sleep(2400) } catch (_: InterruptedException) { break }
+                    // Nie otwieramy ponownie AudioRecord dopoki sesja Joi sie nie zakonczy
+                    while (running && (JoiAssistant.isSessionActive || SystemClock.elapsedRealtime() - JoiAssistant.lastSessionEndedElapsedMs < 1400L)) {
+                        try { Thread.sleep(160) } catch (_: InterruptedException) { break }
+                    }
                 }
             }
         }.apply { start() }
