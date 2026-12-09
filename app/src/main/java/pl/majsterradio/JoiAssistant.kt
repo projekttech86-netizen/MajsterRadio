@@ -24,342 +24,440 @@ import kotlinx.coroutines.withContext
 import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 object JoiAssistant {
+
+    private enum class ListenMode {
+        MANUAL_BUTTON,
+        HEADSET_TAP,
+        BACKGROUND_WAKE_CHECK,
+        BACKGROUND_FOLLOW_UP
+    }
+
     private val mainHandler = Handler(Looper.getMainLooper())
     private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
-    private var appCtx: Context? = null
-    private var tts: TextToSpeech? = null
-    @Volatile private var ttsReady: Boolean = false
-    private var speechRecognizer: SpeechRecognizer? = null
-
     private val sessionRunning = AtomicBoolean(false)
+    private val sessionTokenGen = AtomicInteger(0)
+
+    val isSessionActive: Boolean get() = sessionRunning.get()
+
     @Volatile var isListening: Boolean = false
+        private set
     @Volatile var isSpeaking: Boolean = false
-    @Volatile var isProcessing: Boolean = false
-    @Volatile var lastSessionEndedElapsedMs: Long = 0L
-
-    val isSessionActive: Boolean
-        get() = sessionRunning.get() || isListening || isSpeaking || isProcessing
-
-    @Volatile var statusMessage: String = "JOI GOTOWA • DOTKNIJ [◎] LUB POWIEDZ KOMENDĘ"
+        private set
     @Volatile var lastTranscript: String = ""
+        private set
 
-    // Wywolywane po zakonczeniu komendy glosowej, aby MajsterApp automatycznie schowal szufladke
+    var onStateChanged: (() -> Unit)? = null
+    var onTranscriptChanged: ((String) -> Unit)? = null
+    var onVisualizerLevel: ((Float, Boolean) -> Unit)? = null
     var onAutoCloseDrawerRequested: (() -> Unit)? = null
 
-    @Volatile private var currentWakeOnlyMode: Boolean = false
-    @Volatile private var btScoOpenedByJoi: Boolean = false
-    private var pendingSpeechAfterInit: String? = null
-    private var watchdogRunnable: Runnable? = null
+    private var appCtx: Context? = null
+    private var speechRecognizer: SpeechRecognizer? = null
+    private var tts: TextToSpeech? = null
+    @Volatile private var ttsReady: Boolean = false
+    private var pendingUtterance: Pair<String, (() -> Unit)?>? = null
 
-    private val wakeTokens = listOf(
-        "joi", "joy", "dzoj", "dzoi", "dzoj", "jo i", "j o i", "czoj", "choj", "zoi", "zoj", "joe"
+    private var listenTimeoutRunnable: Runnable? = null
+    private var speechWatchdogRunnable: Runnable? = null
+    private var speakingWaveRunnable: Runnable? = null
+
+    @Volatile private var manualWindowStartedAtMs: Long = 0L
+    @Volatile private var manualSilentRetriesUsed: Int = 0
+    @Volatile private var peakRmsInCurrentAttempt: Float = 0f
+    @Volatile private var latestPartialText: String = ""
+
+    private val wakeWordVariants = listOf(
+        "joi", "joy", "dzoj", "dzoi", "czoj", "czoi", "zoj", "zoi",
+        "choj", "jola", "joe", "dzo", "hej joi", "hej joy", "halo joi"
+    )
+
+    private val shortClippedWakeSyllables = setOf(
+        "joi", "joy", "dzoj", "dzoi", "czoj", "zoj", "zoi", "oj", "aj", "ej", "hej", "halo", "sluchaj"
+    )
+
+    private val directCommandPrefixes = listOf(
+        "wlacz ", "odtworz ", "pusc ", "przelacz ", "zmien stacje", "zmien jakosc",
+        "nastepna stacja", "poprzeczna stacja", "poprzednia stacja", "nastepne radio", "poprzednie radio",
+        "zatrzymaj", "stop", "pauza", "wznow", "graj dalej", "kontynuuj",
+        "glosniej", "ciszej", "glosnosc ", "przewin ", "cofnij ", "do przodu", "do tylu",
+        "przyspiesz", "zwolnij", "predkosc ", "dodaj do ulubionych", "ulubione", "ramowka", "co jest grane", "co leci"
     )
 
     fun init(context: Context) {
         val app = context.applicationContext
         appCtx = app
-        if (tts == null) {
-            tts = TextToSpeech(app) { status ->
-                if (status == TextToSpeech.SUCCESS) {
-                    val pl = Locale.forLanguageTag("pl-PL")
-                    val res = tts?.setLanguage(pl)
-                    ttsReady = (res != TextToSpeech.LANG_MISSING_DATA && res != TextToSpeech.LANG_NOT_SUPPORTED)
-                    tts?.setSpeechRate(1.04f)
-                    tts?.setPitch(0.98f)
-                    tts?.setAudioAttributes(
-                        AudioAttributes.Builder()
-                            .setUsage(AudioAttributes.USAGE_MEDIA)
-                            .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-                            .build()
-                    )
-                    tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
-                        override fun onStart(utteranceId: String?) {
-                            isSpeaking = true
-                            notifyUi()
-                        }
+        ensureTtsInitialized(app)
+    }
 
-                        override fun onDone(utteranceId: String?) {
-                            isSpeaking = false
-                            mainHandler.post { handleSpeechFinished(utteranceId.orEmpty()) }
+    private fun ensureTtsInitialized(context: Context) {
+        if (tts != null && ttsReady) return
+        if (tts != null) return
+        val app = context.applicationContext
+        mainHandler.post {
+            if (tts != null) return@post
+            runCatching {
+                tts = TextToSpeech(app) { status ->
+                    if (status == TextToSpeech.SUCCESS) {
+                        val engine = tts ?: return@TextToSpeech
+                        val plLocale = Locale.forLanguageTag("pl-PL")
+                        val langRes = engine.setLanguage(plLocale)
+                        if (langRes == TextToSpeech.LANG_MISSING_DATA || langRes == TextToSpeech.LANG_NOT_SUPPORTED) {
+                            engine.setLanguage(Locale.getDefault())
                         }
-
-                        @Deprecated("Deprecated in Java")
-                        override fun onError(utteranceId: String?) {
-                            isSpeaking = false
-                            mainHandler.post { handleSpeechFinished(utteranceId.orEmpty()) }
+                        engine.setSpeechRate(1.03f)
+                        engine.setPitch(0.98f)
+                        engine.setAudioAttributes(
+                            AudioAttributes.Builder()
+                                .setUsage(AudioAttributes.USAGE_MEDIA)
+                                .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                                .build()
+                        )
+                        ttsReady = true
+                        pendingUtterance?.let { (txt, cb) ->
+                            pendingUtterance = null
+                            speak(txt, cb)
                         }
-                    })
-                    pendingSpeechAfterInit?.let { queued ->
-                        pendingSpeechAfterInit = null
-                        speak(queued)
+                    } else {
+                        ttsReady = false
+                        tts = null
                     }
                 }
             }
         }
     }
 
-    private fun notifyUi() {
-        mainHandler.post { RadioCommander.notifyUiState(appCtx) }
-    }
-
-    private fun playCueTone(startTone: Boolean) {
-        runCatching {
-            val tg = ToneGenerator(AudioManager.STREAM_MUSIC, 65)
-            tg.startTone(
-                if (startTone) ToneGenerator.TONE_PROP_BEEP else ToneGenerator.TONE_PROP_ACK,
-                if (startTone) 110 else 85
-            )
-            mainHandler.postDelayed({ runCatching { tg.release() } }, 240L)
+    private fun canSpeakOutLoud(ctx: Context?): Boolean {
+        if (RadioCommander.ttsMuted) return false
+        val c = ctx ?: appCtx ?: return true
+        return try {
+            val am = c.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return true
+            am.getStreamVolume(AudioManager.STREAM_MUSIC) > 0
+        } catch (_: Throwable) {
+            true
         }
     }
 
-    private fun openBluetoothMicIfConnected(ctx: Context) {
+    private fun playCueTone(toneType: Int = ToneGenerator.TONE_PROP_BEEP, durationMs: Int = 95) {
+        if (RadioCommander.ttsMuted) return
+        runCatching {
+            val tg = ToneGenerator(AudioManager.STREAM_MUSIC, 65)
+            tg.startTone(toneType, durationMs)
+            mainHandler.postDelayed({ runCatching { tg.release() } }, (durationMs + 140).toLong())
+        }
+    }
+
+    private fun prepareBluetoothScoIfNeeded(ctx: Context) {
         if (!RadioCommander.hasBluetoothHeadsetConnected(ctx) || RadioCommander.isCarUiMode(ctx)) return
         runCatching {
             val am = ctx.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
-            am.mode = AudioManager.MODE_IN_COMMUNICATION
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 val scoDev = am.availableCommunicationDevices.firstOrNull {
                     it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO || it.type == AudioDeviceInfo.TYPE_BLE_HEADSET
                 }
                 if (scoDev != null) {
+                    am.mode = AudioManager.MODE_IN_COMMUNICATION
                     am.setCommunicationDevice(scoDev)
-                    btScoOpenedByJoi = true
                 }
             } else {
                 @Suppress("DEPRECATION")
                 if (!am.isBluetoothScoOn) {
+                    am.mode = AudioManager.MODE_IN_COMMUNICATION
                     am.startBluetoothSco()
                     am.isBluetoothScoOn = true
-                    btScoOpenedByJoi = true
                 }
             }
         }
     }
 
-    private fun closeBluetoothMicIfNeeded(ctx: Context?, resumeIfWasPlaying: Boolean = true) {
-        val c = ctx ?: appCtx ?: return
-        if (btScoOpenedByJoi) {
-            btScoOpenedByJoi = false
-            runCatching {
-                val am = c.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
-                if (am != null) {
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                        runCatching { am.clearCommunicationDevice() }
-                    }
-                    @Suppress("DEPRECATION")
-                    if (am.isBluetoothScoOn) {
-                        runCatching {
-                            am.isBluetoothScoOn = false
-                            am.stopBluetoothSco()
-                        }
-                    }
-                    am.mode = AudioManager.MODE_NORMAL
-                }
-            }
-        }
-        RadioCommander.scheduleBluetoothA2dpRestoreIfNeeded(c, resumeIfWasPlaying)
+    fun startManualListen(context: Context) {
+        startManualListen(context, playStartTone = true)
     }
 
-    private fun cancelWatchdog() {
-        watchdogRunnable?.let { mainHandler.removeCallbacks(it) }
-        watchdogRunnable = null
-    }
+    fun startManualListen(context: Context, playStartTone: Boolean) {
+        val app = context.applicationContext
+        init(app)
+        RadioCommander.init(app)
 
-    private fun armWatchdog(timeoutMs: Long = 9500L) {
-        cancelWatchdog()
-        val r = Runnable {
-            if (isListening) {
-                statusMessage = "BRAK KOMENDY • GOTOWA"
-                finishEntireSession(resumeAudio = true, autoCloseUi = true)
-            }
-        }
-        watchdogRunnable = r
-        mainHandler.postDelayed(r, timeoutMs)
-    }
-
-    private fun destroyRecognizerOnMain() {
-        runCatching { speechRecognizer?.cancel() }
-        runCatching { speechRecognizer?.destroy() }
-        speechRecognizer = null
-    }
-
-    // Przelacznik dla ikony soczewki [O]: 1 klik = otwiera i slucha, 2 klik w trakcie = przerywa i chowa
-    fun toggleLensSession(context: Context): Boolean {
-        init(context)
-        return if (isSessionActive) {
-            cancelActiveSession(context)
-            false
-        } else {
-            startManualListening(context)
-            true
-        }
-    }
-
-    fun startManualListening(context: Context) {
-        init(context)
+        val token = sessionTokenGen.incrementAndGet()
         sessionRunning.set(true)
+        manualWindowStartedAtMs = SystemClock.elapsedRealtime()
+        manualSilentRetriesUsed = 0
+
         mainHandler.post {
-            beginListeningInternal(context.applicationContext, wakeOnlyVerification = false, playBeep = true)
+            cancelTimersAndWave()
+            runCatching { tts?.stop() }
+            isSpeaking = false
+            destroyRecognizerOnMain()
+
+            RadioCommander.setAudioDucked(true)
+            if (RadioCommander.hasBluetoothHeadsetConnected(app) && !RadioCommander.isCarUiMode(app)) {
+                RadioCommander.notifyBtVoiceSessionStarting(app)
+                prepareBluetoothScoIfNeeded(app)
+            }
+
+            if (playStartTone) playCueTone(ToneGenerator.TONE_PROP_BEEP, 90)
+            updateTranscriptUi("Słucham polecenia (masz ~10 sekund)...")
+            val delayMs = if (RadioCommander.hasBluetoothHeadsetConnected(app) && !RadioCommander.isCarUiMode(app)) 240L else 70L
+            mainHandler.postDelayed({
+                if (sessionTokenGen.get() == token) {
+                    startRecognizerInternal(app, ListenMode.MANUAL_BUTTON, token)
+                }
+            }, delayMs)
         }
     }
-
-    fun startListening(context: Context) = startManualListening(context)
 
     fun triggerHeadsetTouchListen(context: Context) {
-        init(context)
-        if (isSessionActive) {
-            cancelActiveSession(context)
+        val app = context.applicationContext
+        init(app)
+        RadioCommander.init(app)
+
+        if (isSessionActive && (isListening || isSpeaking)) {
+            cancelActiveSession(app)
             return
         }
+
+        val token = sessionTokenGen.incrementAndGet()
         sessionRunning.set(true)
-        RadioCommander.notifyBtVoiceSessionStarting(context)
+        manualWindowStartedAtMs = SystemClock.elapsedRealtime()
+        manualSilentRetriesUsed = 0
+
         mainHandler.post {
-            beginListeningInternal(context.applicationContext, wakeOnlyVerification = false, playBeep = true)
-        }
-    }
-
-    // Wywolywane z watku tla VoiceGuardService — natychmiast blokuje sessionRunning przed zwolnieniem AudioRecord!
-    fun onBackgroundWakeDetected(context: Context) {
-        if (isSessionActive) return
-        sessionRunning.set(true)
-        init(context)
-        mainHandler.post {
-            // 90 ms oddechu po zamknieciu AudioRecord w VoiceGuardService gwarantuje czysty start SpeechRecognizera
-            mainHandler.postDelayed({
-                beginListeningInternal(context.applicationContext, wakeOnlyVerification = true, playBeep = false)
-            }, 90L)
-        }
-    }
-
-    fun stopListening(context: Context? = appCtx) = cancelActiveSession(context)
-
-    fun cancelSession(context: Context? = appCtx) = cancelActiveSession(context)
-
-    fun cancelActiveSession(context: Context? = appCtx) {
-        val c = context?.applicationContext ?: appCtx
-        mainHandler.post {
-            cancelWatchdog()
-            isListening = false
+            cancelTimersAndWave()
+            runCatching { tts?.stop() }
             isSpeaking = false
-            isProcessing = false
-            sessionRunning.set(false)
-            lastSessionEndedElapsedMs = SystemClock.elapsedRealtime()
+            destroyRecognizerOnMain()
+
+            RadioCommander.setAudioDucked(true)
+            prepareBluetoothScoIfNeeded(app)
+            playCueTone(ToneGenerator.TONE_PROP_BEEP, 100)
+            updateTranscriptUi("Słuchawka BT • Słucham polecenia...")
+
+            mainHandler.postDelayed({
+                if (sessionTokenGen.get() == token) {
+                    startRecognizerInternal(app, ListenMode.HEADSET_TAP, token)
+                }
+            }, 300L)
+        }
+    }
+
+    fun onBackgroundWakeDetected(context: Context) {
+        val app = context.applicationContext
+        init(app)
+        RadioCommander.init(app)
+
+        if (!sessionRunning.compareAndSet(false, true)) return
+        val token = sessionTokenGen.incrementAndGet()
+
+        mainHandler.post {
+            cancelTimersAndWave()
+            destroyRecognizerOnMain()
+            RadioCommander.setAudioDucked(true)
+            if (RadioCommander.hasBluetoothHeadsetConnected(app) && !RadioCommander.isCarUiMode(app)) {
+                prepareBluetoothScoIfNeeded(app)
+            }
+            updateGuardBanner("NASŁUCH HASŁA „JOI”...")
+            startRecognizerInternal(app, ListenMode.BACKGROUND_WAKE_CHECK, token)
+        }
+    }
+
+    fun stopListening(context: Context? = null) {
+        cancelActiveSession(context)
+    }
+
+    fun cancelActiveSession(context: Context? = null) {
+        val c = context?.applicationContext ?: appCtx
+        sessionTokenGen.incrementAndGet()
+        mainHandler.post {
+            cancelTimersAndWave()
             runCatching { tts?.stop() }
             destroyRecognizerOnMain()
-            RadioCommander.setAudioDucked(false)
-            closeBluetoothMicIfNeeded(c, resumeIfWasPlaying = true)
-            statusMessage = "JOI GOTOWA • DOTKNIJ [◎]"
-            notifyUi()
-        }
-    }
-
-    private fun finishEntireSession(resumeAudio: Boolean = true, autoCloseUi: Boolean = false) {
-        mainHandler.post {
-            cancelWatchdog()
             isListening = false
             isSpeaking = false
-            isProcessing = false
             sessionRunning.set(false)
-            lastSessionEndedElapsedMs = SystemClock.elapsedRealtime()
-            destroyRecognizerOnMain()
+            onVisualizerLevel?.invoke(0.02f, false)
             RadioCommander.setAudioDucked(false)
-            closeBluetoothMicIfNeeded(appCtx, resumeIfWasPlaying = resumeAudio)
-            if (autoCloseUi) {
-                onAutoCloseDrawerRequested?.invoke()
+            if (c != null && RadioCommander.hasBluetoothHeadsetConnected(c)) {
+                RadioCommander.scheduleBluetoothA2dpRestoreIfNeeded(c, resumeIfWasPlaying = true)
             }
-            notifyUi()
+            updateGuardBanner(if (VoiceGuardService.guardEnabled) "AKTYWNY • POWIEDZ „JOI”" else "WYŁ. • DYFUZJA 3D")
+            onStateChanged?.invoke()
         }
     }
 
-    private fun beginListeningInternal(ctx: Context, wakeOnlyVerification: Boolean, playBeep: Boolean) {
-        if (!SpeechRecognizer.isRecognitionAvailable(ctx)) {
-            statusMessage = "BRAK USŁUGI ROZPOZNAWANIA MOWY W SYSTEMIE"
-            finishEntireSession(resumeAudio = true, autoCloseUi = false)
+    private fun finishSession(
+        context: Context?,
+        resumeBtIfWasPlaying: Boolean = true,
+        closeDrawer: Boolean = false
+    ) {
+        val c = context?.applicationContext ?: appCtx
+        sessionTokenGen.incrementAndGet()
+        mainHandler.post {
+            cancelTimersAndWave()
+            destroyRecognizerOnMain()
+            isListening = false
+            isSpeaking = false
+            sessionRunning.set(false)
+            onVisualizerLevel?.invoke(0.02f, false)
+            RadioCommander.setAudioDucked(false)
+            if (c != null && RadioCommander.hasBluetoothHeadsetConnected(c)) {
+                RadioCommander.scheduleBluetoothA2dpRestoreIfNeeded(c, resumeBtIfWasPlaying)
+            }
+            updateGuardBanner(if (VoiceGuardService.guardEnabled) "AKTYWNY • POWIEDZ „JOI”" else "WYŁ. • DYFUZJA 3D")
+            if (closeDrawer) {
+                onAutoCloseDrawerRequested?.invoke()
+            }
+            onStateChanged?.invoke()
+        }
+    }
+
+    private fun startRecognizerInternal(app: Context, mode: ListenMode, token: Int) {
+        if (!SpeechRecognizer.isRecognitionAvailable(app)) {
+            updateTranscriptUi("Brak systemowej usługi rozpoznawania mowy Google.")
+            finishSession(app)
             return
         }
 
-        cancelWatchdog()
-        runCatching { tts?.stop() }
-        isSpeaking = false
-        isProcessing = false
-        currentWakeOnlyMode = wakeOnlyVerification
-        sessionRunning.set(true)
-
-        // Zawsze swieza instancja SpeechRecognizer eliminuje blad zawieszania przy kolejnych kliknieciach
         destroyRecognizerOnMain()
+        peakRmsInCurrentAttempt = 0f
+        latestPartialText = ""
 
-        RadioCommander.setAudioDucked(true)
-        if (!wakeOnlyVerification && RadioCommander.hasBluetoothHeadsetConnected(ctx) && !RadioCommander.isCarUiMode(ctx)) {
-            RadioCommander.notifyBtVoiceSessionStarting(ctx)
-            openBluetoothMicIfConnected(ctx)
+        val recognizer = try {
+            SpeechRecognizer.createSpeechRecognizer(app)
+        } catch (_: Throwable) {
+            finishSession(app)
+            return
         }
-        if (playBeep) playCueTone(startTone = true)
-
-        val recognizer = SpeechRecognizer.createSpeechRecognizer(ctx)
         speechRecognizer = recognizer
+        isListening = true
+        onStateChanged?.invoke()
+
+        val maxListenMs = when (mode) {
+            ListenMode.MANUAL_BUTTON -> 14_500L
+            ListenMode.HEADSET_TAP -> 11_000L
+            ListenMode.BACKGROUND_WAKE_CHECK -> 5_800L
+            ListenMode.BACKGROUND_FOLLOW_UP -> 10_500L
+        }
+
+        val timeoutTask = Runnable {
+            if (sessionTokenGen.get() != token) return@Runnable
+            val fallbackPartial = latestPartialText.trim()
+            destroyRecognizerOnMain()
+            isListening = false
+            if (fallbackPartial.length >= 2) {
+                routeRecognizedCandidates(app, listOf(fallbackPartial), mode, token)
+            } else {
+                handleSilenceOrNoMatch(app, mode, token)
+            }
+        }
+        listenTimeoutRunnable = timeoutTask
+        mainHandler.postDelayed(timeoutTask, maxListenMs)
 
         recognizer.setRecognitionListener(object : RecognitionListener {
             override fun onReadyForSpeech(params: Bundle?) {
+                if (sessionTokenGen.get() != token) return
                 isListening = true
-                statusMessage = if (currentWakeOnlyMode) "TRYB TŁO • WERYFIKACJA „JOI”..." else "JOI SŁUCHA... MÓW TERAZ"
-                notifyUi()
+                onStateChanged?.invoke()
             }
 
             override fun onBeginningOfSpeech() {
-                isListening = true
-                armWatchdog(8500L)
+                if (sessionTokenGen.get() != token) return
+                peakRmsInCurrentAttempt = peakRmsInCurrentAttempt.coerceAtLeast(4.5f)
             }
 
-            override fun onRmsChanged(rmsdB: Float) {}
+            override fun onRmsChanged(rmsdB: Float) {
+                if (sessionTokenGen.get() != token) return
+                if (rmsdB > peakRmsInCurrentAttempt) peakRmsInCurrentAttempt = rmsdB
+                val normLevel = ((rmsdB + 2f) / 12f).coerceIn(0.04f, 1.0f)
+                onVisualizerLevel?.invoke(normLevel, false)
+            }
+
             override fun onBufferReceived(buffer: ByteArray?) {}
 
             override fun onEndOfSpeech() {
-                isListening = false
-                statusMessage = "ANALIZUJĘ POLECENIE..."
-                notifyUi()
+                if (sessionTokenGen.get() != token) return
+                onVisualizerLevel?.invoke(0.05f, false)
             }
 
             override fun onPartialResults(partialResults: Bundle?) {
-                val part = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()?.trim().orEmpty()
-                if (part.isNotBlank() && !currentWakeOnlyMode) {
-                    lastTranscript = part
-                    notifyUi()
+                if (sessionTokenGen.get() != token) return
+                val part = partialResults
+                    ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                    ?.firstOrNull()
+                    ?.trim()
+                    .orEmpty()
+                if (part.isNotBlank()) {
+                    latestPartialText = part
+                    if (mode != ListenMode.BACKGROUND_WAKE_CHECK) {
+                        updateTranscriptUi("„$part...”")
+                    }
+                }
+            }
+
+            override fun onResults(results: Bundle?) {
+                if (sessionTokenGen.get() != token) return
+                listenTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
+                val matches = results
+                    ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                    ?.filter { it.isNotBlank() }
+                    .orEmpty()
+                destroyRecognizerOnMain()
+                isListening = false
+                onStateChanged?.invoke()
+
+                val effectiveList = if (matches.isNotEmpty()) matches
+                else if (latestPartialText.isNotBlank()) listOf(latestPartialText)
+                else emptyList()
+
+                if (effectiveList.isEmpty()) {
+                    handleSilenceOrNoMatch(app, mode, token)
+                } else {
+                    routeRecognizedCandidates(app, effectiveList, mode, token)
                 }
             }
 
             override fun onError(error: Int) {
-                cancelWatchdog()
+                if (sessionTokenGen.get() != token) return
+                listenTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
+                val partialFallback = latestPartialText.trim()
+                destroyRecognizerOnMain()
                 isListening = false
-                if (currentWakeOnlyMode) {
-                    statusMessage = "CZUWANIE W TLE • POWIEDZ „JOI”"
-                    finishEntireSession(resumeAudio = true, autoCloseUi = false)
-                    return
-                }
-                statusMessage = when (error) {
-                    SpeechRecognizer.ERROR_NO_MATCH, SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> "NIE USŁYSZAŁAM POLECENIA"
-                    SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> "BRAK UPRAWNIEŃ DO MIKROFONU"
-                    else -> "GOTOWA • SPRÓBUJ PONOWNIE"
-                }
-                finishEntireSession(resumeAudio = true, autoCloseUi = false)
-            }
+                onStateChanged?.invoke()
 
-            override fun onResults(results: Bundle?) {
-                cancelWatchdog()
-                isListening = false
-                val candidates = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION).orEmpty()
-                if (candidates.isEmpty()) {
-                    finishEntireSession(resumeAudio = true, autoCloseUi = !currentWakeOnlyMode)
+                if (partialFallback.length >= 2) {
+                    routeRecognizedCandidates(app, listOf(partialFallback), mode, token)
                     return
                 }
-                handleRecognizedCandidates(ctx, candidates, fromBackgroundWake = currentWakeOnlyMode)
+
+                val isSilenceError = (error == SpeechRecognizer.ERROR_NO_MATCH || error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT)
+                if (isSilenceError) {
+                    handleSilenceOrNoMatch(app, mode, token)
+                } else if (error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY && manualSilentRetriesUsed == 0) {
+                    manualSilentRetriesUsed++
+                    mainHandler.postDelayed({
+                        if (sessionTokenGen.get() == token) startRecognizerInternal(app, mode, token)
+                    }, 280L)
+                } else {
+                    finishSession(app)
+                }
             }
 
             override fun onEvent(eventType: Int, params: Bundle?) {}
         })
+
+        val silenceCompleteMs = when (mode) {
+            ListenMode.MANUAL_BUTTON -> 3800L
+            ListenMode.HEADSET_TAP, ListenMode.BACKGROUND_FOLLOW_UP -> 3000L
+            ListenMode.BACKGROUND_WAKE_CHECK -> 1800L
+        }
+        val minLengthMs = when (mode) {
+            ListenMode.MANUAL_BUTTON -> 9000L
+            ListenMode.HEADSET_TAP, ListenMode.BACKGROUND_FOLLOW_UP -> 6500L
+            ListenMode.BACKGROUND_WAKE_CHECK -> 2500L
+        }
 
         val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
             putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
@@ -367,397 +465,628 @@ object JoiAssistant {
             putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, "pl-PL")
             putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
             putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 5)
-            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, if (wakeOnlyVerification) 1150L else 1500L)
-            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, if (wakeOnlyVerification) 950L else 1250L)
+            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, minLengthMs)
+            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, silenceCompleteMs)
+            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, (silenceCompleteMs - 700L).coerceAtLeast(1500L))
         }
 
-        val startDelay = if (btScoOpenedByJoi) 260L else 25L
-        mainHandler.postDelayed({
-            if (!sessionRunning.get()) return@postDelayed
-            isListening = true
-            armWatchdog(if (wakeOnlyVerification) 6500L else 9500L)
-            runCatching { recognizer.startListening(intent) }.onFailure {
-                statusMessage = "BŁĄD STARTU MIKROFONU"
-                finishEntireSession(resumeAudio = true, autoCloseUi = false)
-            }
-            notifyUi()
-        }, startDelay)
+        try {
+            recognizer.startListening(intent)
+        } catch (_: Throwable) {
+            finishSession(app)
+        }
     }
 
-    private fun handleRecognizedCandidates(ctx: Context, candidates: List<String>, fromBackgroundWake: Boolean) {
-        val primary = candidates.first().trim()
-        if (fromBackgroundWake) {
-            var matchedCommandAfterWake: String? = null
-            var wakeWordDetected = false
+    private fun handleSilenceOrNoMatch(app: Context, mode: ListenMode, token: Int) {
+        if (sessionTokenGen.get() != token) return
 
-            for (cand in candidates) {
-                val norm = normalizePl(cand)
-                for (w in wakeTokens) {
-                    if (norm == w || norm.startsWith("$w ") || norm.contains(" $w ") || norm.endsWith(" $w")) {
-                        wakeWordDetected = true
-                        val stripped = stripWakePrefix(norm)
-                        if (stripped.length >= 2) {
-                            matchedCommandAfterWake = stripped
-                            break
-                        }
+        // 1. Przycisk ręczny Joi: podtrzymujemy nasłuch do pełnych ~9.5 sekund, jeśli użytkownik zastanawia się nad komendą
+        if (mode == ListenMode.MANUAL_BUTTON) {
+            val elapsed = SystemClock.elapsedRealtime() - manualWindowStartedAtMs
+            if (elapsed < 8_500L && manualSilentRetriesUsed < 2) {
+                manualSilentRetriesUsed++
+                updateTranscriptUi("Nadal słucham... powiedz komendę")
+                mainHandler.postDelayed({
+                    if (sessionTokenGen.get() == token) {
+                        startRecognizerInternal(app, ListenMode.MANUAL_BUTTON, token)
                     }
-                }
-                if (matchedCommandAfterWake != null) break
-            }
-
-            if (!wakeWordDetected) {
-                // Rozmowa w pokoju / hałas bez słowa "Joi" — cicho wracamy do czuwania bez przerywania audycji
-                statusMessage = "CZUWANIE W TLE • POWIEDZ „JOI”"
-                finishEntireSession(resumeAudio = true, autoCloseUi = false)
+                }, 120L)
                 return
             }
+            updateTranscriptUi("Nie usłyszałam polecenia.")
+            finishSession(app, closeDrawer = false)
+            return
+        }
 
-            lastTranscript = primary
-            if (!matchedCommandAfterWake.isNullOrBlank()) {
-                playCueTone(startTone = false)
-                executeParsedCommand(ctx, matchedCommandAfterWake!!, speakReply = true, autoCloseDrawer = true)
+        // 2. Tryb Tło: jeśli użytkownik powiedział krótkie „Joi!” (słownik Google pl-PL czasem zwraca NO_MATCH dla obcego imienia „Joi”, ale mikrofon widział wyraźny głos!)
+        if (mode == ListenMode.BACKGROUND_WAKE_CHECK) {
+            if (peakRmsInCurrentAttempt >= 4.2f) {
+                promptWakeGreetingAndListenFollowUp(app, token)
             } else {
-                // Uzytkownik powiedzial samo "Joi" -> krotkie potwierdzenie i otwarcie pelnego nasluchu komendy
-                statusMessage = "SŁUCHAM POLECENIA..."
-                notifyUi()
-                if (!RadioCommander.ttsMuted && canSpeakOutLoud(ctx)) {
-                    speakInternal("Słucham?", utteranceTag = "FOLLOWUP_LISTEN")
-                } else {
-                    playCueTone(startTone = true)
-                    beginListeningInternal(ctx, wakeOnlyVerification = false, playBeep = false)
-                }
+                finishSession(app)
             }
             return
         }
 
-        lastTranscript = primary
-        val cleaned = stripWakePrefix(normalizePl(primary)).ifBlank { normalizePl(primary) }
-        playCueTone(startTone = false)
-        executeParsedCommand(ctx, cleaned, speakReply = true, autoCloseDrawer = true)
-    }
-
-    private fun stripWakePrefix(normText: String): String {
-        var s = normText.trim()
-        val prefixes = listOf("hej ", "ok ", "okej ", "halo ", "ej ")
-        for (p in prefixes) {
-            if (s.startsWith(p)) s = s.removePrefix(p).trim()
+        // 3. Drugi krok w Trybie Tło lub słuchawka BT
+        if (mode == ListenMode.BACKGROUND_FOLLOW_UP) {
+            speak("Do usług.", onDone = { finishSession(app) })
+            return
         }
-        for (w in wakeTokens) {
-            if (s == w) return ""
-            if (s.startsWith("$w ")) return s.removePrefix("$w ").trim()
+
+        finishSession(app)
+    }
+
+    private fun promptWakeGreetingAndListenFollowUp(app: Context, token: Int) {
+        if (sessionTokenGen.get() != token) return
+        updateGuardBanner("JOI SŁUCHA ROZKAZU...")
+        updateTranscriptUi("Joi: „Tak? Słucham.”")
+        playCueTone(ToneGenerator.TONE_PROP_ACK, 80)
+
+        if (canSpeakOutLoud(app)) {
+            speakInternal("Tak? Słucham.", keepSessionAlive = true) {
+                if (sessionTokenGen.get() != token) return@speakInternal
+                mainHandler.postDelayed({
+                    if (sessionTokenGen.get() == token) {
+                        startRecognizerInternal(app, ListenMode.BACKGROUND_FOLLOW_UP, token)
+                    }
+                }, 140L)
+            }
+        } else {
+            mainHandler.postDelayed({
+                if (sessionTokenGen.get() == token) {
+                    startRecognizerInternal(app, ListenMode.BACKGROUND_FOLLOW_UP, token)
+                }
+            }, 180L)
         }
-        return s
     }
 
-    // Dokladnie 2-parametrowa sygnatura dla MajsterApp.kt (oraz przeciazenia kompatybilnosci)
-    fun handleTextCommand(context: Context, rawText: String) {
-        handleTextCommand(context, rawText, speakResponse = true)
+    private fun routeRecognizedCandidates(app: Context, candidates: List<String>, mode: ListenMode, token: Int) {
+        if (sessionTokenGen.get() != token) return
+
+        when (mode) {
+            ListenMode.BACKGROUND_WAKE_CHECK -> {
+                // Szukamy wariantu ze słowem „Joi” lub bezpośrednią komendą po polsku
+                var matchedWakeCandidate: String? = null
+                var strippedCommandAfterWake: String = ""
+
+                for (cand in candidates) {
+                    val norm = normalizePl(cand)
+                    val wakeCheck = extractWakeWordCommand(norm)
+                    if (wakeCheck != null) {
+                        matchedWakeCandidate = cand
+                        strippedCommandAfterWake = wakeCheck
+                        break
+                    }
+                }
+
+                if (matchedWakeCandidate != null) {
+                    if (strippedCommandAfterWake.length >= 3) {
+                        updateGuardBanner("JOI WYKONUJE: ${strippedCommandAfterWake.uppercase(Locale.ROOT).take(22)}")
+                        executeCommandAsync(
+                            app = app,
+                            rawCommand = strippedCommandAfterWake,
+                            speakFeedback = true,
+                            closeDrawerWhenDone = false
+                        )
+                    } else {
+                        // Powiedziano samo „Joi!” -> Joi odpowiada na głos „Tak? Słucham.” i czeka na polecenie
+                        promptWakeGreetingAndListenFollowUp(app, token)
+                    }
+                    return
+                }
+
+                // Sprawdzenie, czy pierwsza sylaba „Joi” została ucięta przy przełączaniu mikrofonu, ale reszta to wyraźny rozkaz (np. „włącz Radio 357”)
+                val directCmd = candidates.firstOrNull { cand ->
+                    val n = normalizePl(cand)
+                    directCommandPrefixes.any { pref -> n.startsWith(pref) || n == pref.trim() }
+                }
+                if (directCmd != null) {
+                    updateGuardBanner("JOI WYKONUJE POLECENIE...")
+                    executeCommandAsync(
+                        app = app,
+                        rawCommand = directCmd,
+                        speakFeedback = true,
+                        closeDrawerWhenDone = false
+                    )
+                    return
+                }
+
+                // Przypadkowa rozmowa w tle bez słowa „Joi” -> cichy powrót do odtwarzania
+                finishSession(app)
+            }
+
+            ListenMode.BACKGROUND_FOLLOW_UP -> {
+                val chosen = stripOptionalWakePrefix(candidates.first())
+                updateTranscriptUi("Rozpoznano: „$chosen”")
+                executeCommandAsync(
+                    app = app,
+                    rawCommand = chosen,
+                    speakFeedback = true,
+                    closeDrawerWhenDone = false
+                )
+            }
+
+            ListenMode.HEADSET_TAP -> {
+                val chosen = stripOptionalWakePrefix(candidates.first())
+                updateTranscriptUi("Słuchawka BT: „$chosen”")
+                executeCommandAsync(
+                    app = app,
+                    rawCommand = chosen,
+                    speakFeedback = true,
+                    closeDrawerWhenDone = false
+                )
+            }
+
+            ListenMode.MANUAL_BUTTON -> {
+                val chosen = stripOptionalWakePrefix(candidates.first())
+                updateTranscriptUi("„$chosen”")
+                executeCommandAsync(
+                    app = app,
+                    rawCommand = chosen,
+                    speakFeedback = true,
+                    closeDrawerWhenDone = true
+                )
+            }
+        }
     }
 
-    fun handleTextCommand(context: Context, rawText: String, speakResponse: Boolean) {
-        init(context)
-        val trimmed = rawText.trim()
-        if (trimmed.isBlank()) return
+    private fun extractWakeWordCommand(normText: String): String? {
+        if (normText.isBlank()) return null
+        val words = normText.split(" ").filter { it.isNotBlank() }
+        if (words.isEmpty()) return null
+
+        // 1. Krótkie 1-słowowe zawołanie (np. „joi”, „dżoj”, lub przycięte „oj” / „hej”)
+        if (words.size == 1 && words.first() in shortClippedWakeSyllables) {
+            return ""
+        }
+        if (words.size == 2 && words.get(0) in setOf("hej", "halo", "ej") &&
+            (words.get(1) in shortClippedWakeSyllables || wakeWordVariants.any { words.get(1).startsWith(it) })
+        ) {
+            return ""
+        }
+
+        // 2. Pełne dopasowanie wariantów „joi” na początku lub w środku zdania
+        for (w in wakeWordVariants) {
+            if (normText == w) return ""
+            if (normText.startsWith("$w ")) {
+                return normText.removePrefix("$w ").trim()
+            }
+            val idx = normText.indexOf(" $w ")
+            if (idx >= 0) {
+                return normText.substring(idx + w.length + 2).trim()
+            }
+            if (normText.endsWith(" $w")) {
+                return normText.removeSuffix(" $w").trim()
+            }
+        }
+
+        // 3. Przycięte „oj” / „ej” + rozkaz (np. „oj wlacz tok fm”)
+        if (words.first() in setOf("oj", "aj", "ej", "hej", "halo") && words.size >= 2) {
+            val rest = words.drop(1).joinToString(" ")
+            return rest
+        }
+
+        return null
+    }
+
+    private fun stripOptionalWakePrefix(raw: String): String {
+        val norm = normalizePl(raw)
+        for (w in wakeWordVariants) {
+            if (norm.startsWith("$w ")) {
+                return norm.removePrefix("$w ").trim().ifBlank { raw.trim() }
+            }
+        }
+        return raw.trim()
+    }
+
+    fun handleTextCommand(context: Context, rawText: String): Boolean =
+        handleTextCommand(context, rawText, speakFeedback = true)
+
+    fun handleTextCommand(context: Context, rawText: String, speakFeedback: Boolean): Boolean {
+        val cleaned = stripOptionalWakePrefix(rawText)
+        if (cleaned.isBlank()) return false
+        val app = context.applicationContext
+        init(app)
+        RadioCommander.init(app)
         sessionRunning.set(true)
-        lastTranscript = trimmed
-        val cleaned = stripWakePrefix(normalizePl(trimmed)).ifBlank { normalizePl(trimmed) }
-        executeParsedCommand(context.applicationContext, cleaned, speakReply = speakResponse, autoCloseDrawer = true)
-    }
-
-    fun processTextCommand(context: Context, rawText: String) = handleTextCommand(context, rawText, true)
-
-    private fun canSpeakOutLoud(ctx: Context): Boolean {
-        if (RadioCommander.ttsMuted) return false
-        return try {
-            val am = ctx.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return true
-            am.getStreamVolume(AudioManager.STREAM_MUSIC) > 0
-        } catch (_: Throwable) { true }
+        RadioCommander.setAudioDucked(true)
+        updateTranscriptUi("Komenda: „$cleaned”")
+        executeCommandAsync(
+            app = app,
+            rawCommand = cleaned,
+            speakFeedback = speakFeedback,
+            closeDrawerWhenDone = true
+        )
+        return true
     }
 
     fun speak(text: String) {
-        val ctx = appCtx ?: return
-        if (text.isBlank() || !canSpeakOutLoud(ctx)) return
-        if (!ttsReady) {
-            pendingSpeechAfterInit = text
-            return
-        }
-        speakInternal(text, utteranceTag = "STANDALONE_SPEAK")
+        speak(text, null)
     }
 
-    private fun speakInternal(text: String, utteranceTag: String) {
-        val engine = tts
-        val ctx = appCtx
-        if (engine == null || !ttsReady || ctx == null || !canSpeakOutLoud(ctx)) {
-            handleSpeechFinished(utteranceTag)
+    fun speak(text: String, onDone: (() -> Unit)?) {
+        val clean = text.trim()
+        if (clean.isBlank()) {
+            onDone?.invoke()
             return
         }
-        RadioCommander.setAudioDucked(true)
-        isSpeaking = true
-        val uid = "${utteranceTag}_${UUID.randomUUID()}"
-        val params = Bundle().apply { putFloat(TextToSpeech.Engine.KEY_PARAM_VOLUME, 1.0f) }
-        val res = engine.speak(text, TextToSpeech.QUEUE_FLUSH, params, uid)
-        if (res == TextToSpeech.ERROR) {
-            isSpeaking = false
-            handleSpeechFinished(utteranceTag)
+        val ctx = appCtx
+        if (!canSpeakOutLoud(ctx)) {
+            onDone?.invoke()
+            return
         }
+        speakInternal(clean, keepSessionAlive = isSessionActive, onDone = onDone)
     }
 
-    private fun handleSpeechFinished(utteranceId: String) {
+    private fun speakInternal(text: String, keepSessionAlive: Boolean, onDone: (() -> Unit)?) {
+        val clean = text.trim()
+        if (clean.isBlank()) {
+            onDone?.invoke()
+            return
+        }
         val ctx = appCtx
-        when {
-            utteranceId.startsWith("FOLLOWUP_LISTEN") && ctx != null -> {
-                beginListeningInternal(ctx, wakeOnlyVerification = false, playBeep = true)
-            }
-            utteranceId.startsWith("CMD_DONE_PAUSE") -> {
-                finishEntireSession(resumeAudio = false, autoCloseUi = true)
-            }
-            utteranceId.startsWith("CMD_DONE") -> {
-                finishEntireSession(resumeAudio = true, autoCloseUi = true)
-            }
-            else -> {
-                RadioCommander.setAudioDucked(false)
-                if (!isListening && !isProcessing) {
-                    sessionRunning.set(false)
-                    lastSessionEndedElapsedMs = SystemClock.elapsedRealtime()
+        if (!canSpeakOutLoud(ctx)) {
+            onDone?.invoke()
+            return
+        }
+
+        val completedOnce = AtomicBoolean(false)
+        val safeComplete: () -> Unit = {
+            if (completedOnce.compareAndSet(false, true)) {
+                mainHandler.post {
+                    speechWatchdogRunnable?.let { mainHandler.removeCallbacks(it) }
+                    speechWatchdogRunnable = null
+                    stopSpeakingWaveAnimation()
+                    isSpeaking = false
+                    if (!keepSessionAlive) {
+                        RadioCommander.setAudioDucked(false)
+                    }
+                    onStateChanged?.invoke()
+                    onDone?.invoke()
                 }
-                notifyUi()
+            }
+        }
+
+        mainHandler.post {
+            speechWatchdogRunnable?.let { mainHandler.removeCallbacks(it) }
+            val safetyMs = (clean.length * 85L + 2400L).coerceIn(2800L, 9500L)
+            val watchdog = Runnable { safeComplete() }
+            speechWatchdogRunnable = watchdog
+            mainHandler.postDelayed(watchdog, safetyMs)
+
+            if (ctx != null && (!ttsReady || tts == null)) {
+                pendingUtterance = clean to safeComplete
+                ensureTtsInitialized(ctx)
+                return@post
+            }
+
+            val engine = tts
+            if (engine == null) {
+                safeComplete()
+                return@post
+            }
+
+            RadioCommander.setAudioDucked(true)
+            isSpeaking = true
+            startSpeakingWaveAnimation()
+            onStateChanged?.invoke()
+
+            val uttId = "JOI_${UUID.randomUUID()}"
+            engine.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+                override fun onStart(utteranceId: String?) {}
+                override fun onDone(utteranceId: String?) {
+                    if (utteranceId == uttId) safeComplete()
+                }
+                @Deprecated("Deprecated in Java")
+                override fun onError(utteranceId: String?) {
+                    if (utteranceId == uttId) safeComplete()
+                }
+                override fun onError(utteranceId: String?, errorCode: Int) {
+                    if (utteranceId == uttId) safeComplete()
+                }
+            })
+
+            val params = Bundle().apply {
+                putInt(TextToSpeech.Engine.KEY_PARAM_STREAM, AudioManager.STREAM_MUSIC)
+                putFloat(TextToSpeech.Engine.KEY_PARAM_VOLUME, 1.0f)
+            }
+            val speakResult = runCatching {
+                engine.speak(clean, TextToSpeech.QUEUE_FLUSH, params, uttId)
+            }.getOrDefault(TextToSpeech.ERROR)
+
+            if (speakResult == TextToSpeech.ERROR) {
+                safeComplete()
             }
         }
     }
 
-    private fun finishWithReply(ctx: Context, reply: String, speakReply: Boolean, keepPaused: Boolean = false, autoClose: Boolean = true) {
-        statusMessage = reply.uppercase(Locale.forLanguageTag("pl-PL"))
-        isProcessing = false
-        notifyUi()
-        if (speakReply && canSpeakOutLoud(ctx) && ttsReady) {
-            speakInternal(reply, if (keepPaused) "CMD_DONE_PAUSE" else "CMD_DONE")
-        } else {
-            finishEntireSession(resumeAudio = !keepPaused, autoCloseUi = autoClose)
-        }
-    }
-
-    private fun executeParsedCommand(ctx: Context, normCmd: String, speakReply: Boolean, autoCloseDrawer: Boolean) {
-        isProcessing = true
-        statusMessage = "WYKONUJĘ: ${normCmd.uppercase(Locale.ROOT)}"
-        notifyUi()
-
+    private fun executeCommandAsync(
+        app: Context,
+        rawCommand: String,
+        speakFeedback: Boolean,
+        closeDrawerWhenDone: Boolean
+    ) {
         ioScope.launch {
-            // 1. Zatrzymanie / Pauza
-            if (normCmd in listOf("stop", "pauza", "zatrzymaj", "cisza", "wylacz", "wstrzymaj", "wylacz radio", "zatrzymaj odtwarzanie")) {
-                withContext(Dispatchers.Main) {
-                    RadioCommander.pause(ctx)
-                    finishWithReply(ctx, "Zatrzymano odtwarzanie", speakReply = false, keepPaused = true, autoClose = autoCloseDrawer)
-                }
-                return@launch
-            }
-
-            // 2. Wznowienie
-            if (normCmd in listOf("wznow", "graj", "kontynuuj", "start", "odtwarzaj dalej", "graj dalej")) {
-                withContext(Dispatchers.Main) {
-                    RadioCommander.resume(ctx)
-                    finishWithReply(ctx, "Wznawiam odtwarzanie", speakReply, keepPaused = false, autoClose = autoCloseDrawer)
-                }
-                return@launch
-            }
-
-            // 3. Zmiana jakosci strumienia
-            if (normCmd.contains("jakosc") || normCmd.contains("strumien") || normCmd.contains("bitrate") || normCmd.contains("oszczedzaj transfer")) {
-                val label = withContext(Dispatchers.Main) { RadioCommander.cycleStreamQuality() }
-                withContext(Dispatchers.Main) {
-                    finishWithReply(ctx, "Jakość strumienia: $label", speakReply, autoClose = autoCloseDrawer)
-                }
-                return@launch
-            }
-
-            // 4. Ulubione
-            if (normCmd.contains("ulubion")) {
-                val nowFav = withContext(Dispatchers.Main) { RadioCommander.toggleCurrentItemFavorite(ctx) }
-                val msg = if (nowFav) "Dodano do ulubionych" else "Usunięto z ulubionych"
-                withContext(Dispatchers.Main) {
-                    finishWithReply(ctx, msg, speakReply, autoClose = autoCloseDrawer)
-                }
-                return@launch
-            }
-
-            // 5. EPG / Co teraz leci na antenie
-            if (normCmd.contains("co leci") || normCmd.contains("co jest grane") || normCmd.contains("ramowk") || normCmd.contains("jaka audycja") || normCmd.contains("jaka stacja")) {
-                val msg = if (RadioCommander.isPodcastMode) {
-                    val pod = RadioCommander.currentPodcastPreset?.name.orEmpty()
-                    val ep = RadioCommander.currentEpisode?.title.orEmpty()
-                    "Słuchasz podcastu $pod, odcinek: $ep"
-                } else {
-                    val st = RadioCommander.currentStationTitle
-                    val epgFirstLine = RadioCommander.getCurrentRadioEpgCard().lineSequence().firstOrNull()?.replace("▶ ", "").orEmpty()
-                    "$st. $epgFirstLine"
-                }
-                withContext(Dispatchers.Main) {
-                    finishWithReply(ctx, msg, speakReply, autoClose = autoCloseDrawer)
-                }
-                return@launch
-            }
-
-            // 6. Nastepna / Poprzednia stacja
-            if (normCmd.contains("nastepn") || normCmd == "dalej" || normCmd.contains("kolejn")) {
-                withContext(Dispatchers.Main) {
-                    if (RadioCommander.isPodcastMode) {
-                        RadioCommander.seekRelativeMs(30_000L)
-                        finishWithReply(ctx, "Przewinięto o 30 sekund", speakReply = false, autoClose = autoCloseDrawer)
-                    } else {
-                        RadioCommander.nextRadioPreset(speakConfirm = false)
-                        finishWithReply(ctx, "Włączam ${RadioCommander.currentStationTitle}", speakReply, autoClose = autoCloseDrawer)
-                    }
-                }
-                return@launch
-            }
-            if (normCmd.contains("poprzedni") || normCmd == "wstecz") {
-                withContext(Dispatchers.Main) {
-                    if (RadioCommander.isPodcastMode) {
-                        RadioCommander.seekRelativeMs(-15_000L)
-                        finishWithReply(ctx, "Cofnięto o 15 sekund", speakReply = false, autoClose = autoCloseDrawer)
-                    } else {
-                        RadioCommander.prevRadioPreset(speakConfirm = false)
-                        finishWithReply(ctx, "Włączam ${RadioCommander.currentStationTitle}", speakReply, autoClose = autoCloseDrawer)
-                    }
-                }
-                return@launch
-            }
-
-            // 7. Przewijanie podcastu o zadany czas (np. "przewin 5 minut", "cofnij 2 minuty")
-            if (normCmd.contains("przewin") || normCmd.contains("cofnij") || normCmd.contains("do przodu") || normCmd.contains("do tylu")) {
-                val num = Regex("(\\d+)").find(normCmd)?.groupValues?.get(1)?.toLongOrNull() ?: 30L
-                val isMinutes = normCmd.contains("min")
-                val deltaMs = (if (isMinutes) num * 60_000L else num * 1000L) * (if (normCmd.contains("cofnij") || normCmd.contains("tylu")) -1L else 1L)
-                withContext(Dispatchers.Main) {
-                    RadioCommander.seekRelativeMs(deltaMs)
-                    finishWithReply(ctx, "Przesunięto oś czasu", speakReply = false, autoClose = autoCloseDrawer)
-                }
-                return@launch
-            }
-
-            // 8. Predkosc odtwarzania
-            if (normCmd.contains("predkosc") || normCmd.contains("tempo") || normCmd.contains("przyspiesz") || normCmd.contains("zwolnij")) {
-                val targetSpeed = when {
-                    normCmd.contains("2") && !normCmd.contains("1") -> 2.0f
-                    normCmd.contains("1 75") || normCmd.contains("175") -> 1.75f
-                    normCmd.contains("1 5") || normCmd.contains("poltora") -> 1.5f
-                    normCmd.contains("1 25") || normCmd.contains("przyspiesz") -> 1.25f
-                    normCmd.contains("0 75") || normCmd.contains("zwolnij") -> 0.85f
-                    else -> 1.0f
-                }
-                withContext(Dispatchers.Main) {
-                    RadioCommander.setPlaybackSpeed(targetSpeed)
-                    finishWithReply(ctx, "Tempo ${targetSpeed}x", speakReply, autoClose = autoCloseDrawer)
-                }
-                return@launch
-            }
-
-            // 9. Glosnosc
-            if (normCmd.contains("glosniej") || normCmd.contains("ciszej") || normCmd.contains("glosnosc")) {
-                val pct = Regex("(\\d+)").find(normCmd)?.groupValues?.get(1)?.toIntOrNull()
-                withContext(Dispatchers.Main) {
-                    when {
-                        pct != null -> RadioCommander.adjustVolumePercent(pct)
-                        normCmd.contains("ciszej") -> RadioCommander.adjustVolumeByStep(ctx, up = false)
-                        else -> RadioCommander.adjustVolumeByStep(ctx, up = true)
-                    }
-                    finishWithReply(ctx, "Zmieniono głośność", speakReply = false, autoClose = autoCloseDrawer)
-                }
-                return@launch
-            }
-
-            // 10. Wznowienie ostatniego podcastu
-            if ((normCmd.contains("ostatni") || normCmd.contains("wznow")) && normCmd.contains("podcast")) {
-                val ok = withContext(Dispatchers.Main) { RadioCommander.resumeLastPodcast(ctx, speakConfirm = false) }
-                withContext(Dispatchers.Main) {
-                    finishWithReply(
-                        ctx,
-                        if (ok) "Wznawiam ostatni podcast" else "Brak zapisanego podcastu w historii",
-                        speakReply,
-                        autoClose = autoCloseDrawer
-                    )
-                }
-                return@launch
-            }
-
-            // Oczyszczenie frazy docelowej ze slow rozkazujacych
-            val cleanQuery = normCmd
-                .replace(Regex("^(wlacz|odtworz|pusc|posluchaj|zagraj|znajdz|szukaj)\\s+"), "")
-                .trim()
-
-            val episodeNumberReq = Regex("(?:odcinek|odc|nr|numer)\\s*(\\d+)").find(cleanQuery)?.groupValues?.get(1)?.toIntOrNull()
-            val queryWithoutEp = cleanQuery.replace(Regex("(?:odcinek|odc|nr|numer)\\s*\\d+"), "").replace("najnowszy", "").trim()
-
-            val explicitlyWantsRadio = cleanQuery.startsWith("radio ") && Catalog.podcasts.none { normalizePl(it.name) == cleanQuery }
-            val explicitlyWantsPodcast = cleanQuery.contains("podcast") || episodeNumberReq != null
-
-            // 11. Sprawdzenie znanych polskich podcastow (lub wyrazenie z "podcast" / numerem odcinka)
-            val podcastQuery = queryWithoutEp.replace("podcast", "").trim().ifBlank { queryWithoutEp }
-            val knownPodMatch = OnlineCatalogRepository.getAllKnownPodcastsMerged(ctx).firstOrNull { p ->
-                val pn = normalizePl(p.name)
-                pn == podcastQuery || (podcastQuery.length >= 4 && (pn.contains(podcastQuery) || p.keywords.any { k -> podcastQuery.contains(k) }))
-            }
-
-            if (!explicitlyWantsRadio && (knownPodMatch != null || explicitlyWantsPodcast)) {
-                val chosenPodcast = knownPodMatch
-                    ?: RadioCommander.searchPodcastsOnline(podcastQuery, limit = 5).firstOrNull()
-                if (chosenPodcast != null) {
-                    val eps = RadioCommander.fetchEpisodes(chosenPodcast, maxCount = 80)
-                    if (eps.isNotEmpty()) {
-                        val chosenEp = if (episodeNumberReq != null) {
-                            eps.firstOrNull { normalizePl(it.title).contains("$episodeNumberReq") }
-                                ?: eps.getOrNull((episodeNumberReq - 1).coerceAtLeast(0))
-                                ?: eps.first()
-                        } else eps.first()
-                        withContext(Dispatchers.Main) {
-                            RadioCommander.playPodcastEpisode(ctx, chosenPodcast, chosenEp, autoResume = true, speakConfirm = false)
-                            finishWithReply(ctx, "Włączam ${chosenPodcast.name}", speakReply, autoClose = autoCloseDrawer)
-                        }
-                        return@launch
-                    }
-                }
-            }
-
-            // 12. Sprawdzenie stacji w katalogu głównym (Eska, ZET, 357, RNŚ, TOK FM, VOX, Plus, Złote...)
-            val radioTarget = cleanQuery.removePrefix("radio ").trim().ifBlank { cleanQuery }
-            val presetRadio = Catalog.radios.firstOrNull { r ->
-                val rn = normalizePl(r.name)
-                rn == cleanQuery || rn == radioTarget || r.keywords.any { k -> cleanQuery == k || radioTarget == k || (k.length >= 3 && cleanQuery.contains(k)) }
-            }
-            if (presetRadio != null) {
-                withContext(Dispatchers.Main) {
-                    RadioCommander.playRadioPreset(ctx, presetRadio, speakConfirm = false)
-                    finishWithReply(ctx, "Włączam ${presetRadio.name}", speakReply, autoClose = autoCloseDrawer)
-                }
-                return@launch
-            }
-
-            // 13. Wyszukanie w Radio-Browser PL, a jesli brak — w polskich podcastach iTunes
-            val onlineRadios = RadioCommander.searchRadioBrowserStations(radioTarget, limit = 5)
-            if (onlineRadios.isNotEmpty()) {
-                val hit = onlineRadios.first()
-                withContext(Dispatchers.Main) {
-                    RadioCommander.playOnlineRadioByName(hit.name, speakConfirm = false)
-                    finishWithReply(ctx, "Włączam ${hit.name}", speakReply, autoClose = autoCloseDrawer)
-                }
-                return@launch
-            }
-
-            val fallbackPods = RadioCommander.searchPodcastsOnline(podcastQuery, limit = 5)
-            if (fallbackPods.isNotEmpty()) {
-                val pod = fallbackPods.first()
-                val eps = RadioCommander.fetchEpisodes(pod, maxCount = 30)
-                if (eps.isNotEmpty()) {
-                    withContext(Dispatchers.Main) {
-                        RadioCommander.playPodcastEpisode(ctx, pod, eps.first(), autoResume = true, speakConfirm = false)
-                        finishWithReply(ctx, "Włączam podcast ${pod.name}", speakReply, autoClose = autoCloseDrawer)
-                    }
-                    return@launch
-                }
+            val outcome = runCatching {
+                parseAndExecuteCommand(app, rawCommand)
+            }.getOrElse {
+                CommandOutcome("Wystąpił błąd wykonania polecenia.", resumeBtPlayback = true)
             }
 
             withContext(Dispatchers.Main) {
-                finishWithReply(ctx, "Nie znaleziono stacji ani podcastu: $cleanQuery", speakReply, autoClose = false)
+                updateTranscriptUi(outcome.spokenReply)
+                if (speakFeedback && outcome.spokenReply.isNotBlank() && canSpeakOutLoud(app)) {
+                    speakInternal(outcome.spokenReply, keepSessionAlive = true) {
+                        finishSession(
+                            context = app,
+                            resumeBtIfWasPlaying = outcome.resumeBtPlayback,
+                            closeDrawer = closeDrawerWhenDone
+                        )
+                    }
+                } else {
+                    finishSession(
+                        context = app,
+                        resumeBtIfWasPlaying = outcome.resumeBtPlayback,
+                        closeDrawer = closeDrawerWhenDone
+                    )
+                }
             }
+        }
+    }
+
+    private data class CommandOutcome(
+        val spokenReply: String,
+        val resumeBtPlayback: Boolean = true
+    )
+
+    private suspend fun parseAndExecuteCommand(app: Context, rawText: String): CommandOutcome {
+        val norm = normalizePl(rawText)
+        if (norm.isBlank()) return CommandOutcome("Nie zrozumiałam polecenia.")
+
+        // 1. Zatrzymywanie / Pauza
+        if (norm in setOf("stop", "pauza", "zatrzymaj", "cisza", "wylacz", "zatrzymaj odtwarzanie", "wstrzymaj")) {
+            withContext(Dispatchers.Main) { RadioCommander.pause(app) }
+            return CommandOutcome("Zatrzymuję odtwarzanie.", resumeBtPlayback = false)
+        }
+
+        // 2. Wznawianie
+        if (norm in setOf("graj", "wznow", "start", "kontynuuj", "graj dalej", "odtwarzaj")) {
+            withContext(Dispatchers.Main) { RadioCommander.resume(app) }
+            return CommandOutcome("Wznawiam odtwarzanie.", resumeBtPlayback = true)
+        }
+
+        // 3. Następna / poprzednia stacja
+        if (norm.contains("nastepn") && (norm.contains("stacj") || norm.contains("radi") || norm == "nastepna" || norm == "dalej")) {
+            withContext(Dispatchers.Main) { RadioCommander.nextRadioPreset(speakConfirm = false) }
+            val title = RadioCommander.currentStationTitle
+            return CommandOutcome("Przełączam na $title.")
+        }
+        if (norm.contains("poprzedni") && (norm.contains("stacj") || norm.contains("radi") || norm == "poprzednia")) {
+            withContext(Dispatchers.Main) { RadioCommander.prevRadioPreset(speakConfirm = false) }
+            val title = RadioCommander.currentStationTitle
+            return CommandOutcome("Wracam do $title.")
+        }
+
+        // 4. Zmiana jakości strumienia
+        if (norm.contains("jakosc") || norm.contains("bitrate") || norm.contains("strumien hd")) {
+            val badge = withContext(Dispatchers.Main) { RadioCommander.cycleStreamQuality() }
+            return CommandOutcome("Przełączam jakość strumienia na $badge.")
+        }
+
+        // 5. Ulubione
+        if (norm.contains("ulubion") && (norm.contains("dodaj") || norm.contains("usun") || norm.contains("zapisz"))) {
+            val added = withContext(Dispatchers.Main) { RadioCommander.toggleCurrentItemFavorite(app) }
+            return if (added) CommandOutcome("Dodano do ulubionych.") else CommandOutcome("Usunięto z ulubionych.")
+        }
+
+        // 6. Ramówka / Co jest grane / Która godzina
+        if (norm.contains("co leci") || norm.contains("co jest grane") || norm.contains("jaka audycja") || norm.contains("ramowk")) {
+            return if (RadioCommander.isPodcastMode) {
+                val pod = RadioCommander.currentPodcastPreset?.name.orEmpty()
+                val ep = RadioCommander.currentEpisode?.title.orEmpty()
+                CommandOutcome("Słuchasz podcastu $pod, odcinek: ${ep.take(70)}.")
+            } else {
+                val st = RadioCommander.currentStationTitle
+                val rds = RadioCommander.liveRdsTrack
+                if (rds.isNotBlank()) CommandOutcome("Na antenie $st teraz: $rds.")
+                else CommandOutcome("Słuchasz stacji $st na żywo.")
+            }
+        }
+
+        // 7. Głośność
+        if (norm.contains("glosniej") || norm.contains("podglos")) {
+            withContext(Dispatchers.Main) { RadioCommander.adjustVolumeByStep(app, up = true) }
+            return CommandOutcome("Podgłaśniam.")
+        }
+        if (norm.contains("ciszej") || norm.contains("przycisz") || norm.contains("scisz")) {
+            withContext(Dispatchers.Main) { RadioCommander.adjustVolumeByStep(app, up = false) }
+            return CommandOutcome("Ściszam.")
+        }
+        Regex("glosnosc.*?(\\d{1,3})").find(norm)?.groupValues?.getOrNull(1)?.toIntOrNull()?.let { pct ->
+            withContext(Dispatchers.Main) { RadioCommander.adjustVolumePercent(pct) }
+            return CommandOutcome("Ustawiam głośność na ${pct.coerceIn(5, 100)} procent.")
+        }
+
+        // 8. Przewijanie podcastu (np. „przewiń 5 minut”, „cofnij 30 sekund”)
+        if (norm.contains("przewin") || norm.contains("cofnij") || norm.contains("do przodu") || norm.contains("do tylu")) {
+            val backward = norm.contains("cofnij") || norm.contains("do tylu") || norm.contains("wstecz")
+            val num = Regex("(\\d+)").find(norm)?.groupValues?.getOrNull(1)?.toLongOrNull()
+            val deltaMs = when {
+                num != null && norm.contains("sek") -> num * 1000L
+                num != null && norm.contains("godz") -> num * 3_600_000L
+                num != null -> num * 60_000L
+                else -> if (backward) 15_000L else 30_000L
+            }
+            val signed = if (backward) -deltaMs else deltaMs
+            withContext(Dispatchers.Main) { RadioCommander.seekRelativeMs(signed) }
+            val label = if (backward) "Cofam nagranie." else "Przewijam do przodu."
+            return CommandOutcome(label)
+        }
+
+        // 9. Prędkość odtwarzania podcastu
+        if (norm.contains("przyspiesz") || norm.contains("zwolnij") || norm.contains("predkosc") || norm.contains("tempo")) {
+            val targetSpeed = when {
+                norm.contains("2") && norm.contains("0") -> 2.0f
+                norm.contains("poltora") || norm.contains("1 5") -> 1.5f
+                norm.contains("1 25") || norm.contains("przyspiesz") -> 1.25f
+                norm.contains("zwolnij") || norm.contains("0 8") -> 0.85f
+                else -> 1.0f
+            }
+            withContext(Dispatchers.Main) { RadioCommander.setPlaybackSpeed(targetSpeed) }
+            return CommandOutcome("Ustawiam prędkość odtwarzania na $targetSpeed.")
+        }
+
+        // 10. Wznów ostatni podcast
+        if (norm.contains("ostatni podcast") || (norm.contains("wznow") && norm.contains("podcast"))) {
+            val ok = withContext(Dispatchers.Main) { RadioCommander.resumeLastPodcast(app, speakConfirm = false) }
+            return if (ok) CommandOutcome("Wznawiam ostatnio słuchany podcast.")
+            else CommandOutcome("Brak zapisanego podcastu w historii.")
+        }
+
+        // Oczyszczenie frazy docelowej
+        val wantsPodcastExplicitly = norm.contains("podcast") || norm.contains("odcinek") || norm.contains("audycj")
+        val wantsRadioExplicitly = norm.contains("radio") || norm.contains("stacj") || norm.contains("fm")
+        val episodeNumberMatch = Regex("(?:odcinek|nr|numer)\\s*(\\d{1,4})").find(norm)?.groupValues?.getOrNull(1)?.toIntOrNull()
+
+        val cleanQuery = norm
+            .replace(Regex("^(wlacz|odtworz|pusc|posluchaj|zagraj|znajdz|szukaj|poprosze|chce)\\s+"), "")
+            .replace(Regex("(?:odcinek|nr|numer)\\s*\\d{1,4}"), "")
+            .replace("najnowszy odcinek", "")
+            .replace("ostatni odcinek", "")
+            .trim()
+            .ifBlank { norm }
+
+        val targetWithoutType = cleanQuery
+            .replace(Regex("^(podcast|radio|stacje|stacja|kanal)\\s+"), "")
+            .trim()
+            .ifBlank { cleanQuery }
+
+        // 11. Dopasowanie podcastu (lokalne + znane z katalogu + iTunes PL)
+        if (!wantsRadioExplicitly || wantsPodcastExplicitly || norm.contains("radio naukowe")) {
+            val knownPods = OnlineCatalogRepository.getAllKnownPodcastsMerged(app)
+            var matchedPod = knownPods.firstOrNull { p ->
+                val pn = normalizePl(p.name)
+                pn == targetWithoutType || pn.contains(targetWithoutType) || targetWithoutType.contains(pn) ||
+                    p.keywords.any { k -> k.length >= 3 && (targetWithoutType.contains(k) || k.contains(targetWithoutType)) }
+            }
+
+            if (matchedPod == null && wantsPodcastExplicitly) {
+                matchedPod = OnlineCatalogRepository.searchItunesPodcastsOnline(targetWithoutType, limit = 5, strictPolishOnly = true).firstOrNull()
+            }
+
+            if (matchedPod != null) {
+                val eps = RadioCommander.fetchPodcastEpisodesList(matchedPod, maxCount = 80)
+                if (eps.isNotEmpty()) {
+                    val chosenEp = if (episodeNumberMatch != null) {
+                        val numStr = episodeNumberMatch.toString()
+                        eps.firstOrNull { it.title.contains("#$numStr") || normalizePl(it.title).contains(" $numStr ") || it.title.startsWith(numStr) }
+                            ?: eps.getOrNull((episodeNumberMatch - 1).coerceAtLeast(0))
+                            ?: eps.first()
+                    } else {
+                        eps.first()
+                    }
+                    withContext(Dispatchers.Main) {
+                        RadioCommander.playPodcastEpisode(matchedPod, chosenEp, autoResume = true, speakConfirm = false)
+                    }
+                    return CommandOutcome("Włączam podcast ${matchedPod.name}.")
+                }
+            }
+        }
+
+        // 12. Dopasowanie stacji radiowej z katalogu głównego
+        val matchedPresetRadio = Catalog.radios.firstOrNull { r ->
+            val rn = normalizePl(r.name)
+            rn == cleanQuery || rn == targetWithoutType || rn.contains(targetWithoutType) ||
+                r.keywords.any { k -> k.length >= 3 && (cleanQuery.contains(k) || targetWithoutType == k) }
+        }
+        if (matchedPresetRadio != null) {
+            withContext(Dispatchers.Main) {
+                RadioCommander.playRadioPreset(matchedPresetRadio, speakConfirm = false)
+            }
+            return CommandOutcome("Włączam ${matchedPresetRadio.name}.")
+        }
+
+        // 13. Wyszukanie w polskich stacjach online (Radio-Browser)
+        val onlineRadioHits = RadioCommander.searchRadioBrowserStations(targetWithoutType, limit = 6)
+        if (onlineRadioHits.isNotEmpty() && !wantsPodcastExplicitly) {
+            val bestRadio = onlineRadioHits.first()
+            val prepared = RadioCommander.prepareOnlineRadioStateForAuto(bestRadio.name, bestRadio.subtitle, bestRadio.streamUrl, bestRadio.artworkUrl)
+            withContext(Dispatchers.Main) {
+                val exo = RadioCommander.ensurePlayer(app)
+                exo.setMediaItem(prepared)
+                exo.prepare()
+                exo.play()
+                RadioCommander.notifyUiState(app)
+            }
+            return CommandOutcome("Włączam stację ${bestRadio.name}.")
+        }
+
+        // 14. Ostateczny fallback: sprawdzenie w iTunes Podcastach PL (gdy użytkownik podał sam tytuł podcastu bez słowa „podcast”)
+        val onlinePods = OnlineCatalogRepository.searchItunesPodcastsOnline(targetWithoutType, limit = 4, strictPolishOnly = true)
+        if (onlinePods.isNotEmpty()) {
+            val pod = onlinePods.first()
+            val eps = RadioCommander.fetchPodcastEpisodesList(pod, maxCount = 30)
+            if (eps.isNotEmpty()) {
+                withContext(Dispatchers.Main) {
+                    RadioCommander.playPodcastEpisode(pod, eps.first(), autoResume = true, speakConfirm = false)
+                }
+                return CommandOutcome("Włączam podcast ${pod.name}.")
+            }
+        }
+
+        return CommandOutcome("Nie znalazłam stacji ani podcastu o nazwie $targetWithoutType.")
+    }
+
+    private fun startSpeakingWaveAnimation() {
+        stopSpeakingWaveAnimation()
+        var phase = 0
+        val task = object : Runnable {
+            override fun run() {
+                if (!isSpeaking) return
+                phase++
+                val wave = 0.28f + 0.42f * kotlin.math.abs(kotlin.math.sin(phase * 0.45f))
+                onVisualizerLevel?.invoke(wave.coerceIn(0.15f, 0.92f), true)
+                mainHandler.postDelayed(this, 65L)
+            }
+        }
+        speakingWaveRunnable = task
+        mainHandler.post(task)
+    }
+
+    private fun stopSpeakingWaveAnimation() {
+        speakingWaveRunnable?.let { mainHandler.removeCallbacks(it) }
+        speakingWaveRunnable = null
+    }
+
+    private fun cancelTimersAndWave() {
+        listenTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
+        listenTimeoutRunnable = null
+        speechWatchdogRunnable?.let { mainHandler.removeCallbacks(it) }
+        speechWatchdogRunnable = null
+        stopSpeakingWaveAnimation()
+    }
+
+    private fun destroyRecognizerOnMain() {
+        val r = speechRecognizer ?: return
+        speechRecognizer = null
+        runCatching { r.setRecognitionListener(null) }
+        runCatching { r.cancel() }
+        runCatching { r.destroy() }
+    }
+
+    private fun updateTranscriptUi(txt: String) {
+        lastTranscript = txt
+        mainHandler.post {
+            onTranscriptChanged?.invoke(txt)
+            onStateChanged?.invoke()
+        }
+    }
+
+    private fun updateGuardBanner(txt: String) {
+        mainHandler.post {
+            RadioCommander.guardStatusText = txt
+            RadioCommander.onStateChanged?.invoke()
         }
     }
 }
