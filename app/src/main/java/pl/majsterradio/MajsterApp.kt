@@ -40,6 +40,7 @@ import android.view.Gravity
 import android.view.KeyEvent
 import android.view.View
 import android.view.ViewGroup
+import android.view.ViewOutlineProvider
 import android.view.WindowManager
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
@@ -376,7 +377,8 @@ class MainActivity : Activity() {
 
         val mainColumn = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            clipChildren = false
+            clipChildren = true
+            clipToPadding = true
             layoutParams = FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT
@@ -400,7 +402,7 @@ class MainActivity : Activity() {
         chipsRowLayout = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            clipChildren = false
+            clipChildren = true
         }
         chipsScrollView.addView(chipsRowLayout)
         mainColumn.addView(
@@ -412,8 +414,14 @@ class MainActivity : Activity() {
         searchBarContainer = buildSearchBarPanel()
         mainColumn.addView(searchBarContainer)
 
-        // 5. Główna lista z recyklingiem ViewHolderów (odświeżanie 0 ms)
+        // 5. Główna lista z recyklingiem ViewHolderów w twardo przyciętym oknie (viewport)
         rowsAdapter = K2049RowsAdapter()
+        val listViewport = FrameLayout(this).apply {
+            clipChildren = true
+            clipToPadding = true
+            outlineProvider = ViewOutlineProvider.BOUNDS
+            clipToOutline = true
+        }
         contentListView = ListView(this).apply {
             adapter = rowsAdapter
             divider = null
@@ -422,11 +430,19 @@ class MainActivity : Activity() {
             cacheColorHint = Color.TRANSPARENT
             overScrollMode = View.OVER_SCROLL_NEVER
             isVerticalScrollBarEnabled = false
+            clipChildren = true
             clipToPadding = false
-            setPadding(dp(10), dp(2), dp(10), dp(10))
+            outlineProvider = ViewOutlineProvider.BOUNDS
+            clipToOutline = true
+            setPadding(dp(10), dp(4), dp(10), dp(10))
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
         }
+        listViewport.addView(contentListView)
         mainColumn.addView(
-            contentListView,
+            listViewport,
             LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
         )
 
@@ -459,7 +475,7 @@ class MainActivity : Activity() {
         val headerHost = K2049TopHeaderFrame(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(12), dp(12), dp(12), dp(10))
+            setPadding(dp(12), dp(10), dp(12), dp(9))
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
@@ -477,8 +493,8 @@ class MainActivity : Activity() {
             ).apply {
                 cornerRadius = dpF(3f)
             }
-            layoutParams = LinearLayout.LayoutParams(dp(4), dp(34)).apply {
-                rightMargin = dp(10)
+            layoutParams = LinearLayout.LayoutParams(dp(4), dp(32)).apply {
+                rightMargin = dp(8)
             }
         }
         headerHost.addView(amberAccentBar)
@@ -492,9 +508,9 @@ class MainActivity : Activity() {
         val mainTitle = TextView(this).apply {
             text = "K-2049 // AUDIO"
             setTextColor(Color.parseColor(COLOR_ACCENT_AMBER_BRIGHT))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 20f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 18.5f)
             typeface = Typeface.create("sans-serif-condensed", Typeface.BOLD)
-            letterSpacing = 0.05f
+            letterSpacing = 0.03f
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
             setShadowLayer(dpF(9f), 0f, 0f, Color.parseColor("#B5FF9800"))
@@ -502,8 +518,8 @@ class MainActivity : Activity() {
         val subTitle = TextView(this).apply {
             text = "CRT HUD • HD STREAM"
             setTextColor(Color.parseColor(COLOR_ACCENT_CYAN_SOFT))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
-            letterSpacing = 0.08f
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
+            letterSpacing = 0.06f
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
         }
@@ -512,8 +528,8 @@ class MainActivity : Activity() {
         headerHost.addView(titleCol)
 
         topJoiLensBtn = K2049JoiLensButtonView(this).apply {
-            layoutParams = LinearLayout.LayoutParams(dp(54), dp(54)).apply {
-                rightMargin = dp(8)
+            layoutParams = LinearLayout.LayoutParams(dp(48), dp(48)).apply {
+                rightMargin = dp(6)
             }
             setOnClickListener { handleJoiLensClick() }
         }
@@ -521,12 +537,12 @@ class MainActivity : Activity() {
 
         guardToggleBtn = TextView(this).apply {
             text = "SCAN / TŁO"
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
             typeface = Typeface.create("sans-serif-condensed", Typeface.BOLD)
-            letterSpacing = 0.06f
+            letterSpacing = 0.05f
             gravity = Gravity.CENTER
             setSingleLine(true)
-            setPadding(dp(12), dp(9), dp(12), dp(9))
+            setPadding(dp(10), dp(8), dp(10), dp(8))
             background = hudFrame(
                 fillTopHex = "#0A1826",
                 fillBottomHex = "#07111C",
