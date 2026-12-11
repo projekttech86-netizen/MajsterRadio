@@ -13,13 +13,18 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.ColorFilter
 import android.graphics.LinearGradient
 import android.graphics.Paint
 import android.graphics.Path
+import android.graphics.PixelFormat
+import android.graphics.RadialGradient
+import android.graphics.Rect
 import android.graphics.RectF
 import android.graphics.Shader
 import android.graphics.Typeface
 import android.graphics.drawable.ColorDrawable
+import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.os.Bundle
@@ -64,6 +69,9 @@ import org.json.JSONObject
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.PI
+import kotlin.math.abs
+import kotlin.math.cos
+import kotlin.math.min
 import kotlin.math.sin
 
 class MainActivity : Activity() {
@@ -114,17 +122,24 @@ class MainActivity : Activity() {
         ) : UiRow()
     }
 
+    private class BottomTabRefs(
+        val container: LinearLayout,
+        val labelTv: TextView,
+        val iconDrawable: K2049TabVectorDrawable
+    )
+
     companion object {
         private const val REQ_AUDIO_PERM_JOI = 2049
         private const val REQ_AUDIO_PERM_GUARD = 2050
 
-        private const val COLOR_BG_MAIN = "#060A10"
-        private const val COLOR_BG_PANEL = "#0D141F"
-        private const val COLOR_BG_CARD = "#101824"
-        private const val COLOR_BORDER_SUBTLE = "#1E2C3E"
+        private const val COLOR_BG_MAIN = "#050911"
+        private const val COLOR_BG_PANEL = "#0A1320"
+        private const val COLOR_BG_CARD = "#0B1523"
+        private const val COLOR_BORDER_SUBTLE = "#1B3B56"
         private const val COLOR_ACCENT_AMBER = "#FF9800"
-        private const val COLOR_ACCENT_AMBER_BRIGHT = "#FFA726"
+        private const val COLOR_ACCENT_AMBER_BRIGHT = "#FFB74D"
         private const val COLOR_ACCENT_CYAN = "#00DCEB"
+        private const val COLOR_ACCENT_CYAN_SOFT = "#7DD3FC"
         private const val COLOR_TEXT_PRIMARY = "#F8FAFC"
         private const val COLOR_TEXT_SECONDARY = "#94A3B8"
     }
@@ -145,6 +160,7 @@ class MainActivity : Activity() {
     private var joiDrawerExpanded: Boolean = false
     private var fullPlayerVisible: Boolean = false
     private var userDraggingSeekBar: Boolean = false
+    private var lastSyncedActiveSignature: String = ""
 
     // Widoki głównego ekranu K-2049
     private lateinit var guardToggleBtn: TextView
@@ -169,14 +185,15 @@ class MainActivity : Activity() {
     private lateinit var miniArtIv: ImageView
     private lateinit var miniTitleTv: TextView
     private lateinit var miniSubTv: TextView
+    private lateinit var miniSpectrumView: K2049MiniSpectrumView
     private lateinit var miniStarBtn: TextView
-    private lateinit var miniPlayPauseBtn: TextView
+    private lateinit var miniPlayPauseBtn: K2049HexPlayButtonView
     private lateinit var miniProgressFill: View
     private lateinit var miniProgressRest: View
 
-    private lateinit var tabRadioBtn: TextView
-    private lateinit var tabPodcastsBtn: TextView
-    private lateinit var tabSearchBtn: TextView
+    private lateinit var tabRadioRefs: BottomTabRefs
+    private lateinit var tabPodcastsRefs: BottomTabRefs
+    private lateinit var tabSearchRefs: BottomTabRefs
 
     // Pełnoekranowy odtwarzacz (Overlay)
     private lateinit var fullPlayerOverlay: FrameLayout
@@ -344,12 +361,13 @@ class MainActivity : Activity() {
     }
 
     // =========================================================================
-    // BUDOWA KOMPLETNEGO INTERFEJSU K-2049 CRT HUD
+    // BUDOWA KOMPLETNEGO INTERFEJSU K-2049 CRT HUD (ETAP 1 — AMBIENT NEON HUD)
     // =========================================================================
 
     private fun buildRootLayout(): View {
+        val density = resources.displayMetrics.density
         val rootFrame = FrameLayout(this).apply {
-            setBackgroundColor(Color.parseColor(COLOR_BG_MAIN))
+            background = K2049BackdropDrawable(density)
             layoutParams = ViewGroup.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT
@@ -358,37 +376,43 @@ class MainActivity : Activity() {
 
         val mainColumn = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
+            clipChildren = false
             layoutParams = FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT
             )
         }
 
-        // 1. Górny pasek nagłówka K-2049 // AUDIO + TŁO + Soczewka Joi [◎]
+        // 1. Górny pasek HUD z radarem Joi oraz przełącznikiem TŁO
         mainColumn.addView(buildTopHudHeader())
 
         // 2. Rozwijana szufladka asystentki Joi z oscyloskopem Voight-Kampff
         joiDrawerContainer = buildJoiDrawerPanel()
         mainColumn.addView(joiDrawerContainer)
 
-        // 3. Pasek poziomych pigułek kategorii (Radio / Podcasty)
+        // 3. Pasek poziomych modułów kategorii (Radio / Podcasty)
         chipsScrollView = HorizontalScrollView(this).apply {
             isHorizontalScrollBarEnabled = false
             overScrollMode = View.OVER_SCROLL_NEVER
-            setPadding(dp(12), dp(6), dp(12), dp(8))
+            clipToPadding = false
+            setPadding(dp(10), dp(4), dp(10), dp(6))
         }
         chipsRowLayout = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
+            clipChildren = false
         }
         chipsScrollView.addView(chipsRowLayout)
-        mainColumn.addView(chipsScrollView, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        mainColumn.addView(
+            chipsScrollView,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+        )
 
         // 4. Pasek wyszukiwania (widoczny na zakładce SZUKAJ)
         searchBarContainer = buildSearchBarPanel()
         mainColumn.addView(searchBarContainer)
 
-        // 5. Główna lista z recyklingiem ViewHolderów (odświeżanie 0 ms bez konieczności przewijania palcem)
+        // 5. Główna lista z recyklingiem ViewHolderów (odświeżanie 0 ms)
         rowsAdapter = K2049RowsAdapter()
         contentListView = ListView(this).apply {
             adapter = rowsAdapter
@@ -399,18 +423,26 @@ class MainActivity : Activity() {
             overScrollMode = View.OVER_SCROLL_NEVER
             isVerticalScrollBarEnabled = false
             clipToPadding = false
-            setPadding(dp(12), dp(4), dp(12), dp(12))
+            setPadding(dp(10), dp(2), dp(10), dp(10))
         }
         mainColumn.addView(
             contentListView,
             LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
         )
 
-        // 6. Dolny Mini-Player z osią postępu
+        // 6. Futurystyczny Mini-Player z heksagonalnym Play i mini-falą
         miniPlayerCard = buildMiniPlayerBar()
         mainColumn.addView(miniPlayerCard)
 
-        // 7. Dolny pasek 3 zakładek (RADIO | PODCASTY | SZUKAJ)
+        // 7. Załamana linia horyzontu HUD + Dolny pasek 3 zakładek (RADIO | PODCASTY | SZUKAJ)
+        mainColumn.addView(
+            K2049BottomHorizonView(this).apply {
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(10)).apply {
+                    leftMargin = dp(8)
+                    rightMargin = dp(8)
+                }
+            }
+        )
         mainColumn.addView(buildBottomTabsBar())
 
         rootFrame.addView(mainColumn)
@@ -424,77 +456,116 @@ class MainActivity : Activity() {
     }
 
     private fun buildTopHudHeader(): View {
-        val bar = LinearLayout(this).apply {
+        val headerHost = K2049TopHeaderFrame(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(14), dp(12), dp(14), dp(8))
+            setPadding(dp(12), dp(12), dp(12), dp(10))
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
         }
 
-        val orangeBar = View(this).apply {
-            background = roundedShape(COLOR_ACCENT_AMBER, radiusDp = 4f)
-            layoutParams = LinearLayout.LayoutParams(dp(5), dp(28)).apply {
+        val amberAccentBar = View(this).apply {
+            background = GradientDrawable(
+                GradientDrawable.Orientation.TOP_BOTTOM,
+                intArrayOf(
+                    Color.parseColor("#FFD54F"),
+                    Color.parseColor(COLOR_ACCENT_AMBER),
+                    Color.parseColor("#E65100")
+                )
+            ).apply {
+                cornerRadius = dpF(3f)
+            }
+            layoutParams = LinearLayout.LayoutParams(dp(4), dp(34)).apply {
                 rightMargin = dp(10)
             }
         }
-        bar.addView(orangeBar)
+        headerHost.addView(amberAccentBar)
 
         val titleCol = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                rightMargin = dp(6)
+            }
         }
         val mainTitle = TextView(this).apply {
             text = "K-2049 // AUDIO"
-            setTextColor(Color.parseColor(COLOR_TEXT_PRIMARY))
+            setTextColor(Color.parseColor(COLOR_ACCENT_AMBER_BRIGHT))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 20f)
-            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
-            letterSpacing = 0.03f
+            typeface = Typeface.create("sans-serif-condensed", Typeface.BOLD)
+            letterSpacing = 0.05f
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            setShadowLayer(dpF(9f), 0f, 0f, Color.parseColor("#B5FF9800"))
         }
         val subTitle = TextView(this).apply {
             text = "CRT HUD • HD STREAM"
-            setTextColor(Color.parseColor(COLOR_ACCENT_CYAN))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
-            letterSpacing = 0.06f
+            setTextColor(Color.parseColor(COLOR_ACCENT_CYAN_SOFT))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
+            letterSpacing = 0.08f
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
         }
         titleCol.addView(mainTitle)
         titleCol.addView(subTitle)
-        bar.addView(titleCol)
-
-        guardToggleBtn = TextView(this).apply {
-            text = "○ TŁO"
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
-            typeface = Typeface.DEFAULT_BOLD
-            gravity = Gravity.CENTER
-            setPadding(dp(14), dp(8), dp(14), dp(8))
-            background = roundedShape("#0E1623", strokeHex = COLOR_BORDER_SUBTLE, strokeWidthDp = 1f, radiusDp = 20f)
-            setTextColor(Color.parseColor(COLOR_TEXT_SECONDARY))
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                rightMargin = dp(10)
-            }
-            setOnClickListener { toggleBackgroundVoiceGuard() }
-        }
-        bar.addView(guardToggleBtn)
+        headerHost.addView(titleCol)
 
         topJoiLensBtn = K2049JoiLensButtonView(this).apply {
-            layoutParams = LinearLayout.LayoutParams(dp(46), dp(46))
+            layoutParams = LinearLayout.LayoutParams(dp(54), dp(54)).apply {
+                rightMargin = dp(8)
+            }
             setOnClickListener { handleJoiLensClick() }
         }
-        bar.addView(topJoiLensBtn)
+        headerHost.addView(topJoiLensBtn)
 
-        return bar
+        guardToggleBtn = TextView(this).apply {
+            text = "SCAN / TŁO"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            typeface = Typeface.create("sans-serif-condensed", Typeface.BOLD)
+            letterSpacing = 0.06f
+            gravity = Gravity.CENTER
+            setSingleLine(true)
+            setPadding(dp(12), dp(9), dp(12), dp(9))
+            background = hudFrame(
+                fillTopHex = "#0A1826",
+                fillBottomHex = "#07111C",
+                strokeHex = "#1E6082",
+                glowHex = COLOR_ACCENT_CYAN,
+                bracketHex = COLOR_ACCENT_CYAN,
+                cutDp = 7f,
+                insetDp = 2.5f,
+                glowStrength = 0.45f
+            )
+            setTextColor(Color.parseColor(COLOR_ACCENT_CYAN_SOFT))
+            setOnClickListener { toggleBackgroundVoiceGuard() }
+        }
+        headerHost.addView(guardToggleBtn)
+
+        return headerHost
     }
 
     private fun buildJoiDrawerPanel(): LinearLayout {
         val drawer = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             visibility = View.GONE
-            setPadding(dp(14), dp(10), dp(14), dp(12))
-            background = roundedShape("#0B1320", strokeHex = "#1E3A5F", strokeWidthDp = 1f, radiusDp = 16f)
+            setPadding(dp(14), dp(12), dp(14), dp(12))
+            background = hudFrame(
+                fillTopHex = "#0D1A2B",
+                fillBottomHex = "#08111D",
+                strokeHex = "#246B8E",
+                glowHex = COLOR_ACCENT_CYAN,
+                bracketHex = COLOR_ACCENT_CYAN,
+                cutDp = 10f,
+                insetDp = 3f,
+                glowStrength = 0.65f
+            )
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
             ).apply {
-                leftMargin = dp(12)
-                rightMargin = dp(12)
+                leftMargin = dp(10)
+                rightMargin = dp(10)
                 bottomMargin = dp(6)
             }
         }
@@ -516,8 +587,17 @@ class MainActivity : Activity() {
             text = "GŁOS WŁ."
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
             typeface = Typeface.DEFAULT_BOLD
-            setPadding(dp(10), dp(5), dp(10), dp(5))
-            background = roundedShape("#132032", strokeHex = COLOR_BORDER_SUBTLE, strokeWidthDp = 1f, radiusDp = 12f)
+            setPadding(dp(10), dp(6), dp(10), dp(6))
+            background = hudFrame(
+                fillTopHex = "#112236",
+                fillBottomHex = "#0B1726",
+                strokeHex = COLOR_BORDER_SUBTLE,
+                glowHex = COLOR_ACCENT_CYAN,
+                bracketHex = COLOR_ACCENT_CYAN,
+                cutDp = 6f,
+                insetDp = 2f,
+                glowStrength = 0.25f
+            )
             setTextColor(Color.parseColor(COLOR_TEXT_PRIMARY))
             setOnClickListener {
                 RadioCommander.setVoiceMuted(!RadioCommander.ttsMuted)
@@ -559,10 +639,19 @@ class MainActivity : Activity() {
             inputType = InputType.TYPE_CLASS_TEXT
             imeOptions = EditorInfo.IME_ACTION_SEND
             setSingleLine(true)
-            setPadding(dp(12), dp(8), dp(12), dp(8))
-            background = roundedShape("#070C14", strokeHex = COLOR_BORDER_SUBTLE, strokeWidthDp = 1f, radiusDp = 12f)
+            setPadding(dp(12), dp(9), dp(12), dp(9))
+            background = hudFrame(
+                fillTopHex = "#070E18",
+                fillBottomHex = "#060B13",
+                strokeHex = COLOR_BORDER_SUBTLE,
+                glowHex = COLOR_ACCENT_CYAN,
+                bracketHex = "#2980A6",
+                cutDp = 7f,
+                insetDp = 2f,
+                glowStrength = 0.2f
+            )
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
-                rightMargin = dp(8)
+                rightMargin = dp(6)
             }
             setOnEditorActionListener { _, actionId, _ ->
                 if (actionId == EditorInfo.IME_ACTION_SEND || actionId == EditorInfo.IME_ACTION_DONE) {
@@ -572,12 +661,21 @@ class MainActivity : Activity() {
             }
         }
         val speakNowBtn = TextView(this).apply {
-            text = "🎤 MÓW"
-            setTextColor(Color.parseColor("#081018"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            text = "MÓW"
+            setTextColor(Color.parseColor(COLOR_ACCENT_CYAN))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             typeface = Typeface.DEFAULT_BOLD
-            setPadding(dp(12), dp(9), dp(12), dp(9))
-            background = roundedShape(COLOR_ACCENT_CYAN, radiusDp = 12f)
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            background = hudFrame(
+                fillTopHex = "#0B2536",
+                fillBottomHex = "#071824",
+                strokeHex = COLOR_ACCENT_CYAN,
+                glowHex = COLOR_ACCENT_CYAN,
+                bracketHex = COLOR_ACCENT_CYAN,
+                cutDp = 7f,
+                insetDp = 2f,
+                glowStrength = 0.55f
+            )
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
                 rightMargin = dp(6)
             }
@@ -585,11 +683,20 @@ class MainActivity : Activity() {
         }
         val sendCmdBtn = TextView(this).apply {
             text = "WYŚLIJ"
-            setTextColor(Color.parseColor("#0B0F17"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            setTextColor(Color.parseColor(COLOR_ACCENT_AMBER_BRIGHT))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             typeface = Typeface.DEFAULT_BOLD
-            setPadding(dp(12), dp(9), dp(12), dp(9))
-            background = roundedShape(COLOR_ACCENT_AMBER, radiusDp = 12f)
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            background = hudFrame(
+                fillTopHex = "#291807",
+                fillBottomHex = "#170E05",
+                strokeHex = COLOR_ACCENT_AMBER,
+                glowHex = COLOR_ACCENT_AMBER,
+                bracketHex = COLOR_ACCENT_AMBER_BRIGHT,
+                cutDp = 7f,
+                insetDp = 2f,
+                glowStrength = 0.6f
+            )
             setOnClickListener { submitTypedJoiCommand() }
         }
         inputRow.addView(joiCommandInput)
@@ -605,18 +712,27 @@ class MainActivity : Activity() {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             visibility = View.GONE
-            setPadding(dp(12), dp(4), dp(12), dp(8))
+            setPadding(dp(10), dp(4), dp(10), dp(6))
         }
         searchInputEt = EditText(this).apply {
             hint = "Szukaj stacji lub polskiego podcastu..."
             setHintTextColor(Color.parseColor("#64748B"))
             setTextColor(Color.parseColor(COLOR_TEXT_PRIMARY))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
             inputType = InputType.TYPE_CLASS_TEXT
             imeOptions = EditorInfo.IME_ACTION_SEARCH
             setSingleLine(true)
-            setPadding(dp(14), dp(10), dp(14), dp(10))
-            background = roundedShape("#0D1522", strokeHex = COLOR_BORDER_SUBTLE, strokeWidthDp = 1f, radiusDp = 14f)
+            setPadding(dp(14), dp(11), dp(14), dp(11))
+            background = hudFrame(
+                fillTopHex = "#0B1624",
+                fillBottomHex = "#07101B",
+                strokeHex = "#235475",
+                glowHex = COLOR_ACCENT_CYAN,
+                bracketHex = COLOR_ACCENT_CYAN,
+                cutDp = 8f,
+                insetDp = 2.5f,
+                glowStrength = 0.4f
+            )
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
                 rightMargin = dp(8)
             }
@@ -646,11 +762,22 @@ class MainActivity : Activity() {
         }
         val clearOrSearchBtn = TextView(this).apply {
             text = "SZUKAJ"
-            setTextColor(Color.parseColor("#0B0F17"))
+            setTextColor(Color.parseColor(COLOR_ACCENT_AMBER_BRIGHT))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
-            typeface = Typeface.DEFAULT_BOLD
-            setPadding(dp(14), dp(11), dp(14), dp(11))
-            background = roundedShape(COLOR_ACCENT_AMBER, radiusDp = 14f)
+            typeface = Typeface.create("sans-serif-condensed", Typeface.BOLD)
+            letterSpacing = 0.06f
+            setPadding(dp(15), dp(12), dp(15), dp(12))
+            background = hudFrame(
+                fillTopHex = "#281808",
+                fillBottomHex = "#160D05",
+                strokeHex = COLOR_ACCENT_AMBER,
+                glowHex = COLOR_ACCENT_AMBER,
+                bracketHex = COLOR_ACCENT_AMBER_BRIGHT,
+                cutDp = 8f,
+                insetDp = 2.5f,
+                glowStrength = 0.75f
+            )
+            setShadowLayer(dpF(6f), 0f, 0f, Color.parseColor("#99FF9800"))
             setOnClickListener {
                 hideKeyboard(searchInputEt)
                 searchDebounceJob?.cancel()
@@ -665,15 +792,24 @@ class MainActivity : Activity() {
     private fun buildMiniPlayerBar(): LinearLayout {
         val wrapper = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            background = roundedShape("#0E1520", strokeHex = COLOR_ACCENT_AMBER, strokeWidthDp = 1.2f, radiusDp = 18f)
+            background = hudFrame(
+                fillTopHex = "#1B150E",
+                fillBottomHex = "#0D131D",
+                strokeHex = "#FFA726",
+                glowHex = COLOR_ACCENT_AMBER,
+                bracketHex = "#FFD54F",
+                cutDp = 12f,
+                insetDp = 4f,
+                glowStrength = 1.0f
+            )
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
             ).apply {
-                leftMargin = dp(12)
-                rightMargin = dp(12)
-                topMargin = dp(4)
-                bottomMargin = dp(8)
+                leftMargin = dp(8)
+                rightMargin = dp(8)
+                topMargin = dp(2)
+                bottomMargin = dp(2)
             }
             setOnClickListener { setFullPlayerVisible(true) }
         }
@@ -681,48 +817,85 @@ class MainActivity : Activity() {
         val row = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(10), dp(9), dp(10), dp(8))
+            setPadding(dp(12), dp(10), dp(10), dp(7))
         }
 
-        miniArtIv = ImageView(this).apply {
-            scaleType = ImageView.ScaleType.CENTER_CROP
-            background = roundedShape("#1B2638", radiusDp = 10f)
-            clipToOutline = true
-            layoutParams = LinearLayout.LayoutParams(dp(48), dp(48)).apply {
+        val artSocket = FrameLayout(this).apply {
+            setPadding(dp(4), dp(4), dp(4), dp(4))
+            background = hudFrame(
+                fillTopHex = "#0D1826",
+                fillBottomHex = "#08101A",
+                strokeHex = "#1D4E6B",
+                glowHex = COLOR_ACCENT_CYAN,
+                bracketHex = COLOR_ACCENT_CYAN,
+                cutDp = 4f,
+                insetDp = 1.5f,
+                glowStrength = 0.55f,
+                outerBrackets = true
+            )
+            layoutParams = LinearLayout.LayoutParams(dp(58), dp(58)).apply {
                 rightMargin = dp(11)
             }
         }
-        row.addView(miniArtIv)
+        miniArtIv = ImageView(this).apply {
+            scaleType = ImageView.ScaleType.CENTER_CROP
+            background = roundedShape("#162233", radiusDp = 6f)
+            clipToOutline = true
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+        }
+        artSocket.addView(miniArtIv)
+        row.addView(artSocket)
 
         val textCol = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                rightMargin = dp(6)
+            }
         }
         miniTitleTv = TextView(this).apply {
             text = "Wybierz stację lub podcast"
             setTextColor(Color.parseColor(COLOR_TEXT_PRIMARY))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f)
             typeface = Typeface.DEFAULT_BOLD
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
         }
         miniSubTv = TextView(this).apply {
             text = "Gotowy do odbioru HD"
-            setTextColor(Color.parseColor(COLOR_TEXT_SECONDARY))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            setTextColor(Color.parseColor("#CBD5E1"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
         }
+        miniSpectrumView = K2049MiniSpectrumView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(17)).apply {
+                topMargin = dp(4)
+            }
+        }
         textCol.addView(miniTitleTv)
         textCol.addView(miniSubTv)
+        textCol.addView(miniSpectrumView)
         row.addView(textCol)
+
+        miniPlayPauseBtn = K2049HexPlayButtonView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(dp(50), dp(50))
+            setOnClickListener {
+                RadioCommander.togglePlayPause(this@MainActivity)
+            }
+        }
+        row.addView(miniPlayPauseBtn)
 
         miniStarBtn = TextView(this).apply {
             text = "☆"
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 21f)
-            setTextColor(Color.parseColor(COLOR_ACCENT_AMBER))
+            setTextColor(Color.parseColor(COLOR_ACCENT_AMBER_BRIGHT))
             gravity = Gravity.CENTER
-            setPadding(dp(10), dp(4), dp(10), dp(4))
+            setShadowLayer(dpF(8f), 0f, 0f, Color.parseColor("#B5FF9800"))
+            setPadding(dp(6), dp(6), dp(6), dp(6))
+            layoutParams = LinearLayout.LayoutParams(dp(36), dp(46))
             setOnClickListener {
                 RadioCommander.toggleCurrentItemFavorite(this@MainActivity)
                 if ((activeTab == MainTab.RADIO && selectedRadioChipId == "fav") ||
@@ -734,33 +907,19 @@ class MainActivity : Activity() {
             }
         }
         row.addView(miniStarBtn)
-
-        miniPlayPauseBtn = TextView(this).apply {
-            text = "▶"
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 18f)
-            setTextColor(Color.parseColor("#0B0F17"))
-            typeface = Typeface.DEFAULT_BOLD
-            gravity = Gravity.CENTER
-            background = ovalShape(COLOR_ACCENT_AMBER)
-            layoutParams = LinearLayout.LayoutParams(dp(44), dp(44))
-            setOnClickListener {
-                RadioCommander.togglePlayPause(this@MainActivity)
-            }
-        }
-        row.addView(miniPlayPauseBtn)
         wrapper.addView(row)
 
         val progressTrack = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            setBackgroundColor(Color.parseColor("#1D283A"))
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(3)).apply {
-                leftMargin = dp(12)
-                rightMargin = dp(12)
-                bottomMargin = dp(2)
+            setBackgroundColor(Color.parseColor("#1A2638"))
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(2)).apply {
+                leftMargin = dp(16)
+                rightMargin = dp(16)
+                bottomMargin = dp(6)
             }
         }
         miniProgressFill = View(this).apply {
-            setBackgroundColor(Color.parseColor(COLOR_ACCENT_AMBER))
+            setBackgroundColor(Color.parseColor(COLOR_ACCENT_AMBER_BRIGHT))
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 0f)
         }
         miniProgressRest = View(this).apply {
@@ -778,29 +937,48 @@ class MainActivity : Activity() {
         val bar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
-            setPadding(dp(12), dp(2), dp(12), dp(10))
+            setPadding(dp(8), dp(2), dp(8), dp(10))
         }
 
-        fun createTabBtn(label: String, tab: MainTab): TextView = TextView(this).apply {
-            text = label
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
-            typeface = Typeface.DEFAULT_BOLD
-            gravity = Gravity.CENTER
-            setPadding(dp(8), dp(11), dp(8), dp(11))
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
-                leftMargin = dp(4)
-                rightMargin = dp(4)
+        val density = resources.displayMetrics.density
+
+        fun createTabRefs(label: String, iconKind: Int, tab: MainTab): BottomTabRefs {
+            val iconDrawable = K2049TabVectorDrawable(iconKind, density)
+            val box = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER
+                setPadding(dp(8), dp(11), dp(8), dp(11))
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                    leftMargin = dp(3)
+                    rightMargin = dp(3)
+                }
+                setOnClickListener { switchMainTab(tab) }
             }
-            setOnClickListener { switchMainTab(tab) }
+            val iconIv = ImageView(this).apply {
+                setImageDrawable(iconDrawable)
+                layoutParams = LinearLayout.LayoutParams(dp(16), dp(16)).apply {
+                    rightMargin = dp(6)
+                }
+            }
+            val labelTv = TextView(this).apply {
+                text = label
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+                typeface = Typeface.create("sans-serif-condensed", Typeface.BOLD)
+                letterSpacing = 0.06f
+                setSingleLine(true)
+            }
+            box.addView(iconIv)
+            box.addView(labelTv)
+            return BottomTabRefs(box, labelTv, iconDrawable)
         }
 
-        tabRadioBtn = createTabBtn("RADIO", MainTab.RADIO)
-        tabPodcastsBtn = createTabBtn("PODCASTY", MainTab.PODCASTS)
-        tabSearchBtn = createTabBtn("🔍 SZUKAJ", MainTab.SEARCH)
+        tabRadioRefs = createTabRefs("RADIO", K2049TabVectorDrawable.KIND_RADIO, MainTab.RADIO)
+        tabPodcastsRefs = createTabRefs("PODCASTY", K2049TabVectorDrawable.KIND_PODCAST, MainTab.PODCASTS)
+        tabSearchRefs = createTabRefs("SZUKAJ", K2049TabVectorDrawable.KIND_SEARCH, MainTab.SEARCH)
 
-        bar.addView(tabRadioBtn)
-        bar.addView(tabPodcastsBtn)
-        bar.addView(tabSearchBtn)
+        bar.addView(tabRadioRefs.container)
+        bar.addView(tabPodcastsRefs.container)
+        bar.addView(tabSearchRefs.container)
         return bar
     }
 
@@ -863,7 +1041,7 @@ class MainActivity : Activity() {
         headerCenter.addView(fullHeaderStationTv)
 
         fullJoiLensBtn = K2049JoiLensButtonView(this).apply {
-            layoutParams = LinearLayout.LayoutParams(dp(42), dp(42)).apply {
+            layoutParams = LinearLayout.LayoutParams(dp(44), dp(44)).apply {
                 rightMargin = dp(8)
             }
             setOnClickListener {
@@ -1130,18 +1308,41 @@ class MainActivity : Activity() {
     }
 
     private fun updateBottomTabStyles() {
-        fun styleTab(btn: TextView, selected: Boolean) {
+        fun styleTab(refs: BottomTabRefs, selected: Boolean) {
             if (selected) {
-                btn.background = roundedShape("#121A26", strokeHex = COLOR_ACCENT_AMBER, strokeWidthDp = 1.4f, radiusDp = 14f)
-                btn.setTextColor(Color.parseColor(COLOR_ACCENT_AMBER_BRIGHT))
+                refs.container.background = hudFrame(
+                    fillTopHex = "#241608",
+                    fillBottomHex = "#130D06",
+                    strokeHex = "#FFA726",
+                    glowHex = COLOR_ACCENT_AMBER,
+                    bracketHex = "#FFD54F",
+                    cutDp = 8f,
+                    insetDp = 3f,
+                    glowStrength = 0.9f,
+                    showSideSparks = true
+                )
+                refs.labelTv.setTextColor(Color.parseColor(COLOR_ACCENT_AMBER_BRIGHT))
+                refs.labelTv.setShadowLayer(dpF(7f), 0f, 0f, Color.parseColor("#AAFF9800"))
+                refs.iconDrawable.setTintHex(COLOR_ACCENT_AMBER_BRIGHT, glowing = true)
             } else {
-                btn.background = roundedShape("#0B111B", strokeHex = COLOR_BORDER_SUBTLE, strokeWidthDp = 1f, radiusDp = 14f)
-                btn.setTextColor(Color.parseColor(COLOR_TEXT_PRIMARY))
+                refs.container.background = hudFrame(
+                    fillTopHex = "#0A1522",
+                    fillBottomHex = "#070E18",
+                    strokeHex = "#1A4563",
+                    glowHex = COLOR_ACCENT_CYAN,
+                    bracketHex = "#28A8C4",
+                    cutDp = 8f,
+                    insetDp = 3f,
+                    glowStrength = 0.3f
+                )
+                refs.labelTv.setTextColor(Color.parseColor(COLOR_ACCENT_CYAN_SOFT))
+                refs.labelTv.setShadowLayer(0f, 0f, 0f, Color.TRANSPARENT)
+                refs.iconDrawable.setTintHex(COLOR_ACCENT_CYAN_SOFT, glowing = false)
             }
         }
-        styleTab(tabRadioBtn, activeTab == MainTab.RADIO)
-        styleTab(tabPodcastsBtn, activeTab == MainTab.PODCASTS)
-        styleTab(tabSearchBtn, activeTab == MainTab.SEARCH)
+        styleTab(tabRadioRefs, activeTab == MainTab.RADIO)
+        styleTab(tabPodcastsRefs, activeTab == MainTab.PODCASTS)
+        styleTab(tabSearchRefs, activeTab == MainTab.SEARCH)
     }
 
     private fun rebuildCategoryChips() {
@@ -1149,19 +1350,20 @@ class MainActivity : Activity() {
 
         data class ChipSpec(val id: String, val label: String)
 
+        val plLocale = Locale.forLanguageTag("pl-PL")
         val specs = mutableListOf<ChipSpec>()
         val selectedId = if (activeTab == MainTab.RADIO) {
-            specs.add(ChipSpec("fav", "★ Ulubione"))
-            specs.add(ChipSpec("recent", "↺ Ostatnio"))
+            specs.add(ChipSpec("fav", "★ ULUBIONE"))
+            specs.add(ChipSpec("recent", "↺ OSTATNIE"))
             OnlineCatalogRepository.radioCategories.forEach { cat ->
-                specs.add(ChipSpec(cat.id, cat.title))
+                specs.add(ChipSpec(cat.id, cat.title.uppercase(plLocale)))
             }
             selectedRadioChipId
         } else {
-            specs.add(ChipSpec("fav", "★ Ulubione"))
-            specs.add(ChipSpec("recent", "↺ Ostatnio"))
+            specs.add(ChipSpec("fav", "★ ULUBIONE"))
+            specs.add(ChipSpec("recent", "↺ OSTATNIE"))
             OnlineCatalogRepository.podcastCategories.forEach { cat ->
-                specs.add(ChipSpec(cat.id, cat.title))
+                specs.add(ChipSpec(cat.id, cat.title.uppercase(plLocale)))
             }
             selectedPodcastChipId
         }
@@ -1172,22 +1374,43 @@ class MainActivity : Activity() {
             val isSelected = (spec.id == selectedId)
             val chipTv = TextView(this).apply {
                 text = spec.label
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
-                typeface = if (isSelected) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                typeface = Typeface.create("sans-serif-condensed", if (isSelected) Typeface.BOLD else Typeface.NORMAL)
+                letterSpacing = 0.05f
                 setSingleLine(true)
-                setPadding(dp(16), dp(9), dp(16), dp(9))
+                setPadding(dp(15), dp(9), dp(15), dp(9))
                 if (isSelected) {
-                    setTextColor(Color.parseColor("#0B0F17"))
-                    background = roundedShape(COLOR_ACCENT_AMBER, radiusDp = 20f)
+                    setTextColor(Color.parseColor(COLOR_ACCENT_AMBER_BRIGHT))
+                    setShadowLayer(dpF(7f), 0f, 0f, Color.parseColor("#B0FF9800"))
+                    background = hudFrame(
+                        fillTopHex = "#251708",
+                        fillBottomHex = "#140D05",
+                        strokeHex = "#FFA726",
+                        glowHex = COLOR_ACCENT_AMBER,
+                        bracketHex = "#FFD54F",
+                        cutDp = 6f,
+                        insetDp = 3f,
+                        glowStrength = 0.85f,
+                        outerBrackets = true
+                    )
                 } else {
-                    setTextColor(Color.parseColor(COLOR_TEXT_PRIMARY))
-                    background = roundedShape("#0D1420", strokeHex = COLOR_BORDER_SUBTLE, strokeWidthDp = 1f, radiusDp = 20f)
+                    setTextColor(Color.parseColor("#CBD5E1"))
+                    background = hudFrame(
+                        fillTopHex = "#0A1421",
+                        fillBottomHex = "#070E18",
+                        strokeHex = "#1B3B56",
+                        glowHex = COLOR_ACCENT_CYAN,
+                        bracketHex = "#246B8E",
+                        cutDp = 6f,
+                        insetDp = 3f,
+                        glowStrength = 0.2f
+                    )
                 }
                 layoutParams = LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.WRAP_CONTENT,
                     ViewGroup.LayoutParams.WRAP_CONTENT
                 ).apply {
-                    rightMargin = dp(8)
+                    rightMargin = dp(6)
                 }
                 setOnClickListener {
                     if (activeTab == MainTab.RADIO) {
@@ -1548,8 +1771,20 @@ class MainActivity : Activity() {
     }
 
     // =========================================================================
-    // ADAPTER Z VIEWHOLDEREM + TRWAŁE OKŁADKI 0 MS Z PAMIĘCI TELEFONU
+    // ADAPTER Z VIEWHOLDEREM + ŚCIĘTE KAFELKI I KARTY HUD (0 MS)
     // =========================================================================
+
+    private fun isEntryCurrentlyActive(entry: GridTileEntry): Boolean {
+        return when (entry) {
+            is GridTileEntry.PresetRadio -> !RadioCommander.isPodcastMode &&
+                RadioCommander.currentStationTitle.equals(entry.preset.name, ignoreCase = true)
+            is GridTileEntry.OnlineRadio -> !RadioCommander.isPodcastMode &&
+                RadioCommander.currentStationTitle.equals(entry.name, ignoreCase = true)
+            is GridTileEntry.PodcastChannel -> RadioCommander.isPodcastMode &&
+                (RadioCommander.currentPodcastPreset?.name ?: RadioCommander.currentStationTitle)
+                    .equals(entry.preset.name, ignoreCase = true)
+        }
+    }
 
     private inner class K2049RowsAdapter : BaseAdapter() {
         private val rows = ArrayList<UiRow>()
@@ -1615,15 +1850,15 @@ class MainActivity : Activity() {
             } else {
                 root = LinearLayout(this@MainActivity).apply {
                     orientation = LinearLayout.HORIZONTAL
-                    setPadding(0, dp(5), 0, dp(5))
+                    setPadding(0, dp(4), 0, dp(4))
                 }
                 val leftCard = createCompactTileCard()
                 val rightCard = createCompactTileCard()
                 leftCard.root.layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
-                    rightMargin = dp(5)
+                    rightMargin = dp(4)
                 }
                 rightCard.root.layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
-                    leftMargin = dp(5)
+                    leftMargin = dp(4)
                 }
                 root.addView(leftCard.root)
                 root.addView(rightCard.root)
@@ -1643,52 +1878,126 @@ class MainActivity : Activity() {
         }
 
         private fun createCompactTileCard(): SingleTileRefs {
+            val idleDrawable = hudFrame(
+                fillTopHex = "#0D1A2B",
+                fillBottomHex = "#08101C",
+                strokeHex = "#1B4463",
+                glowHex = COLOR_ACCENT_CYAN,
+                bracketHex = "#24C4DC",
+                cutDp = 9f,
+                insetDp = 2.5f,
+                glowStrength = 0.45f,
+                showPlusCrosshair = true
+            )
+            val activeDrawable = hudFrame(
+                fillTopHex = "#21170B",
+                fillBottomHex = "#0E131D",
+                strokeHex = "#FFA726",
+                glowHex = COLOR_ACCENT_AMBER,
+                bracketHex = "#FFD54F",
+                cutDp = 9f,
+                insetDp = 2.5f,
+                glowStrength = 0.85f,
+                showPlusCrosshair = true
+            )
+
             val card = LinearLayout(this@MainActivity).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
-                setPadding(dp(10), dp(10), dp(10), dp(10))
-                background = roundedShape(COLOR_BG_CARD, strokeHex = COLOR_BORDER_SUBTLE, strokeWidthDp = 1f, radiusDp = 16f)
-                minimumHeight = dp(76)
+                setPadding(dp(10), dp(10), dp(10), dp(9))
+                background = idleDrawable
+                minimumHeight = dp(80)
+            }
+
+            val artBox = FrameLayout(this@MainActivity).apply {
+                setPadding(dp(2), dp(2), dp(2), dp(2))
+                background = roundedShape("#122438", strokeHex = "#226085", strokeWidthDp = 1f, radiusDp = 11f)
+                layoutParams = LinearLayout.LayoutParams(dp(52), dp(52)).apply {
+                    rightMargin = dp(9)
+                }
             }
             val iv = ImageView(this@MainActivity).apply {
                 scaleType = ImageView.ScaleType.CENTER_CROP
-                background = roundedShape("#1A2436", radiusDp = 12f)
+                background = roundedShape("#152234", radiusDp = 9f)
                 clipToOutline = true
-                layoutParams = LinearLayout.LayoutParams(dp(54), dp(54)).apply {
-                    rightMargin = dp(10)
-                }
+                layoutParams = FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT
+                )
             }
+            artBox.addView(iv)
+
             val textCol = LinearLayout(this@MainActivity).apply {
                 orientation = LinearLayout.VERTICAL
                 layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
             }
             val titleTv = TextView(this@MainActivity).apply {
                 setTextColor(Color.parseColor(COLOR_TEXT_PRIMARY))
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
                 typeface = Typeface.DEFAULT_BOLD
                 maxLines = 2
                 ellipsize = TextUtils.TruncateAt.END
+                setPadding(0, 0, dp(8), 0)
             }
             val subTv = TextView(this@MainActivity).apply {
-                setTextColor(Color.parseColor(COLOR_ACCENT_CYAN))
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+                setTextColor(Color.parseColor(COLOR_TEXT_SECONDARY))
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.8f)
                 maxLines = 1
                 ellipsize = TextUtils.TruncateAt.END
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply {
+                    topMargin = dp(2)
+                }
             }
+            val badgeRow = LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.END or Gravity.CENTER_VERTICAL
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply {
+                    topMargin = dp(4)
+                }
+            }
+            val signalBarsView = K2049MiniSignalBarsView(this@MainActivity).apply {
+                layoutParams = LinearLayout.LayoutParams(dp(12), dp(9)).apply {
+                    rightMargin = dp(5)
+                }
+            }
+            val badgeTv = TextView(this@MainActivity).apply {
+                text = "● LIVE"
+                setTextColor(Color.parseColor(COLOR_ACCENT_AMBER_BRIGHT))
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.5f)
+                typeface = Typeface.create("sans-serif-condensed", Typeface.BOLD)
+                letterSpacing = 0.06f
+                setSingleLine(true)
+            }
+            badgeRow.addView(signalBarsView)
+            badgeRow.addView(badgeTv)
+
             textCol.addView(titleTv)
             textCol.addView(subTv)
-            card.addView(iv)
+            textCol.addView(badgeRow)
+            card.addView(artBox)
             card.addView(textCol)
-            return SingleTileRefs(card, iv, titleTv, subTv)
+
+            return SingleTileRefs(card, iv, titleTv, subTv, signalBarsView, badgeTv, idleDrawable, activeDrawable)
         }
 
         private fun populateCompactTile(refs: SingleTileRefs, entry: GridTileEntry) {
+            val isActive = isEntryCurrentlyActive(entry)
+            refs.root.background = if (isActive) refs.activeBg else refs.idleBg
+
             when (entry) {
                 is GridTileEntry.PresetRadio -> {
                     val r = entry.preset
                     refs.titleTv.text = r.name
                     refs.subTv.text = r.subtitle
-                    refs.subTv.setTextColor(Color.parseColor("#64748B"))
+                    refs.subTv.setTextColor(Color.parseColor("#94A3B8"))
+                    refs.signalBarsView.visibility = View.GONE
+                    refs.badgeTv.text = if (isActive && RadioCommander.isPlaying) "● ON AIR" else "● LIVE"
                     bindArtworkFast(refs.artIv, r.artworkUrl, "R_${r.name}") {
                         CarArtGenerator.getRadioLogoBytes(r)
                     }
@@ -1698,8 +2007,10 @@ class MainActivity : Activity() {
                 }
                 is GridTileEntry.OnlineRadio -> {
                     refs.titleTv.text = entry.name
-                    refs.subTv.text = entry.subtitle.ifBlank { "Polska • Live" }
-                    refs.subTv.setTextColor(Color.parseColor("#64748B"))
+                    refs.subTv.text = entry.subtitle.ifBlank { "Polska • 128 KBPS" }
+                    refs.subTv.setTextColor(Color.parseColor("#94A3B8"))
+                    refs.signalBarsView.visibility = View.GONE
+                    refs.badgeTv.text = if (isActive && RadioCommander.isPlaying) "● ON AIR" else "● LIVE"
                     bindArtworkFast(refs.artIv, entry.artworkUrl, "OR_${entry.name}") {
                         CarArtGenerator.getOnlineStationFallbackBytes(entry.name)
                     }
@@ -1711,7 +2022,9 @@ class MainActivity : Activity() {
                     val p = entry.preset
                     refs.titleTv.text = p.name
                     refs.subTv.text = p.subtitle
-                    refs.subTv.setTextColor(Color.parseColor(COLOR_ACCENT_CYAN))
+                    refs.subTv.setTextColor(Color.parseColor(COLOR_ACCENT_CYAN_SOFT))
+                    refs.signalBarsView.visibility = View.VISIBLE
+                    refs.badgeTv.text = "● AUDIO"
                     bindArtworkFast(refs.artIv, p.artworkUrl, "P_${p.name}") {
                         CarArtGenerator.getPodcastLogoBytes(p)
                     }
@@ -1736,39 +2049,82 @@ class MainActivity : Activity() {
             } else {
                 val outer = LinearLayout(this@MainActivity).apply {
                     orientation = LinearLayout.VERTICAL
-                    setPadding(0, dp(6), 0, dp(6))
+                    setPadding(0, dp(5), 0, dp(5))
                 }
+                val innerIdleBg = hudFrame(
+                    fillTopHex = "#0C1828",
+                    fillBottomHex = "#08101C",
+                    strokeHex = "#1B4463",
+                    glowHex = COLOR_ACCENT_CYAN,
+                    bracketHex = "#24C4DC",
+                    cutDp = 11f,
+                    insetDp = 3f,
+                    glowStrength = 0.45f,
+                    showPlusCrosshair = true
+                )
+                val innerActiveBg = hudFrame(
+                    fillTopHex = "#1F160B",
+                    fillBottomHex = "#0C121D",
+                    strokeHex = "#FFA726",
+                    glowHex = COLOR_ACCENT_AMBER,
+                    bracketHex = "#FFD54F",
+                    cutDp = 11f,
+                    insetDp = 3f,
+                    glowStrength = 0.8f,
+                    showPlusCrosshair = true
+                )
                 val inner = LinearLayout(this@MainActivity).apply {
                     orientation = LinearLayout.VERTICAL
                     setPadding(dp(14), dp(14), dp(14), dp(12))
-                    background = roundedShape(COLOR_BG_CARD, strokeHex = COLOR_BORDER_SUBTLE, strokeWidthDp = 1f, radiusDp = 18f)
+                    background = innerIdleBg
                 }
 
                 val topRow = LinearLayout(this@MainActivity).apply {
                     orientation = LinearLayout.HORIZONTAL
                     gravity = Gravity.TOP
                 }
-                val artIv = ImageView(this@MainActivity).apply {
-                    scaleType = ImageView.ScaleType.CENTER_CROP
-                    background = roundedShape("#1A2536", radiusDp = 12f)
-                    clipToOutline = true
+                val artSocket = FrameLayout(this@MainActivity).apply {
+                    setPadding(dp(3), dp(3), dp(3), dp(3))
+                    background = hudFrame(
+                        fillTopHex = "#0E1A2A",
+                        fillBottomHex = "#09111D",
+                        strokeHex = "#246B8E",
+                        glowHex = COLOR_ACCENT_CYAN,
+                        bracketHex = COLOR_ACCENT_CYAN,
+                        cutDp = 5f,
+                        insetDp = 1.5f,
+                        glowStrength = 0.35f,
+                        outerBrackets = true
+                    )
                     layoutParams = LinearLayout.LayoutParams(dp(74), dp(74)).apply {
                         rightMargin = dp(12)
                     }
                 }
+                val artIv = ImageView(this@MainActivity).apply {
+                    scaleType = ImageView.ScaleType.CENTER_CROP
+                    background = roundedShape("#162336", radiusDp = 8f)
+                    clipToOutline = true
+                    layoutParams = FrameLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.MATCH_PARENT
+                    )
+                }
+                artSocket.addView(artIv)
+
                 val titleCol = LinearLayout(this@MainActivity).apply {
                     orientation = LinearLayout.VERTICAL
                     layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
                 }
                 val showTv = TextView(this@MainActivity).apply {
-                    setTextColor(Color.parseColor(COLOR_ACCENT_CYAN))
-                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+                    setTextColor(Color.parseColor(COLOR_ACCENT_CYAN_SOFT))
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
                     maxLines = 1
                     ellipsize = TextUtils.TruncateAt.END
+                    setPadding(0, 0, dp(10), 0)
                 }
                 val epTitleTv = TextView(this@MainActivity).apply {
                     setTextColor(Color.parseColor(COLOR_TEXT_PRIMARY))
-                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 16.5f)
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
                     typeface = Typeface.DEFAULT_BOLD
                     maxLines = 2
                     ellipsize = TextUtils.TruncateAt.END
@@ -1778,16 +2134,16 @@ class MainActivity : Activity() {
                 }
                 titleCol.addView(showTv)
                 titleCol.addView(epTitleTv)
-                topRow.addView(artIv)
+                topRow.addView(artSocket)
                 topRow.addView(titleCol)
                 inner.addView(topRow)
 
                 val descTv = TextView(this@MainActivity).apply {
-                    setTextColor(Color.parseColor(COLOR_TEXT_SECONDARY))
+                    setTextColor(Color.parseColor("#CBD5E1"))
                     setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
                     maxLines = 3
                     ellipsize = TextUtils.TruncateAt.END
-                    setLineSpacing(dp(2).toFloat(), 1.05f)
+                    setLineSpacing(dp(2).toFloat(), 1.06f)
                     layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
                         topMargin = dp(10)
                         bottomMargin = dp(10)
@@ -1800,17 +2156,11 @@ class MainActivity : Activity() {
                     gravity = Gravity.CENTER_VERTICAL
                 }
                 val metaTv = TextView(this@MainActivity).apply {
-                    setTextColor(Color.parseColor("#CBD5E1"))
-                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+                    setTextColor(Color.parseColor("#94A3B8"))
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
                     layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
                 }
-                val playBtn = TextView(this@MainActivity).apply {
-                    text = "▶"
-                    setTextColor(Color.parseColor("#0B0F17"))
-                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 17f)
-                    typeface = Typeface.DEFAULT_BOLD
-                    gravity = Gravity.CENTER
-                    background = ovalShape("#FFFFFF")
+                val playBtn = K2049EpisodePlayButtonView(this@MainActivity).apply {
                     layoutParams = LinearLayout.LayoutParams(dp(44), dp(44))
                 }
                 bottomRow.addView(metaTv)
@@ -1819,9 +2169,14 @@ class MainActivity : Activity() {
 
                 outer.addView(inner)
                 card = outer
-                holder = EpisodeRowHolder(inner, artIv, showTv, epTitleTv, descTv, metaTv, playBtn)
+                holder = EpisodeRowHolder(inner, artIv, showTv, epTitleTv, descTv, metaTv, playBtn, innerIdleBg, innerActiveBg)
                 card.tag = holder
             }
+
+            val isCurrentEp = RadioCommander.isPodcastMode &&
+                RadioCommander.currentEpisode?.audioUrl == ep.audioUrl
+            holder.innerCard.background = if (isCurrentEp) holder.activeBg else holder.idleBg
+            holder.playBtn.setPlayingEpisodeState(isCurrentEp && RadioCommander.isPlaying, isCurrentEp)
 
             holder.showTv.text = podcast.name
             holder.epTitleTv.text = ep.title
@@ -1846,7 +2201,9 @@ class MainActivity : Activity() {
             }
 
             val playClick = View.OnClickListener {
-                if (savedProgress != null) {
+                if (isCurrentEp) {
+                    RadioCommander.togglePlayPause(this@MainActivity)
+                } else if (savedProgress != null) {
                     RadioCommander.resumeSavedPodcast(savedProgress, speakConfirm = false)
                 } else {
                     RadioCommander.playPodcastEpisode(podcast, ep, autoResume = true, speakConfirm = false)
@@ -1864,19 +2221,38 @@ class MainActivity : Activity() {
                     tag = "BANNER_ROW"
                     orientation = LinearLayout.HORIZONTAL
                     gravity = Gravity.CENTER_VERTICAL
-                    setPadding(dp(12), dp(10), dp(12), dp(10))
-                    background = roundedShape("#0E1726", strokeHex = COLOR_BORDER_SUBTLE, strokeWidthDp = 1f, radiusDp = 14f)
+                    setPadding(dp(12), dp(11), dp(12), dp(11))
+                    background = hudFrame(
+                        fillTopHex = "#0D1A2B",
+                        fillBottomHex = "#08111D",
+                        strokeHex = "#1E4D6E",
+                        glowHex = COLOR_ACCENT_CYAN,
+                        bracketHex = COLOR_ACCENT_CYAN,
+                        cutDp = 9f,
+                        insetDp = 3f,
+                        glowStrength = 0.5f
+                    )
                 }
             box.removeAllViews()
 
             if (banner.showBackToCategories) {
                 val backBtn = TextView(this@MainActivity).apply {
                     text = "← Kategorie"
-                    setTextColor(Color.parseColor("#0B0F17"))
+                    setTextColor(Color.parseColor(COLOR_ACCENT_AMBER_BRIGHT))
                     setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
                     typeface = Typeface.DEFAULT_BOLD
-                    setPadding(dp(12), dp(7), dp(12), dp(7))
-                    background = roundedShape(COLOR_ACCENT_AMBER, radiusDp = 12f)
+                    setShadowLayer(dpF(6f), 0f, 0f, Color.parseColor("#99FF9800"))
+                    setPadding(dp(13), dp(8), dp(13), dp(8))
+                    background = hudFrame(
+                        fillTopHex = "#291807",
+                        fillBottomHex = "#150D05",
+                        strokeHex = "#FFA726",
+                        glowHex = COLOR_ACCENT_AMBER,
+                        bracketHex = "#FFD54F",
+                        cutDp = 7f,
+                        insetDp = 2f,
+                        glowStrength = 0.7f
+                    )
                     layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
                         rightMargin = dp(10)
                     }
@@ -1904,7 +2280,7 @@ class MainActivity : Activity() {
             if (banner.subtitle.isNotBlank()) {
                 col.addView(TextView(this@MainActivity).apply {
                     text = banner.subtitle
-                    setTextColor(Color.parseColor(COLOR_ACCENT_CYAN))
+                    setTextColor(Color.parseColor(COLOR_ACCENT_CYAN_SOFT))
                     setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
                     maxLines = 1
                     ellipsize = TextUtils.TruncateAt.END
@@ -1916,8 +2292,9 @@ class MainActivity : Activity() {
                 val isFav = FavoritesAndRecentsStore.isPodcastFavorite(this@MainActivity, pod.name)
                 val favBtn = TextView(this@MainActivity).apply {
                     text = if (isFav) "★" else "☆"
-                    setTextColor(Color.parseColor(COLOR_ACCENT_AMBER))
-                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 22f)
+                    setTextColor(Color.parseColor(COLOR_ACCENT_AMBER_BRIGHT))
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 23f)
+                    setShadowLayer(dpF(8f), 0f, 0f, Color.parseColor("#B0FF9800"))
                     setPadding(dp(10), dp(2), dp(6), dp(2))
                     setOnClickListener {
                         val nowFav = FavoritesAndRecentsStore.toggleFavoritePodcast(this@MainActivity, pod)
@@ -1935,8 +2312,8 @@ class MainActivity : Activity() {
             val tv = (convertView as? TextView)?.takeIf { it.tag == "STATUS_ROW" }
                 ?: TextView(this@MainActivity).apply {
                     tag = "STATUS_ROW"
-                    setTextColor(Color.parseColor(COLOR_TEXT_SECONDARY))
-                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+                    setTextColor(Color.parseColor(COLOR_ACCENT_CYAN_SOFT))
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
                     gravity = Gravity.CENTER
                     setPadding(dp(20), dp(36), dp(20), dp(36))
                 }
@@ -1949,7 +2326,11 @@ class MainActivity : Activity() {
         val root: LinearLayout,
         val artIv: ImageView,
         val titleTv: TextView,
-        val subTv: TextView
+        val subTv: TextView,
+        val signalBarsView: View,
+        val badgeTv: TextView,
+        val idleBg: Drawable,
+        val activeBg: Drawable
     )
 
     private class TwoTileHolder(
@@ -1964,7 +2345,9 @@ class MainActivity : Activity() {
         val epTitleTv: TextView,
         val descTv: TextView,
         val metaTv: TextView,
-        val playBtn: TextView
+        val playBtn: K2049EpisodePlayButtonView,
+        val idleBg: Drawable,
+        val activeBg: Drawable
     )
 
     // =========================================================================
@@ -2113,17 +2496,38 @@ class MainActivity : Activity() {
 
         val guardActive = VoiceGuardService.guardEnabled
         if (guardActive) {
-            guardToggleBtn.text = "● TŁO"
-            guardToggleBtn.setTextColor(Color.parseColor("#081018"))
-            guardToggleBtn.background = roundedShape(COLOR_ACCENT_CYAN, radiusDp = 20f)
+            guardToggleBtn.text = "● TŁO WŁ."
+            guardToggleBtn.setTextColor(Color.parseColor("#E0F7FA"))
+            guardToggleBtn.setShadowLayer(dpF(7f), 0f, 0f, Color.parseColor("#B500DCEB"))
+            guardToggleBtn.background = hudFrame(
+                fillTopHex = "#0E364A",
+                fillBottomHex = "#082130",
+                strokeHex = "#00F0FF",
+                glowHex = COLOR_ACCENT_CYAN,
+                bracketHex = "#A5F3FC",
+                cutDp = 7f,
+                insetDp = 2.5f,
+                glowStrength = 0.9f
+            )
         } else {
-            guardToggleBtn.text = "○ TŁO"
-            guardToggleBtn.setTextColor(Color.parseColor(COLOR_TEXT_SECONDARY))
-            guardToggleBtn.background = roundedShape("#0E1623", strokeHex = COLOR_BORDER_SUBTLE, strokeWidthDp = 1f, radiusDp = 20f)
+            guardToggleBtn.text = "SCAN / TŁO"
+            guardToggleBtn.setTextColor(Color.parseColor(COLOR_ACCENT_CYAN_SOFT))
+            guardToggleBtn.setShadowLayer(0f, 0f, 0f, Color.TRANSPARENT)
+            guardToggleBtn.background = hudFrame(
+                fillTopHex = "#0A1826",
+                fillBottomHex = "#07111C",
+                strokeHex = "#1E6082",
+                glowHex = COLOR_ACCENT_CYAN,
+                bracketHex = COLOR_ACCENT_CYAN,
+                cutDp = 7f,
+                insetDp = 2.5f,
+                glowStrength = 0.45f
+            )
         }
 
         val isPlaying = RadioCommander.isPlaying
-        miniPlayPauseBtn.text = if (isPlaying) "❚❚" else "▶"
+        miniPlayPauseBtn.setPlayingState(isPlaying)
+        miniSpectrumView.setPlaybackActive(isPlaying && !fullPlayerVisible)
         fullPlayPauseBtn.text = if (isPlaying) "❚❚" else "▶"
 
         val isFav = RadioCommander.isCurrentItemFavorite(this)
@@ -2210,6 +2614,14 @@ class MainActivity : Activity() {
             }
         }
 
+        val activeSig = "${RadioCommander.isPodcastMode}|${RadioCommander.isPlaying}|${RadioCommander.currentStationTitle}|${RadioCommander.currentEpisode?.audioUrl.orEmpty()}"
+        if (activeSig != lastSyncedActiveSignature) {
+            lastSyncedActiveSignature = activeSig
+            if (rowsAdapter.count > 0) {
+                rowsAdapter.notifyDataSetChanged()
+            }
+        }
+
         updateSleepButtonLabel()
         updateTimelineOnly()
     }
@@ -2259,7 +2671,7 @@ class MainActivity : Activity() {
         fullJoiLensBtn.setActiveState(active)
         joiMuteVoiceBtn.text = if (RadioCommander.ttsMuted) "GŁOS WYŁ." else "GŁOS WŁ."
         joiMuteVoiceBtn.setTextColor(
-            if (RadioCommander.ttsMuted) Color.parseColor(COLOR_ACCENT_AMBER)
+            if (RadioCommander.ttsMuted) Color.parseColor(COLOR_ACCENT_AMBER_BRIGHT)
             else Color.parseColor(COLOR_TEXT_PRIMARY)
         )
         if (JoiAssistant.lastTranscript.isNotBlank()) {
@@ -2278,7 +2690,7 @@ class MainActivity : Activity() {
             val speeds = floatArrayOf(0.8f, 1.0f, 1.15f, 1.25f, 1.5f, 1.75f, 2.0f)
             val labels: Array<CharSequence> = Array(speeds.size) { idx ->
                 val s = speeds.get(idx)
-                val mark = if (kotlin.math.abs(RadioCommander.playbackSpeed - s) < 0.04f) "✓ " else "   "
+                val mark = if (abs(RadioCommander.playbackSpeed - s) < 0.04f) "✓ " else "   "
                 "${mark}${s}×"
             }
             AlertDialog.Builder(this)
@@ -2365,12 +2777,10 @@ class MainActivity : Activity() {
             startJoiListeningWithPermissionCheck()
             return
         }
-        // Jeśli szufladka jest otwarta i Joi aktualnie słucha lub mówi -> wyłączamy i chowamy
         if (JoiAssistant.isListening || JoiAssistant.isSpeaking) {
             JoiAssistant.cancelActiveSession(this)
             setJoiDrawerExpanded(false)
         } else {
-            // Jeśli szufladka była już otwarta, ale nasłuch wygasł -> od razu otwieramy mikrofon bez klikania „MÓW”!
             startJoiListeningWithPermissionCheck()
         }
     }
@@ -2385,6 +2795,7 @@ class MainActivity : Activity() {
     private fun setFullPlayerVisible(visible: Boolean) {
         fullPlayerVisible = visible
         fullPlayerOverlay.visibility = if (visible) View.VISIBLE else View.GONE
+        miniSpectrumView.setPlaybackActive(RadioCommander.isPlaying && !visible)
         if (visible) syncAllPlayerAndHudViews()
         syncSystemBackCallbackState()
     }
@@ -2453,11 +2864,41 @@ class MainActivity : Activity() {
     }
 
     // =========================================================================
-    // NARZĘDZIA GRAFICZNE I CUSTOMOWE WIDOKI K-2049
+    // NARZĘDZIA GRAFICZNE K-2049
     // =========================================================================
 
     private fun dp(value: Int): Int =
         TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, value.toFloat(), resources.displayMetrics).toInt()
+
+    private fun dpF(value: Float): Float =
+        TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, value, resources.displayMetrics)
+
+    private fun hudFrame(
+        fillTopHex: String,
+        fillBottomHex: String,
+        strokeHex: String,
+        glowHex: String,
+        bracketHex: String,
+        cutDp: Float = 9f,
+        insetDp: Float = 2.5f,
+        glowStrength: Float = 0.5f,
+        outerBrackets: Boolean = false,
+        showPlusCrosshair: Boolean = false,
+        showSideSparks: Boolean = false
+    ): K2049HudFrameDrawable = K2049HudFrameDrawable(
+        density = resources.displayMetrics.density,
+        fillTopColor = Color.parseColor(fillTopHex),
+        fillBottomColor = Color.parseColor(fillBottomHex),
+        strokeColor = Color.parseColor(strokeHex),
+        glowColor = Color.parseColor(glowHex),
+        bracketColor = Color.parseColor(bracketHex),
+        cutDp = cutDp,
+        insetDp = insetDp,
+        glowStrength = glowStrength,
+        outerBrackets = outerBrackets,
+        showPlusCrosshair = showPlusCrosshair,
+        showSideSparks = showSideSparks
+    )
 
     private fun roundedShape(
         fillHex: String,
@@ -2466,10 +2907,10 @@ class MainActivity : Activity() {
         radiusDp: Float = 14f
     ): GradientDrawable = GradientDrawable().apply {
         shape = GradientDrawable.RECTANGLE
-        cornerRadius = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, radiusDp, resources.displayMetrics)
+        cornerRadius = dpF(radiusDp)
         setColor(Color.parseColor(fillHex))
         if (strokeHex != null && strokeWidthDp > 0f) {
-            val sw = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, strokeWidthDp, resources.displayMetrics).toInt().coerceAtLeast(1)
+            val sw = dpF(strokeWidthDp).toInt().coerceAtLeast(1)
             setStroke(sw, Color.parseColor(strokeHex))
         }
     }
@@ -2496,22 +2937,778 @@ class MainActivity : Activity() {
     }
 }
 
+// =============================================================================
+// CUSTOMOWE DRAWABLES I WIDOKI K-2049 (AMBIENT CRT GRID + CHAMFERED NEON HUD)
+// =============================================================================
+
+class K2049BackdropDrawable(private val density: Float) : Drawable() {
+    private val basePaint = Paint()
+    private val gridPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.parseColor("#0D1E30")
+        strokeWidth = 1f
+        style = Paint.Style.STROKE
+    }
+    private val topCyanGlowPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val topAmberGlowPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val bottomAmberGlowPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+
+    override fun onBoundsChange(bounds: Rect) {
+        super.onBoundsChange(bounds)
+        val w = bounds.width().toFloat().coerceAtLeast(1f)
+        val h = bounds.height().toFloat().coerceAtLeast(1f)
+
+        basePaint.shader = LinearGradient(
+            0f, 0f, 0f, h,
+            intArrayOf(
+                Color.parseColor("#07111D"),
+                Color.parseColor("#050911"),
+                Color.parseColor("#070D17")
+            ),
+            floatArrayOf(0f, 0.55f, 1f),
+            Shader.TileMode.CLAMP
+        )
+
+        topCyanGlowPaint.shader = RadialGradient(
+            w * 0.64f,
+            h * 0.07f,
+            w * 0.55f,
+            intArrayOf(Color.parseColor("#2400DCEB"), Color.TRANSPARENT),
+            null,
+            Shader.TileMode.CLAMP
+        )
+
+        topAmberGlowPaint.shader = RadialGradient(
+            w * 0.22f,
+            h * 0.08f,
+            w * 0.48f,
+            intArrayOf(Color.parseColor("#1AFF9800"), Color.TRANSPARENT),
+            null,
+            Shader.TileMode.CLAMP
+        )
+
+        bottomAmberGlowPaint.shader = RadialGradient(
+            w * 0.50f,
+            h * 0.85f,
+            w * 0.68f,
+            intArrayOf(Color.parseColor("#24FF9800"), Color.TRANSPARENT),
+            null,
+            Shader.TileMode.CLAMP
+        )
+    }
+
+    override fun draw(canvas: Canvas) {
+        val b = bounds
+        val w = b.width().toFloat()
+        val h = b.height().toFloat()
+        if (w <= 0f || h <= 0f) return
+
+        canvas.drawRect(b, basePaint)
+
+        val step = (28f * density).coerceAtLeast(16f)
+        var x = step * 0.5f
+        while (x < w) {
+            canvas.drawLine(x, 0f, x, h, gridPaint)
+            x += step
+        }
+        var y = step * 0.5f
+        while (y < h) {
+            canvas.drawLine(0f, y, w, y, gridPaint)
+            y += step
+        }
+
+        canvas.drawRect(b, topCyanGlowPaint)
+        canvas.drawRect(b, topAmberGlowPaint)
+        canvas.drawRect(b, bottomAmberGlowPaint)
+    }
+
+    override fun setAlpha(alpha: Int) {}
+    override fun setColorFilter(colorFilter: ColorFilter?) {}
+    @Deprecated("Deprecated in Java")
+    override fun getOpacity(): Int = PixelFormat.OPAQUE
+}
+
+class K2049HudFrameDrawable(
+    private val density: Float,
+    private val fillTopColor: Int,
+    private val fillBottomColor: Int,
+    private val strokeColor: Int,
+    private val glowColor: Int,
+    private val bracketColor: Int,
+    private val cutDp: Float = 9f,
+    private val insetDp: Float = 2.5f,
+    private val glowStrength: Float = 0.5f,
+    private val outerBrackets: Boolean = false,
+    private val showPlusCrosshair: Boolean = false,
+    private val showSideSparks: Boolean = false
+) : Drawable() {
+
+    private val mainPath = Path()
+    private val bracketPath = Path()
+    private val decorPath = Path()
+
+    private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+    }
+    private val outerHaloPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeJoin = Paint.Join.MITER
+        color = glowColor
+        strokeWidth = 6.2f * density
+        alpha = (34f * glowStrength).toInt().coerceIn(0, 120)
+    }
+    private val midGlowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeJoin = Paint.Join.MITER
+        color = glowColor
+        strokeWidth = 3.2f * density
+        alpha = (76f * glowStrength).toInt().coerceIn(0, 180)
+    }
+    private val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeJoin = Paint.Join.MITER
+        color = strokeColor
+        strokeWidth = 1.15f * density
+    }
+    private val bracketPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeCap = Paint.Cap.SQUARE
+        strokeJoin = Paint.Join.MITER
+        color = bracketColor
+        strokeWidth = 1.9f * density
+    }
+    private val decorPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeCap = Paint.Cap.SQUARE
+        color = bracketColor
+        strokeWidth = 1.1f * density
+        alpha = 145
+    }
+
+    override fun onBoundsChange(bounds: Rect) {
+        super.onBoundsChange(bounds)
+        val inset = insetDp * density
+        val l = bounds.left + inset
+        val t = bounds.top + inset
+        val r = bounds.right - inset
+        val b = bounds.bottom - inset
+        val w = (r - l).coerceAtLeast(1f)
+        val h = (b - t).coerceAtLeast(1f)
+        val cut = min(cutDp * density, min(w, h) * 0.28f)
+
+        fillPaint.shader = LinearGradient(
+            0f, t, 0f, b,
+            fillTopColor, fillBottomColor,
+            Shader.TileMode.CLAMP
+        )
+
+        mainPath.reset()
+        mainPath.moveTo(l + cut, t)
+        mainPath.lineTo(r - cut, t)
+        mainPath.lineTo(r, t + cut)
+        mainPath.lineTo(r, b - cut)
+        mainPath.lineTo(r - cut, b)
+        mainPath.lineTo(l + cut, b)
+        mainPath.lineTo(l, b - cut)
+        mainPath.lineTo(l, t + cut)
+        mainPath.close()
+
+        bracketPath.reset()
+        if (outerBrackets) {
+            val pad = 1.6f * density
+            val arm = min(8.5f * density, min(w, h) * 0.26f)
+            val ol = (l - pad).coerceAtLeast(bounds.left + 1f)
+            val ot = (t - pad).coerceAtLeast(bounds.top + 1f)
+            val orx = (r + pad).coerceAtMost(bounds.right - 1f)
+            val ob = (b + pad).coerceAtMost(bounds.bottom - 1f)
+
+            bracketPath.moveTo(ol, ot + arm)
+            bracketPath.lineTo(ol, ot)
+            bracketPath.lineTo(ol + arm, ot)
+
+            bracketPath.moveTo(orx - arm, ot)
+            bracketPath.lineTo(orx, ot)
+            bracketPath.lineTo(orx, ot + arm)
+
+            bracketPath.moveTo(orx, ob - arm)
+            bracketPath.lineTo(orx, ob)
+            bracketPath.lineTo(orx - arm, ob)
+
+            bracketPath.moveTo(ol + arm, ob)
+            bracketPath.lineTo(ol, ob)
+            bracketPath.lineTo(ol, ob - arm)
+        } else {
+            val armH = min(8f * density, w * 0.16f)
+            val armV = min(7f * density, h * 0.16f)
+
+            bracketPath.moveTo(l, t + cut + armV)
+            bracketPath.lineTo(l, t + cut)
+            bracketPath.lineTo(l + cut, t)
+            bracketPath.lineTo(l + cut + armH, t)
+
+            bracketPath.moveTo(r - cut - armH, t)
+            bracketPath.lineTo(r - cut, t)
+            bracketPath.lineTo(r, t + cut)
+            bracketPath.lineTo(r, t + cut + armV)
+
+            bracketPath.moveTo(r, b - cut - armV)
+            bracketPath.lineTo(r, b - cut)
+            bracketPath.lineTo(r - cut, b)
+            bracketPath.lineTo(r - cut - armH, b)
+
+            bracketPath.moveTo(l + cut + armH, b)
+            bracketPath.lineTo(l + cut, b)
+            bracketPath.lineTo(l, b - cut)
+            bracketPath.lineTo(l, b - cut - armV)
+        }
+
+        decorPath.reset()
+        if (showPlusCrosshair) {
+            val cx = r - 11f * density
+            val cy = t + 11f * density
+            val rad = 3.2f * density
+            decorPath.moveTo(cx - rad, cy)
+            decorPath.lineTo(cx + rad, cy)
+            decorPath.moveTo(cx, cy - rad)
+            decorPath.lineTo(cx, cy + rad)
+        }
+        if (showSideSparks) {
+            val midY = (t + b) * 0.5f
+            val tick = 4.5f * density
+            decorPath.moveTo(l + 3f * density, midY)
+            decorPath.lineTo(l + 3f * density + tick, midY)
+            decorPath.moveTo(r - 3f * density - tick, midY)
+            decorPath.lineTo(r - 3f * density, midY)
+        }
+    }
+
+    override fun draw(canvas: Canvas) {
+        if (glowStrength > 0.05f) {
+            canvas.drawPath(mainPath, outerHaloPaint)
+            canvas.drawPath(mainPath, midGlowPaint)
+        }
+        canvas.drawPath(mainPath, fillPaint)
+        canvas.drawPath(mainPath, borderPaint)
+        canvas.drawPath(bracketPath, bracketPaint)
+        if (showPlusCrosshair || showSideSparks) {
+            canvas.drawPath(decorPath, decorPaint)
+        }
+    }
+
+    override fun setAlpha(alpha: Int) {
+        fillPaint.alpha = alpha
+        borderPaint.alpha = alpha
+        bracketPaint.alpha = alpha
+    }
+
+    override fun setColorFilter(colorFilter: ColorFilter?) {
+        fillPaint.colorFilter = colorFilter
+        borderPaint.colorFilter = colorFilter
+        bracketPaint.colorFilter = colorFilter
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun getOpacity(): Int = PixelFormat.TRANSLUCENT
+}
+
+class K2049TopHeaderFrame(context: Context) : LinearLayout(context) {
+    private val density = resources.displayMetrics.density
+    private val topLinePath = Path()
+    private val bottomLinePath = Path()
+    private val linePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = 1.15f * density
+        color = Color.parseColor("#1D4E6E")
+    }
+    private val accentTickPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeCap = Paint.Cap.ROUND
+        strokeWidth = 2.2f * density
+        color = Color.parseColor("#00DCEB")
+    }
+    private val amberTickPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeCap = Paint.Cap.ROUND
+        strokeWidth = 2.2f * density
+        color = Color.parseColor("#FFA726")
+    }
+
+    init {
+        setWillNotDraw(false)
+    }
+
+    override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+        super.onSizeChanged(w, h, oldw, oldh)
+        val wf = w.toFloat()
+        val hf = h.toFloat()
+        val pad = 10f * density
+        val step = 6f * density
+
+        topLinePath.reset()
+        topLinePath.moveTo(pad, 4f * density)
+        topLinePath.lineTo(wf * 0.52f, 4f * density)
+        topLinePath.lineTo(wf * 0.52f + step, 1.5f * density)
+        topLinePath.lineTo(wf - pad, 1.5f * density)
+
+        bottomLinePath.reset()
+        bottomLinePath.moveTo(pad, hf - 2f * density)
+        bottomLinePath.lineTo(wf - pad, hf - 2f * density)
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        super.onDraw(canvas)
+        val wf = width.toFloat()
+        val hf = height.toFloat()
+        if (wf <= 0f || hf <= 0f) return
+
+        canvas.drawPath(topLinePath, linePaint)
+        canvas.drawPath(bottomLinePath, linePaint)
+
+        val y = hf - 2f * density
+        canvas.drawLine(12f * density, y, 36f * density, y, amberTickPaint)
+        canvas.drawLine(wf - 68f * density, y, wf - 46f * density, y, accentTickPaint)
+        canvas.drawLine(wf - 38f * density, y, wf - 28f * density, y, accentTickPaint)
+    }
+}
+
+class K2049BottomHorizonView(context: Context) : View(context) {
+    private val density = resources.displayMetrics.density
+    private val horizonPath = Path()
+    private val glowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = 3.5f * density
+        color = Color.parseColor("#2A00DCEB")
+    }
+    private val crispPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = 1.2f * density
+        color = Color.parseColor("#1E5D82")
+    }
+
+    override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+        super.onSizeChanged(w, h, oldw, oldh)
+        val wf = w.toFloat()
+        val hf = h.toFloat()
+        val bevel = min(10f * density, hf * 0.85f)
+
+        horizonPath.reset()
+        horizonPath.moveTo(2f * density, hf - 1f)
+        horizonPath.lineTo(2f * density + bevel, hf - 1f - bevel)
+        horizonPath.lineTo(wf - 2f * density - bevel, hf - 1f - bevel)
+        horizonPath.lineTo(wf - 2f * density, hf - 1f)
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        super.onDraw(canvas)
+        canvas.drawPath(horizonPath, glowPaint)
+        canvas.drawPath(horizonPath, crispPaint)
+    }
+}
+
+class K2049MiniSignalBarsView(context: Context) : View(context) {
+    private val density = resources.displayMetrics.density
+    private val barPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+        color = Color.parseColor("#00DCEB")
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        super.onDraw(canvas)
+        val w = width.toFloat()
+        val h = height.toFloat()
+        if (w <= 2f || h <= 2f) return
+        val barW = (w / 5.2f).coerceAtLeast(1.2f * density)
+        val gap = (w - barW * 3f) * 0.5f
+        canvas.drawRect(0f, h * 0.58f, barW, h, barPaint)
+        canvas.drawRect(barW + gap, h * 0.30f, barW * 2f + gap, h, barPaint)
+        canvas.drawRect((barW + gap) * 2f, 0f, w, h, barPaint)
+    }
+}
+
+class K2049MiniSpectrumView(context: Context) : View(context) {
+    private val density = resources.displayMetrics.density
+    private val barPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+    }
+    private val glowLinePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = 1f * density
+        color = Color.parseColor("#2400DCEB")
+    }
+
+    private var isAnimating: Boolean = false
+    private var phase: Double = 0.0
+
+    private val tickRunnable = object : Runnable {
+        override fun run() {
+            if (!isAnimating || !isAttachedToWindow) return
+            phase += 0.42
+            postInvalidateOnAnimation()
+            postDelayed(this, 60L)
+        }
+    }
+
+    fun setPlaybackActive(active: Boolean) {
+        if (isAnimating == active) return
+        isAnimating = active
+        removeCallbacks(tickRunnable)
+        if (active && isAttachedToWindow) {
+            post(tickRunnable)
+        } else {
+            postInvalidateOnAnimation()
+        }
+    }
+
+    override fun onAttachedToWindow() {
+        super.onAttachedToWindow()
+        if (isAnimating) {
+            removeCallbacks(tickRunnable)
+            post(tickRunnable)
+        }
+    }
+
+    override fun onDetachedFromWindow() {
+        removeCallbacks(tickRunnable)
+        super.onDetachedFromWindow()
+    }
+
+    override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+        super.onSizeChanged(w, h, oldw, oldh)
+        if (w > 0) {
+            barPaint.shader = LinearGradient(
+                0f, 0f, w.toFloat(), 0f,
+                intArrayOf(
+                    Color.parseColor("#00DCEB"),
+                    Color.parseColor("#38BDF8"),
+                    Color.parseColor("#FFB74D"),
+                    Color.parseColor("#00DCEB")
+                ),
+                floatArrayOf(0f, 0.38f, 0.68f, 1f),
+                Shader.TileMode.CLAMP
+            )
+        }
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        super.onDraw(canvas)
+        val w = width.toFloat()
+        val h = height.toFloat()
+        if (w <= 4f || h <= 4f) return
+
+        val midY = h * 0.5f
+        canvas.drawLine(0f, midY, w, midY, glowLinePaint)
+
+        val count = 30
+        val step = w / count.toFloat()
+        val barW = (step * 0.52f).coerceAtLeast(1.4f * density)
+
+        for (i in 0 until count) {
+            val norm = (i.toFloat() + 0.5f) / count.toFloat()
+            val env = sin(norm * PI).toFloat()
+            val waveA = abs(sin(i * 0.65 + phase)).toFloat()
+            val waveB = abs(cos(i * 0.37 - phase * 0.7)).toFloat()
+            val amp = if (isAnimating) {
+                (0.18f + (waveA * 0.58f + waveB * 0.36f) * env).coerceIn(0.12f, 0.96f)
+            } else {
+                (0.12f + 0.22f * env * abs(sin(i * 0.8)).toFloat()).coerceIn(0.10f, 0.36f)
+            }
+            val halfH = (h * 0.48f * amp).coerceAtLeast(1.2f * density)
+            val left = i * step + (step - barW) * 0.5f
+            canvas.drawRoundRect(left, midY - halfH, left + barW, midY + halfH, barW * 0.5f, barW * 0.5f, barPaint)
+        }
+    }
+}
+
+class K2049HexPlayButtonView(context: Context) : View(context) {
+    private val density = resources.displayMetrics.density
+    private val hexPath = Path()
+    private val innerHexPath = Path()
+    private val iconPath = Path()
+
+    private val haloPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeJoin = Paint.Join.ROUND
+        strokeWidth = 6f * density
+        color = Color.parseColor("#38FF9800")
+    }
+    private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+        color = Color.parseColor("#2B1A08")
+    }
+    private val outerStrokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeJoin = Paint.Join.MITER
+        strokeWidth = 1.9f * density
+        color = Color.parseColor("#FFB74D")
+    }
+    private val innerStrokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeJoin = Paint.Join.MITER
+        strokeWidth = 1.0f * density
+        color = Color.parseColor("#88FFA726")
+    }
+    private val iconPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+        color = Color.parseColor("#FFB74D")
+    }
+
+    private var isPlaying: Boolean = false
+
+    fun setPlayingState(playing: Boolean) {
+        if (isPlaying != playing) {
+            isPlaying = playing
+            postInvalidateOnAnimation()
+        }
+    }
+
+    private fun buildHexagon(target: Path, cx: Float, cy: Float, radius: Float) {
+        target.reset()
+        for (i in 0 until 6) {
+            val angleRad = Math.toRadians((60.0 * i) - 90.0)
+            val px = cx + (radius * cos(angleRad)).toFloat()
+            val py = cy + (radius * sin(angleRad)).toFloat()
+            if (i == 0) target.moveTo(px, py) else target.lineTo(px, py)
+        }
+        target.close()
+    }
+
+    override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+        super.onSizeChanged(w, h, oldw, oldh)
+        val cx = w * 0.5f
+        val cy = h * 0.5f
+        val r = min(w, h) * 0.43f
+        buildHexagon(hexPath, cx, cy, r)
+        buildHexagon(innerHexPath, cx, cy, r * 0.82f)
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        super.onDraw(canvas)
+        val cx = width * 0.5f
+        val cy = height * 0.5f
+        val minDim = min(width, height).toFloat()
+
+        canvas.drawPath(hexPath, haloPaint)
+        canvas.drawPath(hexPath, fillPaint)
+        canvas.drawPath(hexPath, outerStrokePaint)
+        canvas.drawPath(innerHexPath, innerStrokePaint)
+
+        iconPath.reset()
+        if (isPlaying) {
+            val barW = minDim * 0.085f
+            val barH = minDim * 0.28f
+            val gap = minDim * 0.06f
+            iconPath.addRect(cx - gap - barW, cy - barH * 0.5f, cx - gap, cy + barH * 0.5f, Path.Direction.CW)
+            iconPath.addRect(cx + gap, cy - barH * 0.5f, cx + gap + barW, cy + barH * 0.5f, Path.Direction.CW)
+        } else {
+            val triR = minDim * 0.17f
+            val shiftX = minDim * 0.025f
+            iconPath.moveTo(cx - triR * 0.65f + shiftX, cy - triR * 0.88f)
+            iconPath.lineTo(cx + triR + shiftX, cy)
+            iconPath.lineTo(cx - triR * 0.65f + shiftX, cy + triR * 0.88f)
+            iconPath.close()
+        }
+        canvas.drawPath(iconPath, iconPaint)
+    }
+}
+
+class K2049EpisodePlayButtonView(context: Context) : View(context) {
+    private val density = resources.displayMetrics.density
+    private val iconPath = Path()
+    private val haloPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = 4.5f * density
+    }
+    private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+    }
+    private val ringPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = 1.5f * density
+    }
+    private val iconPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+    }
+
+    private var isPlayingNow: Boolean = false
+    private var isSelectedEp: Boolean = false
+
+    init {
+        applyPalette()
+    }
+
+    fun setPlayingEpisodeState(playing: Boolean, currentEp: Boolean) {
+        if (isPlayingNow != playing || isSelectedEp != currentEp) {
+            isPlayingNow = playing
+            isSelectedEp = currentEp
+            applyPalette()
+            postInvalidateOnAnimation()
+        }
+    }
+
+    private fun applyPalette() {
+        if (isSelectedEp) {
+            haloPaint.color = Color.parseColor("#36FF9800")
+            fillPaint.color = Color.parseColor("#2A1908")
+            ringPaint.color = Color.parseColor("#FFB74D")
+            iconPaint.color = Color.parseColor("#FFB74D")
+        } else {
+            haloPaint.color = Color.parseColor("#2800DCEB")
+            fillPaint.color = Color.parseColor("#0D2638")
+            ringPaint.color = Color.parseColor("#38BDF8")
+            iconPaint.color = Color.parseColor("#7DD3FC")
+        }
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        super.onDraw(canvas)
+        val cx = width * 0.5f
+        val cy = height * 0.5f
+        val minDim = min(width, height).toFloat()
+        val r = minDim * 0.42f
+
+        canvas.drawCircle(cx, cy, r, haloPaint)
+        canvas.drawCircle(cx, cy, r, fillPaint)
+        canvas.drawCircle(cx, cy, r, ringPaint)
+
+        iconPath.reset()
+        if (isPlayingNow) {
+            val barW = minDim * 0.085f
+            val barH = minDim * 0.28f
+            val gap = minDim * 0.055f
+            iconPath.addRect(cx - gap - barW, cy - barH * 0.5f, cx - gap, cy + barH * 0.5f, Path.Direction.CW)
+            iconPath.addRect(cx + gap, cy - barH * 0.5f, cx + gap + barW, cy + barH * 0.5f, Path.Direction.CW)
+        } else {
+            val triR = minDim * 0.165f
+            val shiftX = minDim * 0.025f
+            iconPath.moveTo(cx - triR * 0.65f + shiftX, cy - triR * 0.88f)
+            iconPath.lineTo(cx + triR + shiftX, cy)
+            iconPath.lineTo(cx - triR * 0.65f + shiftX, cy + triR * 0.88f)
+            iconPath.close()
+        }
+        canvas.drawPath(iconPath, iconPaint)
+    }
+}
+
+class K2049TabVectorDrawable(
+    private val kind: Int,
+    private val density: Float
+) : Drawable() {
+
+    companion object {
+        const val KIND_RADIO = 1
+        const val KIND_PODCAST = 2
+        const val KIND_SEARCH = 3
+    }
+
+    private val sizePx = (16f * density).toInt().coerceAtLeast(12)
+    private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = 1.6f * density
+        strokeCap = Paint.Cap.ROUND
+        strokeJoin = Paint.Join.ROUND
+        color = Color.parseColor("#7DD3FC")
+    }
+    private val glowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = 3.4f * density
+        strokeCap = Paint.Cap.ROUND
+        color = Color.TRANSPARENT
+    }
+    private val rectF = RectF()
+
+    fun setTintHex(hex: String, glowing: Boolean) {
+        val c = Color.parseColor(hex)
+        strokePaint.color = c
+        glowPaint.color = if (glowing) Color.argb(70, Color.red(c), Color.green(c), Color.blue(c)) else Color.TRANSPARENT
+        invalidateSelf()
+    }
+
+    override fun getIntrinsicWidth(): Int = sizePx
+    override fun getIntrinsicHeight(): Int = sizePx
+
+    override fun draw(canvas: Canvas) {
+        val b = bounds
+        val l = b.left.toFloat()
+        val t = b.top.toFloat()
+        val w = b.width().toFloat()
+        val h = b.height().toFloat()
+        if (w <= 0f || h <= 0f) return
+
+        fun drawWithOptionalGlow(block: (Paint) -> Unit) {
+            if (glowPaint.color != Color.TRANSPARENT) block(glowPaint)
+            block(strokePaint)
+        }
+
+        when (kind) {
+            KIND_RADIO -> drawWithOptionalGlow { p ->
+                rectF.set(l + w * 0.12f, t + h * 0.34f, l + w * 0.88f, t + h * 0.86f)
+                canvas.drawRoundRect(rectF, 2f * density, 2f * density, p)
+                canvas.drawLine(l + w * 0.24f, t + h * 0.34f, l + w * 0.72f, t + h * 0.14f, p)
+                canvas.drawCircle(l + w * 0.36f, t + h * 0.60f, w * 0.11f, p)
+                canvas.drawLine(l + w * 0.58f, t + h * 0.54f, l + w * 0.76f, t + h * 0.54f, p)
+                canvas.drawLine(l + w * 0.58f, t + h * 0.68f, l + w * 0.76f, t + h * 0.68f, p)
+            }
+            KIND_PODCAST -> drawWithOptionalGlow { p ->
+                rectF.set(l + w * 0.34f, t + h * 0.12f, l + w * 0.66f, t + h * 0.58f)
+                canvas.drawRoundRect(rectF, w * 0.16f, w * 0.16f, p)
+                rectF.set(l + w * 0.20f, t + h * 0.26f, l + w * 0.80f, t + h * 0.72f)
+                canvas.drawArc(rectF, 0f, 180f, false, p)
+                canvas.drawLine(l + w * 0.50f, t + h * 0.72f, l + w * 0.50f, t + h * 0.90f, p)
+                canvas.drawLine(l + w * 0.34f, t + h * 0.90f, l + w * 0.66f, t + h * 0.90f, p)
+            }
+            KIND_SEARCH -> drawWithOptionalGlow { p ->
+                canvas.drawCircle(l + w * 0.44f, t + h * 0.44f, w * 0.28f, p)
+                canvas.drawLine(l + w * 0.65f, t + h * 0.65f, l + w * 0.88f, t + h * 0.88f, p)
+            }
+        }
+    }
+
+    override fun setAlpha(alpha: Int) {
+        strokePaint.alpha = alpha
+    }
+
+    override fun setColorFilter(colorFilter: ColorFilter?) {
+        strokePaint.colorFilter = colorFilter
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun getOpacity(): Int = PixelFormat.TRANSLUCENT
+}
+
 class K2049JoiLensButtonView(context: Context) : View(context) {
+    private val arcRect = RectF()
+
+    private val haloPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        color = Color.parseColor("#3200DCEB")
+    }
+    private val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+        color = Color.parseColor("#07121E")
+    }
     private val outerPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
         color = Color.parseColor("#00DCEB")
     }
-    private val innerRingPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+    private val subRingPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
-        color = Color.parseColor("#FF9800")
+        color = Color.parseColor("#1D4E6E")
+    }
+    private val tickPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        color = Color.parseColor("#38BDF8")
+    }
+    private val amberArcPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeCap = Paint.Cap.BUTT
+        color = Color.parseColor("#FFA726")
+    }
+    private val reticlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        color = Color.parseColor("#2A6F94")
     }
     private val corePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.FILL
-        color = Color.parseColor("#FF9800")
-    }
-    private val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        style = Paint.Style.FILL
-        color = Color.parseColor("#0C1420")
+        color = Color.parseColor("#00DCEB")
     }
 
     private var pulseLevel: Float = 0f
@@ -2535,20 +3732,56 @@ class K2049JoiLensButtonView(context: Context) : View(context) {
         super.onDraw(canvas)
         val cx = width * 0.5f
         val cy = height * 0.5f
-        val minDim = minOf(width, height).toFloat()
-        val rOuter = minDim * 0.45f
+        val minDim = min(width, height).toFloat()
+        if (minDim <= 4f) return
+
+        val rOuter = minDim * 0.44f
+        haloPaint.strokeWidth = minDim * 0.09f
+        haloPaint.color = if (isActive) Color.parseColor("#5500F0FF") else Color.parseColor("#2E00DCEB")
+        canvas.drawCircle(cx, cy, rOuter, haloPaint)
 
         canvas.drawCircle(cx, cy, rOuter, bgPaint)
 
-        outerPaint.strokeWidth = minDim * 0.055f
+        outerPaint.strokeWidth = minDim * 0.038f
         outerPaint.color = if (isActive) Color.parseColor("#00FFEA") else Color.parseColor("#00DCEB")
         canvas.drawCircle(cx, cy, rOuter, outerPaint)
 
-        val boost = if (isActive) pulseLevel * minDim * 0.05f else 0f
-        innerRingPaint.strokeWidth = minDim * 0.05f
-        canvas.drawCircle(cx, cy, minDim * 0.27f + boost, innerRingPaint)
+        val rMid = minDim * 0.34f
+        subRingPaint.strokeWidth = minDim * 0.02f
+        canvas.drawCircle(cx, cy, rMid, subRingPaint)
 
-        canvas.drawCircle(cx, cy, minDim * 0.11f + boost * 0.4f, corePaint)
+        // Podziałka radarowa
+        tickPaint.strokeWidth = minDim * 0.02f
+        val rTickIn = minDim * 0.365f
+        val rTickOut = minDim * 0.415f
+        for (i in 0 until 24) {
+            val rad = Math.toRadians(i * 15.0)
+            val c = cos(rad).toFloat()
+            val s = sin(rad).toFloat()
+            canvas.drawLine(cx + c * rTickIn, cy + s * rTickIn, cx + c * rTickOut, cy + s * rTickOut, tickPaint)
+        }
+
+        // Bursztynowe łuki taktyczne
+        val boostDeg = if (isActive) pulseLevel * 28f else 0f
+        val rArc = minDim * 0.355f
+        arcRect.set(cx - rArc, cy - rArc, cx + rArc, cy + rArc)
+        amberArcPaint.strokeWidth = minDim * 0.055f
+        canvas.drawArc(arcRect, -72f - boostDeg * 0.5f, 68f + boostDeg, false, amberArcPaint)
+        canvas.drawArc(arcRect, 48f - boostDeg * 0.3f, 52f + boostDeg * 0.6f, false, amberArcPaint)
+
+        // Celownik krzyżowy wewnątrz soczewki
+        reticlePaint.strokeWidth = minDim * 0.02f
+        val crossR = minDim * 0.25f
+        val gapR = minDim * 0.07f
+        canvas.drawLine(cx - crossR, cy, cx - gapR, cy, reticlePaint)
+        canvas.drawLine(cx + gapR, cy, cx + crossR, cy, reticlePaint)
+        canvas.drawLine(cx, cy - crossR, cx, cy - gapR, reticlePaint)
+        canvas.drawLine(cx, cy + gapR, cx, cy + crossR, reticlePaint)
+
+        // Centralny punkt soczewki
+        corePaint.color = if (isActive) Color.parseColor("#FFB74D") else Color.parseColor("#38BDF8")
+        val coreR = minDim * (if (isActive) (0.065f + pulseLevel * 0.045f) else 0.045f)
+        canvas.drawCircle(cx, cy, coreR, corePaint)
     }
 }
 
@@ -2556,16 +3789,26 @@ class K2049VoightKampffWaveView(context: Context) : View(context) {
     private val wavePath = Path()
     private val bgRect = RectF()
     private val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.parseColor("#070C14")
+        color = Color.parseColor("#060D17")
         style = Paint.Style.FILL
     }
-    private val gridPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.parseColor("#142234")
+    private val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.parseColor("#183954")
         strokeWidth = 1.5f
+        style = Paint.Style.STROKE
+    }
+    private val gridPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.parseColor("#142B42")
+        strokeWidth = 1.5f
+    }
+    private val glowWavePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = 7.5f
+        color = Color.parseColor("#3600DCEB")
     }
     private val linePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
-        strokeWidth = 3.5f
+        strokeWidth = 3.2f
         color = Color.parseColor("#00DCEB")
     }
 
@@ -2587,7 +3830,7 @@ class K2049VoightKampffWaveView(context: Context) : View(context) {
                 0f, 0f, w.toFloat(), 0f,
                 intArrayOf(
                     Color.parseColor("#00DCEB"),
-                    Color.parseColor("#FF9800"),
+                    Color.parseColor("#FFB74D"),
                     Color.parseColor("#00DCEB")
                 ),
                 null,
@@ -2602,9 +3845,10 @@ class K2049VoightKampffWaveView(context: Context) : View(context) {
         val h = height.toFloat()
         if (w <= 4f || h <= 4f) return
 
-        bgRect.set(0f, 0f, w, h)
-        val r = h * 0.28f
+        bgRect.set(1f, 1f, w - 1f, h - 1f)
+        val r = h * 0.25f
         canvas.drawRoundRect(bgRect, r, r, bgPaint)
+        canvas.drawRoundRect(bgRect, r, r, borderPaint)
 
         val midY = h * 0.5f
         canvas.drawLine(0f, midY, w, midY, gridPaint)
@@ -2621,6 +3865,7 @@ class K2049VoightKampffWaveView(context: Context) : View(context) {
             val y = midY + (sin(t * PI * 2.0 * freq + phaseRad).toFloat() * maxAmpPx * envelope)
             if (i == 0) wavePath.moveTo(x, y) else wavePath.lineTo(x, y)
         }
+        canvas.drawPath(wavePath, glowWavePaint)
         canvas.drawPath(wavePath, linePaint)
     }
 }
