@@ -19,6 +19,7 @@ import android.view.View
 import android.view.ViewGroup
 import android.widget.FrameLayout
 import android.widget.LinearLayout
+import android.widget.ScrollView
 import android.widget.TextView
 import kotlin.math.PI
 import kotlin.math.cos
@@ -224,20 +225,33 @@ class K2049SettingsModalView(
         isFocusable = true
         setOnClickListener { onClose() }
 
-        cardHost = LinearLayout(context).apply {
-            orientation = LinearLayout.VERTICAL
-            isClickable = true
+        val outerScroll = ScrollView(context).apply {
+            isVerticalScrollBarEnabled = false
+            overScrollMode = View.OVER_SCROLL_NEVER
             layoutParams = LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 Gravity.CENTER
             ).apply {
-                val m = K2049ClassicPalette.dp(context, 22)
-                leftMargin = m
-                rightMargin = m
+                val mh = K2049ClassicPalette.dp(context, 20)
+                val mv = K2049ClassicPalette.dp(context, 24)
+                leftMargin = mh
+                rightMargin = mh
+                topMargin = mv
+                bottomMargin = mv
             }
         }
-        addView(cardHost)
+
+        cardHost = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            isClickable = true
+            layoutParams = LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+        }
+        outerScroll.addView(cardHost)
+        addView(outerScroll)
         rebuildModalContent(currentTheme)
     }
 
@@ -361,6 +375,240 @@ class K2049SettingsModalView(
                 onSelectTheme(K2049UiTheme.CLASSIC)
             }
         )
+
+        val guardSectionTv = TextView(context).apply {
+            text = "CZUŁOŚĆ NASŁUCHU W TLE (JOI)"
+            setTextColor(Color.parseColor(if (classic) K2049ClassicPalette.ACCENT_CYAN else K2049HudPalette.ACCENT_CYAN_SOFT))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            typeface = Typeface.DEFAULT_BOLD
+            letterSpacing = 0.07f
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply {
+                topMargin = K2049ClassicPalette.dp(context, 8)
+                bottomMargin = K2049ClassicPalette.dp(context, 10)
+            }
+        }
+        cardHost.addView(guardSectionTv)
+
+        cardHost.addView(buildGuardSensitivityPanel(classicModal = classic))
+    }
+
+    private fun buildGuardSensitivityPanel(classicModal: Boolean): View {
+        val currentLevel = RadioCommander.getGuardSensitivity(context).coerceIn(1, 5)
+        val guardRunning = VoiceGuardService.guardEnabled
+
+        val levelTitle = when (currentLevel) {
+            1 -> "Poziom 1/5 • Bardzo niska"
+            2 -> "Poziom 2/5 • Niska"
+            3 -> "Poziom 3/5 • Standardowa"
+            4 -> "Poziom 4/5 • Wysoka"
+            else -> "Poziom 5/5 • Maksymalna"
+        }
+
+        val levelDescription = when (currentLevel) {
+            1 -> "Głośne auto i nawiew: najwyższa odporność na hałas drogi i muzykę. Wymaga głośnego zawołania „Joi”."
+            2 -> "Trasa i ulica: podwyższony próg odcięcia szumów otoczenia oraz rozmów w tle."
+            3 -> "Zbalansowana (domyślna): uniwersalna czułość do codziennego słuchania (~96 ms reakcji)."
+            4 -> "Dom i biuro: szybkie wyłapywanie spokojnego głosu (~64 ms) z większej odległości."
+            else -> "Cichy pokój i noc: maksymalne wzmocnienie detekcji — reaguje nawet na ciche hasło „Joi”."
+        }
+
+        val box = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            val p = K2049ClassicPalette.dp(context, 13)
+            setPadding(p, p, p, p)
+            background = if (classicModal) {
+                K2049ClassicPalette.roundedShape(
+                    context,
+                    fillHex = K2049ClassicPalette.BG_CARD,
+                    strokeHex = K2049ClassicPalette.BORDER_SUBTLE,
+                    strokeWidthDp = 1f,
+                    radiusDp = 14f
+                )
+            } else {
+                K2049HudPalette.frame(
+                    context,
+                    fillTopHex = "#0B1624",
+                    fillBottomHex = "#08101B",
+                    strokeHex = "#1E5273",
+                    glowHex = K2049HudPalette.ACCENT_CYAN,
+                    bracketHex = "#38BDF8",
+                    cutDp = 9f,
+                    insetDp = 2.5f,
+                    glowStrength = 0.4f
+                )
+            }
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+        }
+
+        val topStatusRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+
+        val activeTitleTv = TextView(context).apply {
+            text = levelTitle
+            setTextColor(Color.parseColor("#FFB74D"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f)
+            typeface = Typeface.DEFAULT_BOLD
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+
+        val guardBadgeTv = TextView(context).apply {
+            text = if (guardRunning) "● TŁO AKTYWNE" else "○ TŁO WYŁ."
+            setTextColor(
+                Color.parseColor(
+                    if (guardRunning) K2049ClassicPalette.ACCENT_CYAN else K2049ClassicPalette.TEXT_SECONDARY
+                )
+            )
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
+            typeface = Typeface.create("sans-serif-condensed", Typeface.BOLD)
+            letterSpacing = 0.05f
+        }
+
+        topStatusRow.addView(activeTitleTv)
+        topStatusRow.addView(guardBadgeTv)
+        box.addView(topStatusRow)
+
+        val descTv = TextView(context).apply {
+            text = levelDescription
+            setTextColor(Color.parseColor(K2049ClassicPalette.TEXT_SECONDARY))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setLineSpacing(K2049ClassicPalette.dpF(context, 1.5f), 1.04f)
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply {
+                topMargin = K2049ClassicPalette.dp(context, 4)
+                bottomMargin = K2049ClassicPalette.dp(context, 12)
+            }
+        }
+        box.addView(descTv)
+
+        val stepsRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+        }
+
+        for (lvl in 1..5) {
+            val isExactSelected = (lvl == currentLevel)
+            val isFilledBar = (lvl <= currentLevel)
+            val shortTag = when (lvl) {
+                1 -> "1\nAUTO"
+                2 -> "2\nNISKA"
+                3 -> "3\nSTD"
+                4 -> "4\nWYS"
+                else -> "5\nMAX"
+            }
+
+            val stepBtn = TextView(context).apply {
+                text = shortTag
+                gravity = Gravity.CENTER
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
+                typeface = Typeface.create(if (classicModal) "sans-serif" else "sans-serif-condensed", Typeface.BOLD)
+                setPadding(
+                    K2049ClassicPalette.dp(context, 4),
+                    K2049ClassicPalette.dp(context, 9),
+                    K2049ClassicPalette.dp(context, 4),
+                    K2049ClassicPalette.dp(context, 9)
+                )
+
+                setTextColor(
+                    Color.parseColor(
+                        when {
+                            isExactSelected -> "#FFB74D"
+                            isFilledBar -> "#E0F7FA"
+                            else -> K2049ClassicPalette.TEXT_SECONDARY
+                        }
+                    )
+                )
+
+                background = if (classicModal) {
+                    when {
+                        isExactSelected -> K2049ClassicPalette.roundedShape(
+                            context,
+                            fillHex = "#261909",
+                            strokeHex = K2049ClassicPalette.ACCENT_AMBER,
+                            strokeWidthDp = 1.5f,
+                            radiusDp = 11f
+                        )
+                        isFilledBar -> K2049ClassicPalette.roundedShape(
+                            context,
+                            fillHex = "#10293B",
+                            strokeHex = "#1E5273",
+                            strokeWidthDp = 1f,
+                            radiusDp = 11f
+                        )
+                        else -> K2049ClassicPalette.roundedShape(
+                            context,
+                            fillHex = "#0B111B",
+                            strokeHex = K2049ClassicPalette.BORDER_SUBTLE,
+                            strokeWidthDp = 1f,
+                            radiusDp = 11f
+                        )
+                    }
+                } else {
+                    when {
+                        isExactSelected -> K2049HudPalette.frame(
+                            context,
+                            fillTopHex = "#281908",
+                            fillBottomHex = "#140D06",
+                            strokeHex = "#FFA726",
+                            glowHex = K2049HudPalette.ACCENT_AMBER,
+                            bracketHex = "#FFD54F",
+                            cutDp = 6f,
+                            insetDp = 1.5f,
+                            glowStrength = 0.85f
+                        )
+                        isFilledBar -> K2049HudPalette.frame(
+                            context,
+                            fillTopHex = "#0E2D40",
+                            fillBottomHex = "#091C2B",
+                            strokeHex = "#00DCEB",
+                            glowHex = K2049HudPalette.ACCENT_CYAN,
+                            bracketHex = "#7DD3FC",
+                            cutDp = 6f,
+                            insetDp = 1.5f,
+                            glowStrength = 0.45f
+                        )
+                        else -> K2049HudPalette.frame(
+                            context,
+                            fillTopHex = "#08111C",
+                            fillBottomHex = "#060C14",
+                            strokeHex = "#18364E",
+                            glowHex = K2049HudPalette.ACCENT_CYAN,
+                            bracketHex = "#1E4D6E",
+                            cutDp = 6f,
+                            insetDp = 1.5f,
+                            glowStrength = 0.1f
+                        )
+                    }
+                }
+
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                    if (lvl > 1) leftMargin = K2049ClassicPalette.dp(context, 4)
+                    if (lvl < 5) rightMargin = K2049ClassicPalette.dp(context, 4)
+                }
+
+                setOnClickListener {
+                    RadioCommander.setGuardSensitivity(context, lvl)
+                    rebuildModalContent(currentTheme)
+                }
+            }
+            stepsRow.addView(stepBtn)
+        }
+
+        box.addView(stepsRow)
+        return box
     }
 
     private fun buildThemeOptionRow(
