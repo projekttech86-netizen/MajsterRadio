@@ -65,6 +65,7 @@ object JoiAssistant {
     @Volatile var lastTranscript: String = ""
         private set
 
+    var onStateChanged: (() -> Unit)? = null
     var onTranscriptChanged: ((String) -> Unit)? = null
     var onVisualizerLevel: ((Float, Boolean) -> Unit)? = null
     var onAutoCloseDrawerRequested: (() -> Unit)? = null
@@ -98,11 +99,19 @@ object JoiAssistant {
         ensureTtsInitialized(app)
     }
 
+    private fun notifyJoiState(ctx: Context? = appCtx) {
+        mainHandler.post {
+            onStateChanged?.invoke()
+        }
+        RadioCommander.notifyUiState(ctx)
+    }
+
     private fun updateTranscript(text: String) {
         val clean = text.trim()
         lastTranscript = clean
         mainHandler.post {
             onTranscriptChanged?.invoke(clean)
+            onStateChanged?.invoke()
         }
     }
 
@@ -175,7 +184,7 @@ object JoiAssistant {
                         isSpeaking = true
                         mainHandler.post {
                             startSpeakingVisualizerLoop()
-                            RadioCommander.notifyUiState(appCtx)
+                            notifyJoiState(appCtx)
                         }
                     }
 
@@ -350,7 +359,7 @@ object JoiAssistant {
             RadioCommander.updateStatus("Joi słucha — powiedz komendę...")
             emitVisualizer(0.12f, false)
         }
-        RadioCommander.notifyUiState(ctx)
+        notifyJoiState(ctx)
 
         if (vibrateFeedback) vibrateShort(ctx, 55L)
         if (playPromptTone) playReadyBeep()
@@ -382,7 +391,7 @@ object JoiAssistant {
         }
         recognizer = sr
         isListening = (mode != ListenMode.WAKE_VERIFY)
-        RadioCommander.notifyUiState(ctx)
+        notifyJoiState(ctx)
 
         sr.setRecognitionListener(object : RecognitionListener {
             override fun onReadyForSpeech(params: Bundle?) {
@@ -390,7 +399,7 @@ object JoiAssistant {
                 if (mode != ListenMode.WAKE_VERIFY) {
                     isListening = true
                     emitVisualizer(0.10f, false)
-                    RadioCommander.notifyUiState(ctx)
+                    notifyJoiState(ctx)
                 }
             }
 
@@ -410,7 +419,7 @@ object JoiAssistant {
                 isListening = false
                 emitVisualizer(0f, false)
                 ensureNormalMediaAudioMode(ctx)
-                RadioCommander.notifyUiState(ctx)
+                notifyJoiState(ctx)
             }
 
             override fun onPartialResults(partialResults: Bundle?) {
@@ -427,7 +436,7 @@ object JoiAssistant {
                         isListening = true
                         updateTranscript("Słucham...")
                         RadioCommander.updateStatus("Joi słucha...")
-                        RadioCommander.notifyUiState(ctx)
+                        notifyJoiState(ctx)
                     }
                 } else {
                     updateTranscript("„$rawPart”")
@@ -440,7 +449,7 @@ object JoiAssistant {
                 emitVisualizer(0f, false)
                 destroyRecognizerOnMain()
                 ensureNormalMediaAudioMode(ctx)
-                RadioCommander.notifyUiState(ctx)
+                notifyJoiState(ctx)
                 val candidates = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION).orEmpty()
                 handleRecognitionCandidates(ctx, mode, candidates, token)
             }
@@ -451,7 +460,7 @@ object JoiAssistant {
                 emitVisualizer(0f, false)
                 destroyRecognizerOnMain()
                 ensureNormalMediaAudioMode(ctx)
-                RadioCommander.notifyUiState(ctx)
+                notifyJoiState(ctx)
                 handleRecognitionError(ctx, mode)
             }
 
@@ -634,7 +643,7 @@ object JoiAssistant {
                 finishAndRestoreMedia(ctx, forceNoResume = false)
             } else {
                 RadioCommander.setAudioDucked(false)
-                RadioCommander.notifyUiState(ctx)
+                notifyJoiState(ctx)
             }
         }
 
@@ -644,7 +653,7 @@ object JoiAssistant {
         val uid = "joi_${UUID.randomUUID()}"
         isSpeaking = true
         startSpeakingVisualizerLoop()
-        RadioCommander.notifyUiState(ctx)
+        notifyJoiState(ctx)
 
         mainHandler.postDelayed({
             ensureNormalMediaAudioMode(ctx)
@@ -668,7 +677,7 @@ object JoiAssistant {
             action.invoke()
         } else {
             RadioCommander.setAudioDucked(false)
-            RadioCommander.notifyUiState(appCtx)
+            notifyJoiState(appCtx)
         }
     }
 
@@ -699,11 +708,11 @@ object JoiAssistant {
                     if (exo != null && exo.currentMediaItem != null && !exo.isPlaying) {
                         exo.play()
                     }
-                    RadioCommander.notifyUiState(ctx)
+                    notifyJoiState(ctx)
                 }
             }, 180L)
         } else if (wasActive) {
-            RadioCommander.notifyUiState(ctx)
+            notifyJoiState(ctx)
         }
     }
 
