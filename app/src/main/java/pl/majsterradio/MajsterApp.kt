@@ -304,7 +304,7 @@ class MainActivity : Activity() {
                     }
                     return true
                 }
-                if (event.action == KeyEvent.ACTION_UP) {
+                KeyEvent.ACTION_UP -> {
                     mainHandler.removeCallbacks(volUpHoldRunnable)
                     val wasHoldTriggered = volUpHoldTriggered
                     volUpHoldTriggered = false
