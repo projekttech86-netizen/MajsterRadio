@@ -15,7 +15,9 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.ColorFilter
 import android.graphics.Paint
+import android.graphics.Path
 import android.graphics.PixelFormat
+import android.graphics.RectF
 import android.graphics.Typeface
 import android.graphics.drawable.ClipDrawable
 import android.graphics.drawable.ColorDrawable
@@ -29,8 +31,11 @@ import android.os.Handler
 import android.os.Looper
 import android.text.Editable
 import android.text.InputType
+import android.text.SpannableStringBuilder
+import android.text.Spanned
 import android.text.TextUtils
 import android.text.TextWatcher
+import android.text.style.ForegroundColorSpan
 import android.util.LruCache
 import android.util.TypedValue
 import android.view.Gravity
@@ -113,10 +118,20 @@ class MainActivity : Activity() {
             val saved: SavedProgress
         ) : UiRow()
 
+        data class OfflineEpisodeCard(
+            val entry: OfflineEpisodeEntry
+        ) : UiRow()
+
         data class StatusInfo(
             val message: String
         ) : UiRow()
     }
+
+    private data class SavedScrollState(
+        val firstVisiblePos: Int,
+        val topOffsetPx: Int,
+        val cachedRows: List<UiRow>
+    )
 
     companion object {
         private const val REQ_AUDIO_PERM_JOI = 2049
@@ -140,6 +155,10 @@ class MainActivity : Activity() {
     private var selectedPodcastChipId: String = "p_top_pl"
     private var openedPodcastChannel: PodcastPreset? = null
     private var currentSearchQuery: String = ""
+
+    // Pamięć dokładnej pozycji przewijania katalogów (powrót dokładnie w to samo miejsce listy)
+    private val catalogScrollMemory = HashMap<String, SavedScrollState>()
+    private var lastKnownOfflineCount: Int = -1
 
     private var joiDrawerExpanded: Boolean = false
     private var fullPlayerVisible: Boolean = false
@@ -185,6 +204,7 @@ class MainActivity : Activity() {
     private lateinit var miniTitleTv: TextView
     private lateinit var miniSubTv: TextView
     private var miniSpectrumView: K2049MiniSpectrumView? = null
+    private lateinit var miniEpisodesBtn: TextView
     private lateinit var miniStarBtn: TextView
     private lateinit var miniPlayPauseBtn: K2049HexPlayButtonView
     private lateinit var miniProgressFill: View
@@ -208,6 +228,9 @@ class MainActivity : Activity() {
     private lateinit var fullArtIv: ImageView
     private lateinit var fullTitleTv: TextView
     private lateinit var fullSubtitleTv: TextView
+    private lateinit var fullPodcastQuickBar: LinearLayout
+    private lateinit var fullOpenSeriesBtn: TextView
+    private lateinit var fullOfflineToggleBtn: TextView
     private lateinit var fullSeekBar: SeekBar
     private lateinit var fullElapsedTv: TextView
     private lateinit var fullModeBadgeTv: TextView
@@ -220,13 +243,31 @@ class MainActivity : Activity() {
     private lateinit var fullDescHeaderTv: TextView
     private lateinit var fullDescBodyTv: TextView
 
-    // Modal ustawień (Motyw CRT HUD / Klasyczny + Czułość Tła)
+    // Modal ustawień (Motyw CRT HUD / Klasyczny + Auto-play + Pamięć Offline + Czułość Tła)
     private lateinit var settingsModalView: K2049SettingsModalView
 
     private val fallbackBitmapMemCache = object : LruCache<String, Bitmap>(96) {}
     private val localEpisodesRamCache = ConcurrentHashMap<String, List<EpisodeItem>>()
     private var backInvokedCallbackObj: Any? = null
     private var backCallbackRegistered: Boolean = false
+
+    private val offlineStoreListener: () -> Unit = {
+        val nowCount = MajsterOfflineStore.getAllEntries(applicationContext).size
+        val countChanged = (nowCount != lastKnownOfflineCount)
+        lastKnownOfflineCount = nowCount
+
+        if (activeTab == MainTab.PODCASTS && countChanged) {
+            rebuildCategoryChips()
+        }
+        if (activeTab == MainTab.PODCASTS && openedPodcastChannel == null && selectedPodcastChipId == "offline" && countChanged) {
+            loadPodcastCategoryContent(resetScroll = false)
+        } else {
+            refreshVisibleEpisodeCardsLive()
+        }
+        if (fullPlayerVisible && RadioCommander.isPodcastMode) {
+            syncFullPodcastQuickActions()
+        }
+    }
 
     private val uiBroadcastReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -242,11 +283,13 @@ class MainActivity : Activity() {
 
         RadioCommander.init(applicationContext)
         JoiAssistant.init(applicationContext)
+        lastKnownOfflineCount = MajsterOfflineStore.getAllEntries(applicationContext).size
 
         setContentView(buildRootLayout())
         setupSystemBackNavigation()
         wireCoreAndJoiCallbacks()
         registerUiBroadcasts()
+        MajsterOfflineStore.addListener(offlineStoreListener)
 
         rebuildCategoryChips()
         updateBottomTabStyles()
@@ -257,6 +300,7 @@ class MainActivity : Activity() {
     override fun onResume() {
         super.onResume()
         syncAllPlayerAndHudViews()
+        refreshVisibleEpisodeCardsLive()
         syncSystemBackCallbackState()
     }
 
@@ -268,6 +312,7 @@ class MainActivity : Activity() {
 
     override fun onDestroy() {
         mainHandler.removeCallbacks(volUpHoldRunnable)
+        MajsterOfflineStore.removeListener(offlineStoreListener)
         unregisterSystemBackNavigation()
         runCatching { unregisterReceiver(uiBroadcastReceiver) }
         if (OnlineArtworkCache.onArtworkCached != null) {
@@ -275,6 +320,108 @@ class MainActivity : Activity() {
         }
         uiScope.cancel()
         super.onDestroy()
+    }
+
+    // =========================================================================
+    // ZAPAMIĘTYWANIE I PRZYWRACANIE DOKŁADNEJ POZYCJI PRZEWIJANIA LISTY
+    // =========================================================================
+
+    private fun buildCurrentScrollMemoryKey(): String = when (activeTab) {
+        MainTab.RADIO -> "RADIO:$selectedRadioChipId"
+        MainTab.PODCASTS -> "PODCASTS:$selectedPodcastChipId"
+        MainTab.SEARCH -> "SEARCH:${normalizePl(currentSearchQuery)}"
+    }
+
+    private fun captureCurrentCatalogScrollState() {
+        if (!::contentListView.isInitialized || !::rowsAdapter.isInitialized) return
+        if (openedPodcastChannel != null || rowsAdapter.count == 0) return
+
+        val firstPos = contentListView.firstVisiblePosition
+        val firstChild = contentListView.getChildAt(0)
+        val topOffset = if (firstChild != null) (firstChild.top - contentListView.paddingTop) else 0
+        val snapshot = rowsAdapter.snapshotRows()
+        if (snapshot.isNotEmpty() && snapshot.firstOrNull() !is UiRow.StatusInfo) {
+            catalogScrollMemory[buildCurrentScrollMemoryKey()] = SavedScrollState(
+                firstVisiblePos = firstPos,
+                topOffsetPx = topOffset,
+                cachedRows = snapshot
+            )
+        }
+    }
+
+    private fun closeOpenedPodcastChannelAndRestoreList() {
+        if (openedPodcastChannel == null) return
+        contentLoadJob?.cancel()
+        openedPodcastChannel = null
+        syncSystemBackCallbackState()
+
+        val key = buildCurrentScrollMemoryKey()
+        val savedState = catalogScrollMemory[key]
+
+        val isDynamicPodcastSubtab = activeTab == MainTab.PODCASTS &&
+            (selectedPodcastChipId == "fav" || selectedPodcastChipId == "recent" || selectedPodcastChipId == "offline")
+
+        if (savedState != null && savedState.cachedRows.isNotEmpty() && !isDynamicPodcastSubtab) {
+            rowsAdapter.submitRowsAtPosition(
+                newRows = savedState.cachedRows,
+                scrollIndex = savedState.firstVisiblePos,
+                topOffsetPx = savedState.topOffsetPx
+            )
+            return
+        }
+
+        loadCurrentTabContent(resetScroll = false)
+        if (savedState != null) {
+            contentListView.post {
+                val safeIdx = savedState.firstVisiblePos.coerceIn(0, (rowsAdapter.count - 1).coerceAtLeast(0))
+                if (rowsAdapter.count > 0) {
+                    contentListView.setSelectionFromTop(safeIdx, savedState.topOffsetPx)
+                }
+            }
+        }
+    }
+
+    /**
+     * Bezpośrednie otwarcie spisu odcinków podcastu z dowolnego miejsca aplikacji
+     * (katalogu, ulubionych, ostatnich, offline, mini-playera lub pełnego odtwarzacza).
+     */
+    private fun navigateToPodcastEpisodeList(preset: PodcastPreset) {
+        OnlineCatalogRepository.registerPodcast(preset)
+        if (settingsModalVisible) setSettingsModalVisible(false)
+        if (fullPlayerVisible) setFullPlayerVisible(false)
+        if (joiDrawerExpanded) setJoiDrawerExpanded(false)
+
+        if (openedPodcastChannel?.name?.equals(preset.name, ignoreCase = true) == true) {
+            return
+        }
+
+        if (openedPodcastChannel == null) {
+            captureCurrentCatalogScrollState()
+        }
+
+        if (activeTab == MainTab.RADIO) {
+            activeTab = MainTab.PODCASTS
+            searchBarContainer.visibility = View.GONE
+            chipsScrollView.visibility = View.VISIBLE
+            rebuildCategoryChips()
+            updateBottomTabStyles()
+        }
+
+        openedPodcastChannel = preset
+        syncSystemBackCallbackState()
+        loadPodcastChannelEpisodes(preset, resetScroll = true)
+    }
+
+    private fun openCurrentPlayingPodcastEpisodeList() {
+        val pod = RadioCommander.currentPodcastPreset ?: return
+        val resolved = OnlineCatalogRepository.resolveOrBuildPodcastPreset(
+            context = this,
+            podcastName = pod.name,
+            fallbackArtworkUrl = pod.artworkUrl.ifBlank { RadioCommander.currentArtworkUrl },
+            fallbackRssUrl = pod.feedUrl,
+            fallbackItunesId = pod.itunesId
+        )
+        navigateToPodcastEpisodeList(resolved)
     }
 
     // =========================================================================
@@ -345,6 +492,8 @@ class MainActivity : Activity() {
 
         val savedRows = rowsAdapter.snapshotRows()
         val savedScrollIndex = if (::contentListView.isInitialized) contentListView.firstVisiblePosition else 0
+        val firstChild = if (::contentListView.isInitialized) contentListView.getChildAt(0) else null
+        val savedTopOffset = if (firstChild != null) (firstChild.top - contentListView.paddingTop) else 0
         val wasJoiOpen = joiDrawerExpanded
         val wasFullOpen = fullPlayerVisible
         val wasSettingsOpen = settingsModalVisible
@@ -372,12 +521,7 @@ class MainActivity : Activity() {
         setSettingsModalVisible(wasSettingsOpen)
 
         if (savedRows.isNotEmpty()) {
-            rowsAdapter.submitRows(savedRows, resetScroll = false)
-            contentListView.post {
-                if (savedScrollIndex in 0 until rowsAdapter.count) {
-                    contentListView.setSelection(savedScrollIndex)
-                }
-            }
+            rowsAdapter.submitRowsAtPosition(savedRows, savedScrollIndex, savedTopOffset)
         } else {
             loadCurrentTabContent(resetScroll = true)
         }
@@ -414,9 +558,7 @@ class MainActivity : Activity() {
             return true
         }
         if (openedPodcastChannel != null) {
-            openedPodcastChannel = null
-            syncSystemBackCallbackState()
-            loadCurrentTabContent(resetScroll = true)
+            closeOpenedPodcastChannelAndRestoreList()
             return true
         }
         if (activeTab != MainTab.RADIO) {
@@ -967,6 +1109,7 @@ class MainActivity : Activity() {
                     val q = s?.toString()?.trim().orEmpty()
                     currentSearchQuery = q
                     if (activeTab == MainTab.SEARCH) {
+                        openedPodcastChannel = null
                         searchDebounceJob?.cancel()
                         searchDebounceJob = uiScope.launch {
                             delay(280L)
@@ -978,6 +1121,7 @@ class MainActivity : Activity() {
             setOnEditorActionListener { _, actionId, _ ->
                 if (actionId == EditorInfo.IME_ACTION_SEARCH || actionId == EditorInfo.IME_ACTION_DONE) {
                     hideKeyboard(this)
+                    openedPodcastChannel = null
                     searchDebounceJob?.cancel()
                     loadSearchContent(text?.toString()?.trim().orEmpty(), resetScroll = true)
                     true
@@ -1011,6 +1155,7 @@ class MainActivity : Activity() {
             }
             setOnClickListener {
                 hideKeyboard(searchInputEt)
+                openedPodcastChannel = null
                 searchDebounceJob?.cancel()
                 loadSearchContent(searchInputEt.text?.toString()?.trim().orEmpty(), resetScroll = true)
             }
@@ -1142,6 +1287,30 @@ class MainActivity : Activity() {
         }
         row.addView(textCol)
 
+        // Skrót 1-klikiem do spisu odcinków aktualnie odtwarzanego podcastu z dowolnego ekranu
+        miniEpisodesBtn = TextView(this).apply {
+            text = "☰"
+            visibility = View.GONE
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.parseColor(if (classic) K2049ClassicPalette.ACCENT_CYAN else K2049HudPalette.ACCENT_CYAN_SOFT))
+            gravity = Gravity.CENTER
+            setPadding(dp(8), dp(6), dp(8), dp(6))
+            background = if (classic) {
+                K2049ClassicPalette.roundedShape(this@MainActivity, "#142234", K2049ClassicPalette.BORDER_SUBTLE, 1f, 10f)
+            } else {
+                K2049ClassicPalette.roundedShape(this@MainActivity, "#0E2336", "#1E5273", 1f, 8f)
+            }
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply {
+                rightMargin = dp(4)
+            }
+            setOnClickListener { openCurrentPlayingPodcastEpisodeList() }
+        }
+        row.addView(miniEpisodesBtn)
+
         miniStarBtn = TextView(this).apply {
             text = "☆"
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 21f)
@@ -1158,7 +1327,7 @@ class MainActivity : Activity() {
             setOnClickListener {
                 RadioCommander.toggleCurrentItemFavorite(this@MainActivity)
                 if ((activeTab == MainTab.RADIO && selectedRadioChipId == "fav") ||
-                    (activeTab == MainTab.PODCASTS && selectedPodcastChipId == "fav")
+                    (activeTab == MainTab.PODCASTS && selectedPodcastChipId == "fav" && openedPodcastChannel == null)
                 ) {
                     loadCurrentTabContent(resetScroll = false)
                 }
@@ -1332,6 +1501,11 @@ class MainActivity : Activity() {
                 leftMargin = dp(6)
                 rightMargin = dp(6)
             }
+            setOnClickListener {
+                if (RadioCommander.isPodcastMode) {
+                    openCurrentPlayingPodcastEpisodeList()
+                }
+            }
         }
         fullHeaderTypeTv = TextView(this).apply {
             text = "STACJA RADIOWA NA ŻYWO"
@@ -1388,7 +1562,7 @@ class MainActivity : Activity() {
         topBar.addView(fullStarBtn)
         col.addView(topBar)
 
-        val artSize = (resources.displayMetrics.widthPixels * 0.72f).toInt().coerceIn(dp(220), dp(306))
+        val artSize = (resources.displayMetrics.widthPixels * 0.72f).toInt().coerceIn(dp(210), dp(296))
         if (classic) {
             fullArtReticleDrawable = null
             fullArtIv = ImageView(this).apply {
@@ -1402,7 +1576,7 @@ class MainActivity : Activity() {
                 )
                 clipToOutline = true
                 layoutParams = LinearLayout.LayoutParams(artSize, artSize).apply {
-                    bottomMargin = dp(22)
+                    bottomMargin = dp(20)
                 }
             }
             col.addView(fullArtIv)
@@ -1414,7 +1588,7 @@ class MainActivity : Activity() {
                 setPadding(framePad, framePad, framePad, framePad)
                 background = reticle
                 layoutParams = LinearLayout.LayoutParams(artSize + framePad * 2, artSize + framePad * 2).apply {
-                    bottomMargin = dp(18)
+                    bottomMargin = dp(16)
                 }
             }
             fullArtIv = ImageView(this).apply {
@@ -1433,7 +1607,7 @@ class MainActivity : Activity() {
         fullTitleTv = TextView(this).apply {
             text = "Terminal K-2049"
             setTextColor(Color.parseColor(K2049ClassicPalette.TEXT_PRIMARY))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 21.5f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 21f)
             typeface = Typeface.DEFAULT_BOLD
             maxLines = 3
             ellipsize = TextUtils.TruncateAt.END
@@ -1441,7 +1615,7 @@ class MainActivity : Activity() {
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
             ).apply {
-                bottomMargin = dp(5)
+                bottomMargin = dp(4)
             }
         }
         fullSubtitleTv = TextView(this).apply {
@@ -1458,11 +1632,95 @@ class MainActivity : Activity() {
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
             ).apply {
-                bottomMargin = dp(if (classic) 16 else 10)
+                bottomMargin = dp(10)
+            }
+            setOnClickListener {
+                if (RadioCommander.isPodcastMode) {
+                    openCurrentPlayingPodcastEpisodeList()
+                }
             }
         }
         col.addView(fullTitleTv)
         col.addView(fullSubtitleTv)
+
+        // Pasek szybkich akcji podcastu w pełnym odtwarzaczu: Spis odcinków serii + Pobierz Offline
+        fullPodcastQuickBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            visibility = View.GONE
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply {
+                bottomMargin = dp(12)
+            }
+        }
+
+        fullOpenSeriesBtn = TextView(this).apply {
+            text = "☰ SPIS ODCINKÓW SERII"
+            gravity = Gravity.CENTER
+            setSingleLine(true)
+            ellipsize = TextUtils.TruncateAt.END
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            typeface = Typeface.create(if (classic) "sans-serif" else "sans-serif-condensed", Typeface.BOLD)
+            setTextColor(Color.parseColor(if (classic) "#0B0F17" else K2049HudPalette.ACCENT_AMBER_BRIGHT))
+            setPadding(dp(12), dp(9), dp(12), dp(9))
+            background = if (classic) {
+                K2049ClassicPalette.roundedShape(this@MainActivity, K2049ClassicPalette.ACCENT_AMBER, radiusDp = 14f)
+            } else {
+                K2049HudPalette.frame(
+                    this@MainActivity,
+                    fillTopHex = "#261708",
+                    fillBottomHex = "#140C05",
+                    strokeHex = "#FFA726",
+                    glowHex = K2049HudPalette.ACCENT_AMBER,
+                    bracketHex = "#FFD54F",
+                    cutDp = 7f,
+                    insetDp = 2f,
+                    glowStrength = 0.65f
+                )
+            }
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.15f).apply {
+                rightMargin = dp(6)
+            }
+            setOnClickListener { openCurrentPlayingPodcastEpisodeList() }
+        }
+
+        fullOfflineToggleBtn = TextView(this).apply {
+            text = "⬇ POBIERZ OFFLINE"
+            gravity = Gravity.CENTER
+            setSingleLine(true)
+            ellipsize = TextUtils.TruncateAt.END
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            typeface = Typeface.create(if (classic) "sans-serif" else "sans-serif-condensed", Typeface.BOLD)
+            setTextColor(Color.parseColor(K2049ClassicPalette.ACCENT_CYAN))
+            setPadding(dp(10), dp(9), dp(10), dp(9))
+            background = if (classic) {
+                K2049ClassicPalette.roundedShape(this@MainActivity, "#0E1A2A", K2049ClassicPalette.BORDER_SUBTLE, 1f, 14f)
+            } else {
+                K2049HudPalette.frame(
+                    this@MainActivity,
+                    fillTopHex = "#0B1D2E",
+                    fillBottomHex = "#07121E",
+                    strokeHex = "#1E5273",
+                    glowHex = K2049HudPalette.ACCENT_CYAN,
+                    bracketHex = "#38BDF8",
+                    cutDp = 7f,
+                    insetDp = 2f,
+                    glowStrength = 0.45f
+                )
+            }
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            setOnClickListener {
+                val pod = RadioCommander.currentPodcastPreset ?: return@setOnClickListener
+                val ep = RadioCommander.currentEpisode ?: return@setOnClickListener
+                handleEpisodeOfflineActionClick(pod, ep)
+            }
+        }
+
+        fullPodcastQuickBar.addView(fullOpenSeriesBtn)
+        fullPodcastQuickBar.addView(fullOfflineToggleBtn)
+        col.addView(fullPodcastQuickBar)
 
         if (!classic) {
             col.addView(
@@ -1533,13 +1791,13 @@ class MainActivity : Activity() {
                     if (classic) K2049ClassicPalette.ACCENT_AMBER else K2049HudPalette.ACCENT_AMBER_BRIGHT
                 )
             )
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             typeface = Typeface.DEFAULT_BOLD
             gravity = Gravity.CENTER
             if (!classic) {
                 setShadowLayer(dpF(7f), 0f, 0f, Color.parseColor("#99FF9800"))
             }
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.5f)
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.7f)
         }
         fullDurationTv = TextView(this).apply {
             text = "LIVE"
@@ -1728,18 +1986,26 @@ class MainActivity : Activity() {
     }
 
     // =========================================================================
-    // PRZEŁĄCZANIE ZAKŁADEK I KATEGORII (ODŚWIEŻANIE 0 MS BEZ SCROLLOWANIA)
+    // PRZEŁĄCZANIE ZAKŁADEK I KATEGORII (Z ZACHOWANIEM POZYCJI LISTY)
     // =========================================================================
 
     private fun switchMainTab(newTab: MainTab) {
-        if (activeTab == newTab && openedPodcastChannel == null) {
-            loadCurrentTabContent(resetScroll = true)
+        if (activeTab == newTab) {
+            if (openedPodcastChannel != null) {
+                closeOpenedPodcastChannelAndRestoreList()
+            } else {
+                loadCurrentTabContent(resetScroll = true)
+            }
             return
         }
-        activeTab = newTab
-        if (newTab != MainTab.PODCASTS) {
+
+        if (openedPodcastChannel == null) {
+            captureCurrentCatalogScrollState()
+        } else {
             openedPodcastChannel = null
         }
+
+        activeTab = newTab
 
         if (newTab == MainTab.SEARCH) {
             chipsScrollView.visibility = View.GONE
@@ -1753,7 +2019,20 @@ class MainActivity : Activity() {
 
         updateBottomTabStyles()
         syncSystemBackCallbackState()
-        loadCurrentTabContent(resetScroll = true)
+
+        val savedState = catalogScrollMemory[buildCurrentScrollMemoryKey()]
+        val isDynamicPodcastSubtab = newTab == MainTab.PODCASTS &&
+            (selectedPodcastChipId == "fav" || selectedPodcastChipId == "recent" || selectedPodcastChipId == "offline")
+
+        if (savedState != null && savedState.cachedRows.isNotEmpty() && !isDynamicPodcastSubtab) {
+            rowsAdapter.submitRowsAtPosition(
+                newRows = savedState.cachedRows,
+                scrollIndex = savedState.firstVisiblePos,
+                topOffsetPx = savedState.topOffsetPx
+            )
+        } else {
+            loadCurrentTabContent(resetScroll = true)
+        }
     }
 
     private fun updateBottomTabStyles() {
@@ -1843,7 +2122,14 @@ class MainActivity : Activity() {
             }
             selectedRadioChipId
         } else {
+            val offlineCount = MajsterOfflineStore.getAllEntries(this).size
+            val offlineLabel = if (offlineCount > 0) {
+                if (classic) "⬇ Offline ($offlineCount)" else "⬇ OFFLINE ($offlineCount)"
+            } else {
+                if (classic) "⬇ Offline" else "⬇ OFFLINE"
+            }
             specs.add(ChipSpec("fav", if (classic) "★ Ulubione" else "★ ULUBIONE"))
+            specs.add(ChipSpec("offline", offlineLabel))
             specs.add(ChipSpec("recent", if (classic) "↺ Ostatnio" else "↺ OSTATNIE"))
             OnlineCatalogRepository.podcastCategories.forEach { cat ->
                 val title = if (classic) cat.title else cat.title.uppercase(Locale.forLanguageTag("pl-PL"))
@@ -1923,6 +2209,9 @@ class MainActivity : Activity() {
                     rightMargin = dp(if (classic) 8 else 6)
                 }
                 setOnClickListener {
+                    if (openedPodcastChannel == null) {
+                        captureCurrentCatalogScrollState()
+                    }
                     if (activeTab == MainTab.RADIO) {
                         selectedRadioChipId = spec.id
                     } else {
@@ -1931,7 +2220,16 @@ class MainActivity : Activity() {
                     }
                     rebuildCategoryChips()
                     syncSystemBackCallbackState()
-                    loadCurrentTabContent(resetScroll = true)
+
+                    val targetMemKey = buildCurrentScrollMemoryKey()
+                    val mem = catalogScrollMemory[targetMemKey]
+                    val isDynamic = activeTab == MainTab.PODCASTS &&
+                        (spec.id == "fav" || spec.id == "recent" || spec.id == "offline")
+                    if (mem != null && mem.cachedRows.isNotEmpty() && !isDynamic) {
+                        rowsAdapter.submitRowsAtPosition(mem.cachedRows, mem.firstVisiblePos, mem.topOffsetPx)
+                    } else {
+                        loadCurrentTabContent(resetScroll = true)
+                    }
                 }
             }
             if (isSelected) activeChipView = chipTv
@@ -2016,6 +2314,34 @@ class MainActivity : Activity() {
             return
         }
 
+        if (chipId == "offline") {
+            val offlineList = MajsterOfflineStore.getAllEntries(this)
+            if (offlineList.isEmpty()) {
+                rowsAdapter.submitRows(
+                    listOf(
+                        UiRow.SectionBanner(
+                            title = "Tryb Offline • Bez internetu",
+                            subtitle = "Pobierz wybrane odcinki przyciskiem „+ Offline” na liście odcinków"
+                        ),
+                        UiRow.StatusInfo("Brak pobranych odcinków na dysku. Wejdź w dowolny podcast i kliknij „+ Offline” przy odcinku, aby słuchać bez zasięgu.")
+                    ),
+                    resetScroll = resetScroll
+                )
+            } else {
+                val totalBytes = MajsterOfflineStore.getTotalStorageBytes(this)
+                val rows = ArrayList<UiRow>(offlineList.size + 1)
+                rows.add(
+                    UiRow.SectionBanner(
+                        title = "Dostępne Offline (${offlineList.size})",
+                        subtitle = "Zajęte miejsce: ${MajsterOfflineStore.formatSizeMb(totalBytes)} • Działa bez zasięgu sieci"
+                    )
+                )
+                offlineList.forEach { entry -> rows.add(UiRow.OfflineEpisodeCard(entry)) }
+                rowsAdapter.submitRows(rows, resetScroll = resetScroll)
+            }
+            return
+        }
+
         if (chipId == "recent") {
             val savedList = PodcastHistoryStore.getAll(this)
             if (savedList.isEmpty()) {
@@ -2025,7 +2351,14 @@ class MainActivity : Activity() {
                 )
             } else {
                 OnlineArtworkCache.prefetchUrlsInBackground(applicationContext, savedList.map { it.artworkUrl })
-                val rows = savedList.map { UiRow.SavedEpisodeCard(it) }
+                val rows = ArrayList<UiRow>(savedList.size + 1)
+                rows.add(
+                    UiRow.SectionBanner(
+                        title = "Historia odsłuchu (${savedList.size})",
+                        subtitle = "Kliknij „☰ Odcinki” przy pozycji, aby wejść w pełny spis podcastu"
+                    )
+                )
+                savedList.forEach { rows.add(UiRow.SavedEpisodeCard(it)) }
                 rowsAdapter.submitRows(rows, resetScroll = resetScroll)
             }
             return
@@ -2042,25 +2375,19 @@ class MainActivity : Activity() {
     }
 
     private fun openPodcastChannel(preset: PodcastPreset) {
-        OnlineCatalogRepository.registerPodcast(preset)
-        if (activeTab != MainTab.PODCASTS && activeTab != MainTab.SEARCH) {
-            activeTab = MainTab.PODCASTS
-            updateBottomTabStyles()
-        }
-        openedPodcastChannel = preset
-        syncSystemBackCallbackState()
-        loadPodcastChannelEpisodes(preset, resetScroll = true)
+        navigateToPodcastEpisodeList(preset)
     }
 
     private fun getInstantCachedEpisodesLocal(preset: PodcastPreset): List<EpisodeItem> {
         val key = normalizePl(preset.name)
         if (key.isBlank()) return emptyList()
+        RadioCommander.getCachedEpisodesInstant(preset.name)?.let { return it }
         localEpisodesRamCache.get(key)?.takeIf { it.isNotEmpty() }?.let { return it }
 
         return try {
             val raw = getSharedPreferences("k2049_rss_episodes_cache_v2", Context.MODE_PRIVATE).getString("eps_$key", null)
                 ?: getSharedPreferences("majster_ep_ui_cache_v1", Context.MODE_PRIVATE).getString("eps_$key", null)
-                ?: return emptyList()
+                ?: return MajsterOfflineStore.getEntriesForPodcast(this, preset.name).map { it.toEpisodeItem() }
             val arr = JSONArray(raw)
             val out = ArrayList<EpisodeItem>(arr.length())
             for (i in 0 until arr.length()) {
@@ -2095,7 +2422,7 @@ class MainActivity : Activity() {
         localEpisodesRamCache.put(key, list)
         runCatching {
             val arr = JSONArray()
-            list.take(50).forEach { ep: EpisodeItem ->
+            list.take(60).forEach { ep: EpisodeItem ->
                 arr.put(
                     JSONObject().apply {
                         put("t", ep.title)
@@ -2117,9 +2444,16 @@ class MainActivity : Activity() {
     }
 
     private fun loadPodcastChannelEpisodes(preset: PodcastPreset, resetScroll: Boolean) {
+        val offlineForPod = MajsterOfflineStore.getEntriesForPodcast(this, preset.name).size
+        val subWithOffline = if (offlineForPod > 0) {
+            "⬇ $offlineForPod offline • ${preset.subtitle}"
+        } else {
+            preset.subtitle
+        }
+
         val banner = UiRow.SectionBanner(
             title = preset.name,
-            subtitle = preset.subtitle,
+            subtitle = subWithOffline,
             showBackToCategories = true,
             podcastForFavToggle = preset
         )
@@ -2132,10 +2466,12 @@ class MainActivity : Activity() {
                 instantRows.add(UiRow.EpisodeCard(preset, ep, idx))
             }
             rowsAdapter.submitRows(instantRows, resetScroll = resetScroll)
-            OnlineArtworkCache.prefetchUrlsInBackground(
-                applicationContext,
-                listOf(preset.artworkUrl) + cachedEps.take(35).map { it.artworkUrl }
-            )
+            if (RadioCommander.hasActiveInternet(this)) {
+                OnlineArtworkCache.prefetchUrlsInBackground(
+                    applicationContext,
+                    listOf(preset.artworkUrl) + cachedEps.take(35).map { it.artworkUrl }
+                )
+            }
         } else {
             rowsAdapter.submitRows(
                 listOf(banner, UiRow.StatusInfo("Pobieranie listy odcinków ${preset.name}...")),
@@ -2145,22 +2481,30 @@ class MainActivity : Activity() {
 
         contentLoadJob = uiScope.launch {
             val freshEps = withContext(Dispatchers.IO) {
-                RadioCommander.fetchPodcastEpisodesList(preset, maxCount = 60)
+                RadioCommander.fetchPodcastEpisodesList(preset, maxCount = 65)
             }
             if (openedPodcastChannel?.name != preset.name) return@launch
 
             if (freshEps.isNotEmpty()) {
                 saveInstantCachedEpisodesLocal(preset, freshEps)
-                OnlineArtworkCache.prefetchUrlsInBackground(
-                    applicationContext,
-                    listOf(preset.artworkUrl) + freshEps.take(40).map { it.artworkUrl }
-                )
+                if (RadioCommander.hasActiveInternet(this@MainActivity)) {
+                    OnlineArtworkCache.prefetchUrlsInBackground(
+                        applicationContext,
+                        listOf(preset.artworkUrl) + freshEps.take(40).map { it.artworkUrl }
+                    )
+                }
                 if (cachedEps.isEmpty() || freshEps.first().audioUrl != cachedEps.first().audioUrl || freshEps.size != cachedEps.size) {
+                    val nowOffline = MajsterOfflineStore.getEntriesForPodcast(this@MainActivity, preset.name).size
+                    val countSub = buildString {
+                        append("${freshEps.size} odcinków")
+                        if (nowOffline > 0) append(" • ⬇ $nowOffline offline")
+                        if (preset.subtitle.isNotBlank()) append(" • ${preset.subtitle}")
+                    }
                     val updatedRows = ArrayList<UiRow>(freshEps.size + 1)
                     updatedRows.add(
                         UiRow.SectionBanner(
                             title = preset.name,
-                            subtitle = "${freshEps.size} odcinków • ${preset.subtitle}",
+                            subtitle = countSub,
                             showBackToCategories = true,
                             podcastForFavToggle = preset
                         )
@@ -2172,7 +2516,7 @@ class MainActivity : Activity() {
                 }
             } else if (cachedEps.isEmpty()) {
                 rowsAdapter.submitRows(
-                    listOf(banner, UiRow.StatusInfo("Nie udało się pobrać kanału RSS (${preset.name}). Sprawdź połączenie z siecią.")),
+                    listOf(banner, UiRow.StatusInfo("Brak połączenia z siecią i brak zapisanych odcinków Offline dla „${preset.name}”.")),
                     resetScroll = false
                 )
             }
@@ -2247,7 +2591,7 @@ class MainActivity : Activity() {
                 outRows.addAll(pairIntoTwoColumns(radioEntries))
             }
             if (podEntries.isNotEmpty()) {
-                outRows.add(UiRow.SectionBanner("Polskie Podcasty (${podEntries.size})", "Kliknij kafelek, aby zobaczyć odcinki"))
+                outRows.add(UiRow.SectionBanner("Polskie Podcasty (${podEntries.size})", "Kliknij kafelek, aby zobaczyć spis odcinków"))
                 outRows.addAll(pairIntoTwoColumns(podEntries))
             }
             if (outRows.isEmpty()) {
@@ -2278,7 +2622,238 @@ class MainActivity : Activity() {
     }
 
     // =========================================================================
-    // ADAPTER Z VIEWHOLDEREM (0 MS ODŚWIEŻANIA W OBU MOTYWACH)
+    // AKCJE OFFLINE I OZNACZANIA ODCINKA JAKO ODSŁUCHANY (✓ UKOŃCZONO)
+    // =========================================================================
+
+    private fun handleEpisodeOfflineActionClick(podcast: PodcastPreset, ep: EpisodeItem) {
+        val url = ep.audioUrl.trim()
+        if (url.isBlank()) return
+
+        when {
+            MajsterOfflineStore.isDownloading(url) -> {
+                MajsterOfflineStore.cancelDownload(this, url)
+                Toast.makeText(this, "Anulowano pobieranie odcinka.", Toast.LENGTH_SHORT).show()
+                refreshVisibleEpisodeCardsLive()
+            }
+            MajsterOfflineStore.isDownloaded(this, url) -> {
+                val entry = MajsterOfflineStore.getEntry(this, url)
+                val sizeStr = if (entry != null) " (${MajsterOfflineStore.formatSizeMb(entry.fileSizeBytes)})" else ""
+                AlertDialog.Builder(this)
+                    .setTitle("Odcinek dostępny Offline$sizeStr")
+                    .setMessage("Czy chcesz usunąć pobrany plik z pamięci telefonu?\n\n„${ep.title}”")
+                    .setPositiveButton("Usuń z Offline") { d, _ ->
+                        MajsterOfflineStore.deleteEpisode(this, url)
+                        Toast.makeText(this, "Usunięto plik Offline.", Toast.LENGTH_SHORT).show()
+                        d.dismiss()
+                    }
+                    .setNegativeButton("Zostaw", null)
+                    .show()
+            }
+            else -> {
+                OnlineCatalogRepository.registerPodcast(podcast)
+                val epWithArt = if (ep.artworkUrl.isNotBlank()) ep else ep.copy(artworkUrl = podcast.artworkUrl)
+                MajsterOfflineStore.startDownload(
+                    this,
+                    podcast.name,
+                    epWithArt,
+                    podcast.artworkUrl,
+                    podcast.accentHex
+                )
+                Toast.makeText(this, "Pobieram do pamięci Offline: ${ep.title.take(42)}...", Toast.LENGTH_SHORT).show()
+                refreshVisibleEpisodeCardsLive()
+            }
+        }
+    }
+
+    private fun toggleEpisodeCompletedManual(podcast: PodcastPreset, ep: EpisodeItem) {
+        val currentlyDone = PodcastHistoryStore.isEpisodeCompleted(this, ep.audioUrl, ep.title)
+        if (currentlyDone) {
+            PodcastHistoryStore.markEpisodeUnplayed(this, ep.audioUrl, ep.title)
+            Toast.makeText(this, "Oznaczono jako nieodsłuchany", Toast.LENGTH_SHORT).show()
+        } else {
+            PodcastHistoryStore.markEpisodeCompleted(
+                context = this,
+                podcastName = podcast.name,
+                ep = ep,
+                accentHex = podcast.accentHex,
+                fallbackArtworkUrl = podcast.artworkUrl
+            )
+            Toast.makeText(this, "Oznaczono jako ukończony ✓", Toast.LENGTH_SHORT).show()
+        }
+
+        if (activeTab == MainTab.PODCASTS && openedPodcastChannel == null && selectedPodcastChipId == "recent") {
+            loadPodcastCategoryContent(resetScroll = false)
+        } else {
+            refreshVisibleEpisodeCardsLive()
+        }
+    }
+
+    /**
+     * Bezpośrednia aktualizacja widocznych kart odcinków (paski postępu, pozostały czas,
+     * zielony znaczek „Ukończono ✓” oraz procent pobierania Offline) bez resetu przewijania.
+     */
+    private fun refreshVisibleEpisodeCardsLive() {
+        if (!::contentListView.isInitialized) return
+        for (i in 0 until contentListView.childCount) {
+            val child = contentListView.getChildAt(i) ?: continue
+            val holder = child.tag as? EpisodeRowHolder ?: continue
+            val boundPod = holder.boundPodcast ?: continue
+            val boundEp = holder.boundEpisode ?: continue
+            updateEpisodeHolderDynamicState(holder, boundPod, boundEp, holder.boundSavedOverride)
+        }
+    }
+
+    private fun updateEpisodeHolderDynamicState(
+        holder: EpisodeRowHolder,
+        podcast: PodcastPreset,
+        ep: EpisodeItem,
+        savedOverride: SavedProgress?
+    ) {
+        val classic = isClassicTheme
+        val isCurrentEp = RadioCommander.isPodcastMode &&
+            RadioCommander.currentEpisode?.audioUrl == ep.audioUrl
+
+        holder.innerCard.background = if (isCurrentEp) holder.activeBg else holder.idleBg
+        holder.playBtn.setPlayingEpisodeState(isCurrentEp && RadioCommander.isPlaying, isCurrentEp)
+
+        val livePosMs = if (isCurrentEp) RadioCommander.getPositionMs() else -1L
+        val liveDurMs = if (isCurrentEp) RadioCommander.getDurationMs() else -1L
+
+        val stored = PodcastHistoryStore.getForEpisode(this, ep.audioUrl, ep.title) ?: savedOverride
+        val effPosMs = if (livePosMs > 0L) livePosMs else (stored?.positionMs ?: 0L)
+        val effDurMs = when {
+            liveDurMs > 0L -> liveDurMs
+            (stored?.durationMs ?: 0L) > 0L -> stored!!.durationMs
+            else -> ep.durationMs
+        }
+
+        val isCompleted = (stored?.isCompleted == true && !isCurrentEp) ||
+            PodcastHistoryStore.isPositionConsideredCompleted(effPosMs, effDurMs)
+
+        val progressFraction = when {
+            isCompleted -> 1f
+            effDurMs > 0L && effPosMs > 0L -> (effPosMs.toFloat() / effDurMs.toFloat()).coerceIn(0f, 1f)
+            effPosMs > 15_000L -> 0.08f
+            else -> 0f
+        }
+
+        val isDownloaded = MajsterOfflineStore.isDownloaded(this, ep.audioUrl)
+        val isDownloading = MajsterOfflineStore.isDownloading(ep.audioUrl)
+        val dlPct = MajsterOfflineStore.getDownloadProgress(ep.audioUrl) ?: 0
+        val offlineEntry = if (isDownloaded) MajsterOfflineStore.getEntry(this, ep.audioUrl) else null
+
+        // Budowa tekstu metadanych w stylu z Twojego zrzutu ekranu ("Dzisiaj • pozostało: 2 godz. 8 min" / "Ukończono ✓")
+        val sb = SpannableStringBuilder()
+        if (ep.pubDate.isNotBlank()) {
+            sb.append(formatShortPubDate(ep.pubDate))
+        }
+
+        when {
+            isCompleted -> {
+                if (sb.isNotEmpty()) sb.append(" • ")
+                val startDone = sb.length
+                sb.append("Ukończono ✓")
+                sb.setSpan(
+                    ForegroundColorSpan(Color.parseColor("#4ADE80")),
+                    startDone,
+                    sb.length,
+                    Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
+                )
+            }
+            effPosMs >= 5_000L -> {
+                if (sb.isNotEmpty()) sb.append(" • ")
+                val remMs = (effDurMs - effPosMs).coerceAtLeast(0L)
+                val startRem = sb.length
+                if (effDurMs > 0L && remMs > 0L) {
+                    sb.append(PodcastHistoryStore.formatRemainingTimePl(remMs))
+                } else {
+                    sb.append("wznów od ${(effPosMs / 60_000L).coerceAtLeast(1L)} min")
+                }
+                sb.setSpan(
+                    ForegroundColorSpan(Color.parseColor(if (classic) "#F8FAFC" else "#E2E8F0")),
+                    startRem,
+                    sb.length,
+                    Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
+                )
+            }
+            ep.durationLabel.isNotBlank() -> {
+                if (sb.isNotEmpty()) sb.append(" • ")
+                sb.append(ep.durationLabel)
+            }
+        }
+
+        if (isDownloaded && offlineEntry != null) {
+            if (sb.isNotEmpty()) sb.append(" • ")
+            val startOff = sb.length
+            sb.append("⬇ ${MajsterOfflineStore.formatSizeMb(offlineEntry.fileSizeBytes)}")
+            sb.setSpan(
+                ForegroundColorSpan(Color.parseColor("#38BDF8")),
+                startOff,
+                sb.length,
+                Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
+            )
+        }
+
+        if (sb.isEmpty()) sb.append("Podcast • Polska")
+        holder.metaTv.text = sb
+
+        // Pasek postępu przesłuchania obok czasu pozostałego (ukrywany dla czystego "Ukończono ✓" lub nieodtwarzanych)
+        if (!isCompleted && progressFraction > 0.005f) {
+            holder.progressBar.visibility = View.VISIBLE
+            holder.progressBar.setProgressFraction(
+                fraction = progressFraction,
+                accentColor = Color.parseColor(if (isCurrentEp) "#FFB74D" else "#F8FAFC")
+            )
+        } else {
+            holder.progressBar.visibility = View.GONE
+        }
+
+        // Przycisk Offline (+ Offline / ⬇ XX% / ✓ Offline)
+        holder.offlineBtn.bindState(
+            downloaded = isDownloaded,
+            downloading = isDownloading,
+            progressPct = dlPct,
+            classic = classic
+        )
+
+        // Przycisk ręcznego oznaczenia jako odsłuchany (✓)
+        if (isCompleted) {
+            holder.markPlayedBtn.text = "✓ Odsłuchane"
+            holder.markPlayedBtn.setTextColor(Color.parseColor("#4ADE80"))
+            holder.markPlayedBtn.background = K2049ClassicPalette.roundedShape(
+                this,
+                fillHex = "#0B261A",
+                strokeHex = "#22C55E",
+                strokeWidthDp = 1f,
+                radiusDp = 12f
+            )
+        } else {
+            holder.markPlayedBtn.text = "✓ Oznacz"
+            holder.markPlayedBtn.setTextColor(Color.parseColor(K2049ClassicPalette.TEXT_SECONDARY))
+            holder.markPlayedBtn.background = K2049ClassicPalette.roundedShape(
+                this,
+                fillHex = if (classic) "#0D1522" else "#0A1523",
+                strokeHex = K2049ClassicPalette.BORDER_SUBTLE,
+                strokeWidthDp = 1f,
+                radiusDp = 12f
+            )
+        }
+    }
+
+    private fun formatShortPubDate(raw: String): String {
+        val trimmed = raw.trim()
+        if (trimmed.isBlank()) return ""
+        val noDayName = trimmed.substringAfter(", ", trimmed)
+        val tokens = noDayName.split(Regex("\\s+")).filter { it.isNotBlank() }
+        return if (tokens.size >= 3 && tokens[0].all { it.isDigit() }) {
+            "${tokens[0]} ${tokens[1]} ${tokens[2]}"
+        } else {
+            trimmed.take(16)
+        }
+    }
+
+    // =========================================================================
+    // ADAPTER Z VIEWHOLDEREM (0 MS ODŚWIEŻANIA + PRZYWRACANIE POZYCJI LISTY)
     // =========================================================================
 
     private fun isEntryCurrentlyActive(entry: GridTileEntry): Boolean {
@@ -2314,6 +2889,29 @@ class MainActivity : Activity() {
             else mainHandler.post { applyUpdate() }
         }
 
+        fun submitRowsAtPosition(newRows: List<UiRow>, scrollIndex: Int, topOffsetPx: Int) {
+            val applyUpdate = {
+                rows.clear()
+                rows.addAll(newRows)
+                notifyDataSetChanged()
+                if (rows.isNotEmpty()) {
+                    val safeIndex = scrollIndex.coerceIn(0, rows.size - 1)
+                    contentListView.setSelectionFromTop(safeIndex, topOffsetPx)
+                    contentListView.post {
+                        if (rows.isNotEmpty()) {
+                            contentListView.setSelectionFromTop(
+                                safeIndex.coerceIn(0, rows.size - 1),
+                                topOffsetPx
+                            )
+                        }
+                    }
+                }
+                contentListView.invalidateViews()
+            }
+            if (Looper.myLooper() == Looper.getMainLooper()) applyUpdate()
+            else mainHandler.post { applyUpdate() }
+        }
+
         override fun getCount(): Int = rows.size
         override fun getItem(position: Int): UiRow = rows.get(position)
         override fun getItemId(position: Int): Long = position.toLong()
@@ -2321,7 +2919,7 @@ class MainActivity : Activity() {
 
         override fun getItemViewType(position: Int): Int = when (rows.get(position)) {
             is UiRow.TwoColumnTiles -> 0
-            is UiRow.EpisodeCard, is UiRow.SavedEpisodeCard -> 1
+            is UiRow.EpisodeCard, is UiRow.SavedEpisodeCard, is UiRow.OfflineEpisodeCard -> 1
             is UiRow.SectionBanner -> 2
             is UiRow.StatusInfo -> 3
         }
@@ -2329,21 +2927,59 @@ class MainActivity : Activity() {
         override fun getView(position: Int, convertView: View?, parent: ViewGroup?): View {
             return when (val item = rows.get(position)) {
                 is UiRow.TwoColumnTiles -> bindTwoColumnRow(item, convertView)
-                is UiRow.EpisodeCard -> bindEpisodeRow(item.podcast, item.episode, savedProgress = null, convertView = convertView)
+                is UiRow.EpisodeCard -> bindEpisodeRow(
+                    podcast = item.podcast,
+                    ep = item.episode,
+                    savedProgress = null,
+                    offlineEntry = null,
+                    showSeriesJumpBtn = false,
+                    convertView = convertView
+                )
                 is UiRow.SavedEpisodeCard -> {
                     val s = item.saved
-                    val pod = OnlineCatalogRepository.findPodcastByName(this@MainActivity, s.podcastName)
-                        ?: OnlineCatalogRepository.buildDynamicPodcastPreset(s.podcastName, "Wznów odcinek", "", s.artworkUrl)
-                    val ep = EpisodeItem(
+                    val offEntry = MajsterOfflineStore.getEntry(this@MainActivity, s.audioUrl)
+                    val pod = OnlineCatalogRepository.resolveOrBuildPodcastPreset(
+                        context = this@MainActivity,
+                        podcastName = s.podcastName,
+                        fallbackArtworkUrl = s.artworkUrl.ifBlank { offEntry?.artworkUrl.orEmpty() },
+                        fallbackRssUrl = offEntry?.rssUrl.orEmpty(),
+                        fallbackItunesId = offEntry?.itunesId.orEmpty()
+                    )
+                    val ep = offEntry?.toEpisodeItem() ?: EpisodeItem(
                         title = s.episodeTitle,
                         audioUrl = s.audioUrl,
                         pubDate = "Ostatnio słuchane",
                         durationLabel = if (s.durationMs > 0L) "${s.durationMs / 60_000L} min" else "",
-                        description = "Zapisana pozycja: od ${(s.positionMs / 60_000L).coerceAtLeast(1L)} minuty.",
+                        description = "",
                         durationMs = s.durationMs,
                         artworkUrl = s.artworkUrl
                     )
-                    bindEpisodeRow(pod, ep, savedProgress = s, convertView = convertView)
+                    bindEpisodeRow(
+                        podcast = pod,
+                        ep = ep,
+                        savedProgress = s,
+                        offlineEntry = offEntry,
+                        showSeriesJumpBtn = true,
+                        convertView = convertView
+                    )
+                }
+                is UiRow.OfflineEpisodeCard -> {
+                    val e = item.entry
+                    val pod = OnlineCatalogRepository.resolveOrBuildPodcastPreset(
+                        context = this@MainActivity,
+                        podcastName = e.podcastName,
+                        fallbackArtworkUrl = e.artworkUrl,
+                        fallbackRssUrl = e.rssUrl,
+                        fallbackItunesId = e.itunesId
+                    )
+                    bindEpisodeRow(
+                        podcast = pod,
+                        ep = e.toEpisodeItem(),
+                        savedProgress = null,
+                        offlineEntry = e,
+                        showSeriesJumpBtn = true,
+                        convertView = convertView
+                    )
                 }
                 is UiRow.SectionBanner -> bindBannerRow(item, convertView)
                 is UiRow.StatusInfo -> bindStatusRow(item, convertView)
@@ -2577,15 +3213,16 @@ class MainActivity : Activity() {
                 }
                 is GridTileEntry.PodcastChannel -> {
                     val p = entry.preset
+                    val offCount = MajsterOfflineStore.getEntriesForPodcast(this@MainActivity, p.name).size
                     refs.titleTv.text = p.name
-                    refs.subTv.text = p.subtitle
+                    refs.subTv.text = if (offCount > 0) "⬇ $offCount offline • ${p.subtitle}" else p.subtitle
                     refs.subTv.setTextColor(
                         Color.parseColor(
                             if (classic) K2049ClassicPalette.ACCENT_CYAN else K2049HudPalette.ACCENT_CYAN_SOFT
                         )
                     )
                     refs.signalBarsView.visibility = View.VISIBLE
-                    refs.badgeTv.text = "● AUDIO"
+                    refs.badgeTv.text = if (offCount > 0) "⬇ OFFLINE" else "● ODCINKI"
                     bindArtworkFast(refs.artIv, p.artworkUrl, "P_${p.name}") {
                         CarArtGenerator.getPodcastLogoBytes(p)
                     }
@@ -2600,6 +3237,8 @@ class MainActivity : Activity() {
             podcast: PodcastPreset,
             ep: EpisodeItem,
             savedProgress: SavedProgress?,
+            offlineEntry: OfflineEpisodeEntry?,
+            showSeriesJumpBtn: Boolean,
             convertView: View?
         ): View {
             val classic = isClassicTheme
@@ -2717,94 +3356,198 @@ class MainActivity : Activity() {
                     orientation = LinearLayout.VERTICAL
                     layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
                 }
+                val epTitleTv = TextView(this@MainActivity).apply {
+                    setTextColor(Color.parseColor(K2049ClassicPalette.TEXT_PRIMARY))
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 15.8f)
+                    typeface = Typeface.DEFAULT_BOLD
+                    maxLines = 2
+                    ellipsize = TextUtils.TruncateAt.END
+                    if (!classic) setPadding(0, 0, dp(8), 0)
+                }
                 val showTv = TextView(this@MainActivity).apply {
                     setTextColor(
                         Color.parseColor(
                             if (classic) K2049ClassicPalette.ACCENT_CYAN else K2049HudPalette.ACCENT_CYAN_SOFT
                         )
                     )
-                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.2f)
                     maxLines = 1
                     ellipsize = TextUtils.TruncateAt.END
-                    if (!classic) setPadding(0, 0, dp(10), 0)
-                }
-                val epTitleTv = TextView(this@MainActivity).apply {
-                    setTextColor(Color.parseColor(K2049ClassicPalette.TEXT_PRIMARY))
-                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
-                    typeface = Typeface.DEFAULT_BOLD
-                    maxLines = 2
-                    ellipsize = TextUtils.TruncateAt.END
                     layoutParams = LinearLayout.LayoutParams(
-                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
                         ViewGroup.LayoutParams.WRAP_CONTENT
                     ).apply {
-                        topMargin = dp(2)
+                        topMargin = dp(3)
                     }
                 }
-                titleCol.addView(showTv)
                 titleCol.addView(epTitleTv)
+                titleCol.addView(showTv)
                 topRow.addView(titleCol)
                 inner.addView(topRow)
 
                 val descTv = TextView(this@MainActivity).apply {
                     setTextColor(Color.parseColor(if (classic) K2049ClassicPalette.TEXT_SECONDARY else "#CBD5E1"))
-                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.2f)
                     maxLines = 3
                     ellipsize = TextUtils.TruncateAt.END
-                    setLineSpacing(dp(2).toFloat(), 1.06f)
+                    setLineSpacing(dp(2).toFloat(), 1.05f)
                     layoutParams = LinearLayout.LayoutParams(
                         ViewGroup.LayoutParams.MATCH_PARENT,
                         ViewGroup.LayoutParams.WRAP_CONTENT
                     ).apply {
-                        topMargin = dp(10)
-                        bottomMargin = dp(10)
+                        topMargin = dp(9)
                     }
                 }
                 inner.addView(descTv)
 
-                val bottomRow = LinearLayout(this@MainActivity).apply {
+                // Wiersz statusu przesłuchania + pasek postępu (wzorowany na Spotify / Kryminatorium)
+                val statusProgressRow = LinearLayout(this@MainActivity).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    layoutParams = LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT
+                    ).apply {
+                        topMargin = dp(9)
+                        bottomMargin = dp(8)
+                    }
+                }
+                val metaTv = TextView(this@MainActivity).apply {
+                    setTextColor(Color.parseColor("#94A3B8"))
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                    maxLines = 1
+                    ellipsize = TextUtils.TruncateAt.END
+                    layoutParams = LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT
+                    )
+                }
+                val progressBar = EpisodeInlineProgressView(this@MainActivity).apply {
+                    visibility = View.GONE
+                    layoutParams = LinearLayout.LayoutParams(dp(84), dp(8)).apply {
+                        leftMargin = dp(9)
+                    }
+                }
+                statusProgressRow.addView(metaTv)
+                statusProgressRow.addView(progressBar)
+                inner.addView(statusProgressRow)
+
+                // Dolny pasek narzędzi odcinka: [+ Offline] [✓ Oznacz] [☰ Odcinki] ------> [▶ Play]
+                val actionsRow = LinearLayout(this@MainActivity).apply {
                     orientation = LinearLayout.HORIZONTAL
                     gravity = Gravity.CENTER_VERTICAL
                 }
-                val metaTv = TextView(this@MainActivity).apply {
-                    setTextColor(Color.parseColor(if (classic) "#CBD5E1" else "#94A3B8"))
-                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-                    layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+
+                val offlineBtn = EpisodeOfflineBadgeView(this@MainActivity).apply {
+                    layoutParams = LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                        dp(30)
+                    ).apply {
+                        rightMargin = dp(6)
+                    }
                 }
+
+                val markPlayedBtn = TextView(this@MainActivity).apply {
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+                    typeface = Typeface.create(if (classic) "sans-serif" else "sans-serif-condensed", Typeface.BOLD)
+                    gravity = Gravity.CENTER
+                    setSingleLine(true)
+                    setPadding(dp(9), dp(5), dp(9), dp(5))
+                    layoutParams = LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT
+                    ).apply {
+                        rightMargin = dp(6)
+                    }
+                }
+
+                val seriesBtn = TextView(this@MainActivity).apply {
+                    text = "☰ Odcinki"
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+                    typeface = Typeface.create(if (classic) "sans-serif" else "sans-serif-condensed", Typeface.BOLD)
+                    setTextColor(Color.parseColor(K2049HudPalette.ACCENT_AMBER_BRIGHT))
+                    gravity = Gravity.CENTER
+                    setSingleLine(true)
+                    setPadding(dp(9), dp(5), dp(9), dp(5))
+                    background = K2049ClassicPalette.roundedShape(
+                        this@MainActivity,
+                        fillHex = "#241709",
+                        strokeHex = K2049ClassicPalette.ACCENT_AMBER,
+                        strokeWidthDp = 1f,
+                        radiusDp = 12f
+                    )
+                    layoutParams = LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT
+                    )
+                }
+
+                val spacer = View(this@MainActivity).apply {
+                    layoutParams = LinearLayout.LayoutParams(0, 1, 1f)
+                }
+
                 val playBtn = K2049EpisodePlayButtonView(this@MainActivity, classicStyle = classic).apply {
                     layoutParams = LinearLayout.LayoutParams(dp(44), dp(44))
                 }
-                bottomRow.addView(metaTv)
-                bottomRow.addView(playBtn)
-                inner.addView(bottomRow)
+
+                actionsRow.addView(offlineBtn)
+                actionsRow.addView(markPlayedBtn)
+                actionsRow.addView(seriesBtn)
+                actionsRow.addView(spacer)
+                actionsRow.addView(playBtn)
+                inner.addView(actionsRow)
 
                 outer.addView(inner)
                 card = outer
-                holder = EpisodeRowHolder(inner, artIv, showTv, epTitleTv, descTv, metaTv, playBtn, innerIdleBg, innerActiveBg)
-                card.tag = holder
+                holder = EpisodeRowHolder(
+                    innerCard = inner,
+                    artIv = artIv,
+                    showTv = showTv,
+                    epTitleTv = epTitleTv,
+                    descTv = descTv,
+                    metaTv = metaTv,
+                    progressBar = progressBar,
+                    offlineBtn = offlineBtn,
+                    markPlayedBtn = markPlayedBtn,
+                    seriesBtn = seriesBtn,
+                    playBtn = playBtn,
+                    idleBg = innerIdleBg,
+                    activeBg = innerActiveBg
+                )
+                outer.tag = holder
             }
 
-            val isCurrentEp = RadioCommander.isPodcastMode &&
-                RadioCommander.currentEpisode?.audioUrl == ep.audioUrl
-            holder.innerCard.background = if (isCurrentEp) holder.activeBg else holder.idleBg
-            holder.playBtn.setPlayingEpisodeState(isCurrentEp && RadioCommander.isPlaying, isCurrentEp)
+            holder.boundPodcast = podcast
+            holder.boundEpisode = ep
+            holder.boundSavedOverride = savedProgress
 
-            holder.showTv.text = podcast.name
+            holder.showTv.text = if (showSeriesJumpBtn) "${podcast.name} ›" else podcast.name
             holder.epTitleTv.text = ep.title
-            holder.descTv.text = ep.description.ifBlank { "Odcinek kanału ${podcast.name}." }
-            holder.descTv.visibility = View.VISIBLE
+            if (ep.description.isNotBlank()) {
+                holder.descTv.text = ep.description
+                holder.descTv.visibility = View.VISIBLE
+            } else {
+                holder.descTv.visibility = View.GONE
+            }
 
-            val saved = savedProgress ?: PodcastHistoryStore.getForUrl(this@MainActivity, ep.audioUrl)
-            holder.metaTv.text = buildString {
-                if (saved != null && saved.positionMs > 10_000L) {
-                    append("↺ od ${saved.positionMs / 60_000L} min • ")
+            holder.seriesBtn.visibility = if (showSeriesJumpBtn) View.VISIBLE else View.GONE
+            holder.seriesBtn.setOnClickListener {
+                navigateToPodcastEpisodeList(podcast)
+            }
+            holder.showTv.setOnClickListener {
+                if (openedPodcastChannel?.name?.equals(podcast.name, ignoreCase = true) != true) {
+                    navigateToPodcastEpisodeList(podcast)
                 }
-                if (ep.pubDate.isNotBlank()) append(ep.pubDate.take(16))
-                if (ep.durationLabel.isNotBlank()) {
-                    if (isNotEmpty()) append(" • ")
-                    append(ep.durationLabel)
-                }
-            }.ifBlank { "Podcast • Polska" }
+            }
+
+            holder.offlineBtn.setOnClickListener {
+                handleEpisodeOfflineActionClick(podcast, ep)
+            }
+            holder.markPlayedBtn.setOnClickListener {
+                toggleEpisodeCompletedManual(podcast, ep)
+            }
+
+            updateEpisodeHolderDynamicState(holder, podcast, ep, savedProgress)
 
             val artUrl = ep.artworkUrl.ifBlank { podcast.artworkUrl }
             bindArtworkFast(holder.artIv, artUrl, "EP_${podcast.name}") {
@@ -2812,16 +3555,21 @@ class MainActivity : Activity() {
             }
 
             val playClick = View.OnClickListener {
-                if (isCurrentEp) {
-                    RadioCommander.togglePlayPause(this@MainActivity)
-                } else if (savedProgress != null) {
-                    RadioCommander.resumeSavedPodcast(savedProgress, speakConfirm = false)
-                } else {
-                    RadioCommander.playPodcastEpisode(podcast, ep, autoResume = true, speakConfirm = false)
+                val isCurrentEpNow = RadioCommander.isPodcastMode &&
+                    RadioCommander.currentEpisode?.audioUrl == ep.audioUrl
+                when {
+                    isCurrentEpNow -> RadioCommander.togglePlayPause(this@MainActivity)
+                    offlineEntry != null -> RadioCommander.playOfflineEntry(offlineEntry, speakConfirm = false)
+                    savedProgress != null -> RadioCommander.resumeSavedPodcast(savedProgress, speakConfirm = false)
+                    else -> RadioCommander.playPodcastEpisode(podcast, ep, autoResume = true, speakConfirm = false)
                 }
             }
             holder.playBtn.setOnClickListener(playClick)
             holder.innerCard.setOnClickListener(playClick)
+            holder.innerCard.setOnLongClickListener {
+                toggleEpisodeCompletedManual(podcast, ep)
+                true
+            }
 
             return card
         }
@@ -2860,7 +3608,7 @@ class MainActivity : Activity() {
 
             if (banner.showBackToCategories) {
                 val backBtn = TextView(this@MainActivity).apply {
-                    text = "← Kategorie"
+                    text = "← Wróć"
                     setTextColor(
                         Color.parseColor(
                             if (classic) "#0B0F17" else K2049HudPalette.ACCENT_AMBER_BRIGHT
@@ -2894,9 +3642,7 @@ class MainActivity : Activity() {
                         rightMargin = dp(10)
                     }
                     setOnClickListener {
-                        openedPodcastChannel = null
-                        syncSystemBackCallbackState()
-                        loadCurrentTabContent(resetScroll = true)
+                        closeOpenedPodcastChannelAndRestoreList()
                     }
                 }
                 box.addView(backBtn)
@@ -2997,9 +3743,16 @@ class MainActivity : Activity() {
         val epTitleTv: TextView,
         val descTv: TextView,
         val metaTv: TextView,
+        val progressBar: EpisodeInlineProgressView,
+        val offlineBtn: EpisodeOfflineBadgeView,
+        val markPlayedBtn: TextView,
+        val seriesBtn: TextView,
         val playBtn: K2049EpisodePlayButtonView,
         val idleBg: Drawable,
-        val activeBg: Drawable
+        val activeBg: Drawable,
+        var boundPodcast: PodcastPreset? = null,
+        var boundEpisode: EpisodeItem? = null,
+        var boundSavedOverride: SavedProgress? = null
     )
 
     // =========================================================================
@@ -3030,7 +3783,7 @@ class MainActivity : Activity() {
             imageView.setImageDrawable(ColorDrawable(Color.parseColor("#1E293B")))
         }
 
-        if (cleanUrl.startsWith("http")) {
+        if (cleanUrl.startsWith("http") && RadioCommander.hasActiveInternet(this)) {
             uiScope.launch(Dispatchers.IO) {
                 OnlineArtworkCache.fetchAndCacheBytes(applicationContext, cleanUrl, 300)
                 val loaded = OnlineArtworkCache.getInstantBitmap(applicationContext, cleanUrl)
@@ -3098,7 +3851,7 @@ class MainActivity : Activity() {
     }
 
     // =========================================================================
-    // SYNCHRONIZACJA ODTWARZACZA, EPG, JAKOŚCI STRUMIENIA I ASYSTENTKI JOI
+    // SYNCHRONIZACJA ODTWARZACZA, EPG, OFFLINE, AUTO-PLAY I ASYSTENTKI JOI
     // =========================================================================
 
     private fun wireCoreAndJoiCallbacks() {
@@ -3107,6 +3860,7 @@ class MainActivity : Activity() {
         }
         RadioCommander.onProgressTick = { _, _ ->
             updateTimelineOnly()
+            refreshVisibleEpisodeCardsLive()
         }
         OnlineArtworkCache.onArtworkCached = { readyUrl ->
             refreshVisibleArtworkForUrl(readyUrl)
@@ -3140,6 +3894,34 @@ class MainActivity : Activity() {
         } else {
             @Suppress("UnspecifiedRegisterReceiverFlag")
             registerReceiver(uiBroadcastReceiver, filter)
+        }
+    }
+
+    private fun syncFullPodcastQuickActions() {
+        if (!RadioCommander.isPodcastMode) {
+            fullPodcastQuickBar.visibility = View.GONE
+            return
+        }
+        fullPodcastQuickBar.visibility = View.VISIBLE
+        val ep = RadioCommander.currentEpisode
+        val url = ep?.audioUrl.orEmpty()
+        val downloaded = url.isNotBlank() && MajsterOfflineStore.isDownloaded(this, url)
+        val downloading = url.isNotBlank() && MajsterOfflineStore.isDownloading(url)
+        val pct = MajsterOfflineStore.getDownloadProgress(url) ?: 0
+
+        when {
+            downloading -> {
+                fullOfflineToggleBtn.text = "⬇ POBIERANIE $pct%"
+                fullOfflineToggleBtn.setTextColor(Color.parseColor("#FFB74D"))
+            }
+            downloaded -> {
+                fullOfflineToggleBtn.text = "✓ W PAMIĘCI OFFLINE"
+                fullOfflineToggleBtn.setTextColor(Color.parseColor("#4ADE80"))
+            }
+            else -> {
+                fullOfflineToggleBtn.text = "⬇ POBIERZ OFFLINE"
+                fullOfflineToggleBtn.setTextColor(Color.parseColor(K2049ClassicPalette.ACCENT_CYAN))
+            }
         }
     }
 
@@ -3212,10 +3994,12 @@ class MainActivity : Activity() {
         fullStarBtn.text = if (isFav) "★" else "☆"
 
         val podcastMode = RadioCommander.isPodcastMode
+        miniEpisodesBtn.visibility = if (podcastMode) View.VISIBLE else View.GONE
         fullBackdropDrawable?.setPodcastMode(podcastMode)
         fullArtReticleDrawable?.setPodcastMode(podcastMode)
         fullPrevBtn.setPodcastMode(podcastMode)
         fullNextBtn.setPodcastMode(podcastMode)
+        syncFullPodcastQuickActions()
 
         val artUrl = RadioCommander.currentArtworkUrl
 
@@ -3224,18 +4008,27 @@ class MainActivity : Activity() {
             val ep = RadioCommander.currentEpisode
             val podName = pod?.name ?: RadioCommander.currentStationTitle
             val epTitle = ep?.title ?: RadioCommander.statusDetail
+            val isOfflineNow = RadioCommander.isCurrentEpisodeOffline()
+            val autoNextOn = K2049ThemePrefs.isAutoPlayNextEpisodeEnabled(this)
 
             miniTitleTv.text = epTitle
-            val remMin = ((RadioCommander.getDurationMs() - RadioCommander.getPositionMs()).coerceAtLeast(0L) / 60_000L)
-            miniSubTv.text = if (remMin > 0L) "$podName • pozostało $remMin min" else podName
+            val remMs = (RadioCommander.getDurationMs() - RadioCommander.getPositionMs()).coerceAtLeast(0L)
+            miniSubTv.text = buildString {
+                if (isOfflineNow) append("⬇ ")
+                append(podName)
+                if (remMs >= 60_000L) append(" • ${PodcastHistoryStore.formatRemainingTimePl(remMs)}")
+            }
 
-            fullHeaderTypeTv.text = "ODTWARZANIE Z PODCASTU"
-            fullHeaderStationTv.text = podName
+            fullHeaderTypeTv.text = if (isOfflineNow) "ODTWARZANIE OFFLINE • KLIKNIJ PO ODCINKI" else "PODCAST • KLIKNIJ PO SPIS ODCINKÓW"
+            fullHeaderStationTv.text = "$podName ›"
             fullTitleTv.text = epTitle
-            fullSubtitleTv.text = podName
+            fullSubtitleTv.text = "$podName ›"
 
             fullSeekBar.isEnabled = true
-            fullModeBadgeTv.text = "Odcinek podcastu"
+            fullModeBadgeTv.text = buildString {
+                append(if (isOfflineNow) "⬇ OFFLINE" else "ODCINEK")
+                if (autoNextOn) append(" • AUTO-KOLEJNY")
+            }
 
             val spd = String.format(Locale.US, "%.2fx", RadioCommander.playbackSpeed)
                 .replace(".00x", ".0×")
@@ -3331,8 +4124,13 @@ class MainActivity : Activity() {
             }
 
             val podName = RadioCommander.currentPodcastPreset?.name ?: RadioCommander.currentStationTitle
-            val remMin = ((dur - pos).coerceAtLeast(0L) / 60_000L)
-            miniSubTv.text = if (dur > 0L && remMin > 0L) "$podName • pozostało $remMin min" else podName
+            val remMs = (dur - pos).coerceAtLeast(0L)
+            val offPrefix = if (RadioCommander.isCurrentEpisodeOffline()) "⬇ " else ""
+            miniSubTv.text = if (dur > 0L && remMs >= 60_000L) {
+                "$offPrefix$podName • ${PodcastHistoryStore.formatRemainingTimePl(remMs)}"
+            } else {
+                "$offPrefix$podName"
+            }
         } else {
             val posSec = (RadioCommander.getPositionMs() / 1000L).coerceAtLeast(0L)
             fullElapsedTv.text = String.format(Locale.US, "%d:%02d", posSec / 60L, posSec % 60L)
@@ -3487,6 +4285,7 @@ class MainActivity : Activity() {
             settingsModalView.visibility = View.VISIBLE
         } else {
             settingsModalView.visibility = View.GONE
+            syncAllPlayerAndHudViews()
         }
         syncSystemBackCallbackState()
     }
@@ -3570,6 +4369,116 @@ class MainActivity : Activity() {
         runCatching {
             val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
             imm?.hideSoftInputFromWindow(view.windowToken, 0)
+        }
+    }
+
+    // =========================================================================
+    // KOMPONENTY WIZUALNE KART ODCINKÓW (PASEK POSTĘPU + PRZYCISK OFFLINE)
+    // =========================================================================
+
+    private class EpisodeInlineProgressView(context: Context) : View(context) {
+        private val density = resources.displayMetrics.density
+        private val trackRect = RectF()
+        private val fillRect = RectF()
+        private var fraction: Float = 0f
+
+        private val trackPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.FILL
+            color = Color.parseColor("#334155")
+        }
+        private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.FILL
+            color = Color.parseColor("#F8FAFC")
+        }
+
+        fun setProgressFraction(fraction: Float, accentColor: Int) {
+            val clamped = fraction.coerceIn(0f, 1f)
+            if (abs(this.fraction - clamped) > 0.004f || fillPaint.color != accentColor) {
+                this.fraction = clamped
+                fillPaint.color = accentColor
+                postInvalidateOnAnimation()
+            }
+        }
+
+        override fun onDraw(canvas: Canvas) {
+            super.onDraw(canvas)
+            val w = width.toFloat()
+            val h = height.toFloat()
+            if (w <= 4f || h <= 2f) return
+
+            val barH = (3.4f * density).coerceAtMost(h)
+            val top = (h - barH) * 0.5f
+            val r = barH * 0.5f
+            trackRect.set(0f, top, w, top + barH)
+            canvas.drawRoundRect(trackRect, r, r, trackPaint)
+
+            if (fraction > 0.005f) {
+                val fillW = (w * fraction).coerceIn(barH, w)
+                fillRect.set(0f, top, fillW, top + barH)
+                canvas.drawRoundRect(fillRect, r, r, fillPaint)
+            }
+        }
+    }
+
+    private class EpisodeOfflineBadgeView(context: Context) : LinearLayout(context) {
+        private val labelTv: TextView
+        private var lastSignature: String = ""
+
+        init {
+            orientation = HORIZONTAL
+            gravity = Gravity.CENTER
+            val padH = K2049ClassicPalette.dp(context, 10)
+            val padV = K2049ClassicPalette.dp(context, 5)
+            setPadding(padH, padV, padH, padV)
+
+            labelTv = TextView(context).apply {
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+                typeface = Typeface.create("sans-serif-condensed", Typeface.BOLD)
+                setSingleLine(true)
+            }
+            addView(labelTv)
+        }
+
+        fun bindState(downloaded: Boolean, downloading: Boolean, progressPct: Int, classic: Boolean) {
+            val sig = "$downloaded|$downloading|$progressPct|$classic"
+            if (sig == lastSignature) return
+            lastSignature = sig
+
+            when {
+                downloading -> {
+                    labelTv.text = "⬇ ${progressPct.coerceIn(0, 99)}%"
+                    labelTv.setTextColor(Color.parseColor("#FFB74D"))
+                    background = K2049ClassicPalette.roundedShape(
+                        context,
+                        fillHex = "#261808",
+                        strokeHex = "#FFA726",
+                        strokeWidthDp = 1f,
+                        radiusDp = 12f
+                    )
+                }
+                downloaded -> {
+                    labelTv.text = "✓ Offline"
+                    labelTv.setTextColor(Color.parseColor("#38BDF8"))
+                    background = K2049ClassicPalette.roundedShape(
+                        context,
+                        fillHex = "#0B2436",
+                        strokeHex = "#00DCEB",
+                        strokeWidthDp = 1f,
+                        radiusDp = 12f
+                    )
+                }
+                else -> {
+                    labelTv.text = "+ Offline"
+                    labelTv.setTextColor(Color.parseColor("#CBD5E1"))
+                    background = K2049ClassicPalette.roundedShape(
+                        context,
+                        fillHex = if (classic) "#0D1522" else "#0A1523",
+                        strokeHex = K2049ClassicPalette.BORDER_SUBTLE,
+                        strokeWidthDp = 1f,
+                        radiusDp = 12f
+                    )
+                }
+            }
         }
     }
 
