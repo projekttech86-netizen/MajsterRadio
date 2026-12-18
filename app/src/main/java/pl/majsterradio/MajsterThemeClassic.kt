@@ -1,6 +1,8 @@
 package pl.majsterradio
 
+import android.Manifest
 import android.content.Context
+import android.content.pm.PackageManager
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.ColorFilter
@@ -13,6 +15,11 @@ import android.graphics.Shader
 import android.graphics.Typeface
 import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
+import android.media.AudioDeviceInfo
+import android.media.AudioManager
+import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
@@ -21,6 +28,7 @@ import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
+import java.util.Locale
 import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.min
@@ -29,7 +37,10 @@ import kotlin.math.sin
 object K2049ThemePrefs {
     private const val PREFS_NAME = "k2049_ui_prefs_v1"
     private const val KEY_UI_THEME = "selected_ui_theme"
-    private const val KEY_AUTO_PLAY_NEXT_EPISODE = "auto_play_next_podcast_ep"
+    private const val KEY_AUTO_PLAY_NEXT_EP = "auto_play_next_podcast_ep"
+    private const val KEY_DBL_CLICK_HEADSET_ONLY = "vol_dbl_click_headset_only"
+    private const val KEY_VOICE_ID_ONLY = "joi_voice_id_only_enabled"
+    private const val KEY_JOI_LEARNING_MODE = "joi_learning_mode_enabled"
 
     fun getTheme(context: Context): K2049UiTheme {
         val raw = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -46,14 +57,163 @@ object K2049ThemePrefs {
 
     fun isAutoPlayNextEpisodeEnabled(context: Context): Boolean =
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            .getBoolean(KEY_AUTO_PLAY_NEXT_EPISODE, true)
+            .getBoolean(KEY_AUTO_PLAY_NEXT_EP, true)
 
     fun setAutoPlayNextEpisodeEnabled(context: Context, enabled: Boolean) {
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .edit()
-            .putBoolean(KEY_AUTO_PLAY_NEXT_EPISODE, enabled)
+            .putBoolean(KEY_AUTO_PLAY_NEXT_EP, enabled)
             .apply()
     }
+
+    fun isDoubleClickHeadsetOnly(context: Context): Boolean =
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getBoolean(KEY_DBL_CLICK_HEADSET_ONLY, true)
+
+    fun setDoubleClickHeadsetOnly(context: Context, enabled: Boolean) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(KEY_DBL_CLICK_HEADSET_ONLY, enabled)
+            .apply()
+    }
+
+    fun isVoiceIdOnlyEnabled(context: Context): Boolean =
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getBoolean(KEY_VOICE_ID_ONLY, true)
+
+    fun setVoiceIdOnlyEnabled(context: Context, enabled: Boolean) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(KEY_VOICE_ID_ONLY, enabled)
+            .apply()
+    }
+
+    fun isJoiLearningModeEnabled(context: Context): Boolean =
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getBoolean(KEY_JOI_LEARNING_MODE, false)
+
+    fun setJoiLearningModeEnabled(context: Context, enabled: Boolean) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(KEY_JOI_LEARNING_MODE, enabled)
+            .apply()
+    }
+}
+
+data class K2049AudioRouteSnapshot(
+    val hasHeadsetWithMic: Boolean,
+    val isBluetoothSpeakerOnly: Boolean,
+    val deviceLabel: String
+)
+
+/**
+ * Mostek łączący okno ustawień (MajsterThemeClassic) z modułem głosu i nauki Joi,
+ * z wbudowaną detekcją sprzętową słuchawek vs głośnika Bluetooth na Androidzie 16.
+ */
+object K2049JoiSettingsBridge {
+    const val REQUIRED_VOICE_SAMPLES = 3
+
+    var audioRouteInspector: ((Context) -> K2049AudioRouteSnapshot)? = null
+    var voiceSamplesCountProvider: ((Context) -> Int)? = null
+    var recordVoiceSampleHandler: ((Context, Int, (Boolean, String) -> Unit) -> Unit)? = null
+    var clearVoiceProfileHandler: ((Context) -> Unit)? = null
+
+    var learnedRulesCountProvider: ((Context) -> Int)? = null
+    var clearLearnedRulesHandler: ((Context) -> Unit)? = null
+
+    var onVoiceIdFilterToggled: ((Context, Boolean) -> Unit)? = null
+    var onLearningModeToggled: ((Context, Boolean) -> Unit)? = null
+
+    private val speakerNameHints = listOf(
+        "speaker", "glosnik", "głośnik", "soundbar", "boombox",
+        "flip ", "charge ", "xtreme", "partybox", "megaboom", "wonderboom", "soundlink"
+    )
+
+    fun inspectAudioRoute(context: Context): K2049AudioRouteSnapshot {
+        audioRouteInspector?.let { custom ->
+            runCatching { return custom(context) }
+        }
+        return try {
+            val am = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+                ?: return K2049AudioRouteSnapshot(false, false, "Głośnik telefonu")
+
+            val outputs = am.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
+            val inputs = am.getDevices(AudioManager.GET_DEVICES_INPUTS)
+
+            val wiredHeadsetOut = outputs.firstOrNull {
+                it.type == AudioDeviceInfo.TYPE_WIRED_HEADSET ||
+                    it.type == AudioDeviceInfo.TYPE_USB_HEADSET
+            }
+            if (wiredHeadsetOut != null) {
+                val name = wiredHeadsetOut.productName?.toString()?.trim().orEmpty().ifBlank { "Słuchawki przewodowe" }
+                return K2049AudioRouteSnapshot(
+                    hasHeadsetWithMic = true,
+                    isBluetoothSpeakerOnly = false,
+                    deviceLabel = name
+                )
+            }
+
+            val btOut = outputs.firstOrNull { dev ->
+                dev.type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP ||
+                    dev.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
+                    (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+                        (dev.type == AudioDeviceInfo.TYPE_BLE_HEADSET || dev.type == AudioDeviceInfo.TYPE_BLE_SPEAKER))
+            }
+
+            if (btOut != null) {
+                val rawName = btOut.productName?.toString()?.trim().orEmpty().ifBlank { "Urządzenie Bluetooth" }
+                val lowName = rawName.lowercase(Locale.ROOT)
+                val looksLikeSpeakerByName = speakerNameHints.any { lowName.contains(it) }
+                val isExplicitBleSpeaker = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+                    btOut.type == AudioDeviceInfo.TYPE_BLE_SPEAKER
+
+                val hasBtMicInput = inputs.any { inDev ->
+                    inDev.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
+                        (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && inDev.type == AudioDeviceInfo.TYPE_BLE_HEADSET)
+                }
+
+                return if (hasBtMicInput && !isExplicitBleSpeaker && !looksLikeSpeakerByName) {
+                    K2049AudioRouteSnapshot(
+                        hasHeadsetWithMic = true,
+                        isBluetoothSpeakerOnly = false,
+                        deviceLabel = rawName
+                    )
+                } else {
+                    K2049AudioRouteSnapshot(
+                        hasHeadsetWithMic = false,
+                        isBluetoothSpeakerOnly = true,
+                        deviceLabel = rawName
+                    )
+                }
+            }
+
+            val wiredNoMic = outputs.firstOrNull { it.type == AudioDeviceInfo.TYPE_WIRED_HEADPHONES }
+            if (wiredNoMic != null) {
+                return K2049AudioRouteSnapshot(
+                    hasHeadsetWithMic = true,
+                    isBluetoothSpeakerOnly = false,
+                    deviceLabel = "Słuchawki (mikrofon telefonu)"
+                )
+            }
+
+            K2049AudioRouteSnapshot(
+                hasHeadsetWithMic = false,
+                isBluetoothSpeakerOnly = false,
+                deviceLabel = "Głośnik wbudowany telefonu"
+            )
+        } catch (_: Throwable) {
+            K2049AudioRouteSnapshot(false, false, "Głośnik telefonu")
+        }
+    }
+
+    fun getEnrolledSamplesCount(context: Context): Int =
+        runCatching { voiceSamplesCountProvider?.invoke(context) ?: 0 }.getOrDefault(0).coerceIn(0, REQUIRED_VOICE_SAMPLES)
+
+    fun isVoiceProfileReady(context: Context): Boolean =
+        getEnrolledSamplesCount(context) >= REQUIRED_VOICE_SAMPLES
+
+    fun getLearnedRulesCount(context: Context): Int =
+        runCatching { learnedRulesCountProvider?.invoke(context) ?: 0 }.getOrDefault(0).coerceAtLeast(0)
 }
 
 object K2049ClassicPalette {
@@ -64,7 +224,6 @@ object K2049ClassicPalette {
     const val ACCENT_AMBER = "#FF9800"
     const val ACCENT_AMBER_BRIGHT = "#FFA726"
     const val ACCENT_CYAN = "#00DCEB"
-    const val ACCENT_GREEN = "#34D399"
     const val TEXT_PRIMARY = "#F8FAFC"
     const val TEXT_SECONDARY = "#94A3B8"
 
@@ -190,7 +349,7 @@ class K2049GearButtonView(
             val x2 = cx + (rOut * cos(a2)).toFloat()
             val y2 = cy + (rOut * sin(a2)).toFloat()
             val x3 = cx + (rOut * cos(a3)).toFloat()
-            val y3 = cy + (rOut * sin(a3)).toFloat()
+            val y3 = cy + (rOut * cos(a3)).toFloat()
             val x4 = cx + (rIn * cos(a4)).toFloat()
             val y4 = cy + (rIn * sin(a4)).toFloat()
 
@@ -230,16 +389,25 @@ class K2049SettingsModalView(
     private val onClose: () -> Unit
 ) : FrameLayout(context) {
 
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val outerScroll: ScrollView
     private val cardHost: LinearLayout
+
     private var confirmClearOfflineArmed: Boolean = false
+    private var confirmClearVoiceArmed: Boolean = false
+    private var confirmClearLearnedArmed: Boolean = false
+    private var voiceRecordingInProgress: Boolean = false
+    private var voiceCalibrationStatusMsg: String = ""
 
     init {
         setBackgroundColor(Color.parseColor("#CC03060C"))
         isClickable = true
         isFocusable = true
-        setOnClickListener { onClose() }
+        setOnClickListener {
+            if (!voiceRecordingInProgress) onClose()
+        }
 
-        val outerScroll = ScrollView(context).apply {
+        outerScroll = ScrollView(context).apply {
             isVerticalScrollBarEnabled = false
             overScrollMode = View.OVER_SCROLL_NEVER
             layoutParams = LayoutParams(
@@ -247,8 +415,8 @@ class K2049SettingsModalView(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 Gravity.CENTER
             ).apply {
-                val mh = K2049ClassicPalette.dp(context, 20)
-                val mv = K2049ClassicPalette.dp(context, 24)
+                val mh = K2049ClassicPalette.dp(context, 18)
+                val mv = K2049ClassicPalette.dp(context, 22)
                 leftMargin = mh
                 rightMargin = mh
                 topMargin = mv
@@ -270,6 +438,7 @@ class K2049SettingsModalView(
     }
 
     fun rebuildModalContent(activeTheme: K2049UiTheme) {
+        val prevScrollY = outerScroll.scrollY
         currentTheme = activeTheme
         val classic = (activeTheme == K2049UiTheme.CLASSIC)
         cardHost.removeAllViews()
@@ -299,6 +468,7 @@ class K2049SettingsModalView(
             )
         }
 
+        // 1. Nagłówek okna ustawień
         val headerRow = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -348,26 +518,15 @@ class K2049SettingsModalView(
                 K2049ClassicPalette.dp(context, 6),
                 K2049ClassicPalette.dp(context, 4)
             )
-            setOnClickListener { onClose() }
+            setOnClickListener {
+                if (!voiceRecordingInProgress) onClose()
+            }
         }
         headerRow.addView(closeBtn)
         cardHost.addView(headerRow)
 
-        val sectionTv = TextView(context).apply {
-            text = "MOTYW INTERFEJSU"
-            setTextColor(Color.parseColor(if (classic) K2049ClassicPalette.ACCENT_CYAN else K2049HudPalette.ACCENT_CYAN_SOFT))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
-            typeface = Typeface.DEFAULT_BOLD
-            letterSpacing = 0.07f
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply {
-                bottomMargin = K2049ClassicPalette.dp(context, 10)
-            }
-        }
-        cardHost.addView(sectionTv)
-
+        // 2. Sekcja: Motyw interfejsu
+        cardHost.addView(buildSectionLabel("MOTYW INTERFEJSU", classic, topMarginDp = 0))
         cardHost.addView(
             buildThemeOptionRow(
                 title = "CRT HUD",
@@ -375,10 +534,10 @@ class K2049SettingsModalView(
                 selected = (activeTheme == K2049UiTheme.CRT_HUD),
                 classicModal = classic
             ) {
+                confirmClearOfflineArmed = false
                 onSelectTheme(K2049UiTheme.CRT_HUD)
             }
         )
-
         cardHost.addView(
             buildThemeOptionRow(
                 title = "Klasyczny",
@@ -386,144 +545,143 @@ class K2049SettingsModalView(
                 selected = (activeTheme == K2049UiTheme.CLASSIC),
                 classicModal = classic
             ) {
+                confirmClearOfflineArmed = false
                 onSelectTheme(K2049UiTheme.CLASSIC)
             }
         )
 
-        val podcastSectionTv = TextView(context).apply {
-            text = "ODTWARZANIE PODCASTÓW I PAMIĘĆ OFFLINE"
-            setTextColor(Color.parseColor(if (classic) K2049ClassicPalette.ACCENT_CYAN else K2049HudPalette.ACCENT_CYAN_SOFT))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
-            typeface = Typeface.DEFAULT_BOLD
-            letterSpacing = 0.07f
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply {
-                topMargin = K2049ClassicPalette.dp(context, 8)
-                bottomMargin = K2049ClassicPalette.dp(context, 10)
-            }
-        }
-        cardHost.addView(podcastSectionTv)
+        // 3. Sekcja: Słuchawki vs Głośnik Bluetooth + Dwuklik głośności
+        cardHost.addView(buildSectionLabel("WYBUDZANIE JOI • SŁUCHAWKI I KLAWISZE VOL", classic, topMarginDp = 8))
+        cardHost.addView(buildHeadsetAndVolumeDoubleClickPanel(classic))
 
-        cardHost.addView(buildPodcastPlaybackPanel(classicModal = classic))
+        // 4. Sekcja: Konfiguracja Twojego głosu (VoiceID)
+        cardHost.addView(buildSectionLabel("PROFIL TWOJEGO GŁOSU (JOI VOICE ID)", classic, topMarginDp = 12))
+        cardHost.addView(buildVoiceIdEnrollmentPanel(classic))
 
-        val guardSectionTv = TextView(context).apply {
-            text = "CZUŁOŚĆ NASŁUCHU W TLE (JOI)"
-            setTextColor(Color.parseColor(if (classic) K2049ClassicPalette.ACCENT_CYAN else K2049HudPalette.ACCENT_CYAN_SOFT))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
-            typeface = Typeface.DEFAULT_BOLD
-            letterSpacing = 0.07f
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply {
-                topMargin = K2049ClassicPalette.dp(context, 14)
-                bottomMargin = K2049ClassicPalette.dp(context, 10)
-            }
-        }
-        cardHost.addView(guardSectionTv)
+        // 5. Sekcja: Tryb Nauki Joi (uczenie głosu + korekta komend)
+        cardHost.addView(buildSectionLabel("TRYB NAUKI JOI (KOMENDY I GŁOS)", classic, topMarginDp = 12))
+        cardHost.addView(buildJoiLearningModePanel(classic))
 
+        // 6. Sekcja: Czułość nasłuchu w tle (1–5)
+        cardHost.addView(buildSectionLabel("CZUŁOŚĆ NASŁUCHU W TLE (JOI)", classic, topMarginDp = 12))
         cardHost.addView(buildGuardSensitivityPanel(classicModal = classic))
+
+        // 7. Sekcja: Odtwarzanie podcastów + pamięć Offline
+        cardHost.addView(buildSectionLabel("ODTWARZANIE PODCASTÓW I PAMIĘĆ OFFLINE", classic, topMarginDp = 12))
+        cardHost.addView(buildPodcastAndOfflinePanel(classic))
+
+        outerScroll.post { outerScroll.scrollTo(0, prevScrollY) }
     }
 
-    private fun buildPodcastPlaybackPanel(classicModal: Boolean): View {
-        val autoPlayEnabled = K2049ThemePrefs.isAutoPlayNextEpisodeEnabled(context)
-        val offlineEntries = MajsterOfflineStore.getAllEntries(context)
-        val offlineCount = offlineEntries.size
-        val offlineSizeStr = MajsterOfflineStore.formatSizeMb(MajsterOfflineStore.getTotalStorageBytes(context))
+    private fun buildSectionLabel(textStr: String, classic: Boolean, topMarginDp: Int): TextView =
+        TextView(context).apply {
+            text = textStr
+            setTextColor(Color.parseColor(if (classic) K2049ClassicPalette.ACCENT_CYAN else K2049HudPalette.ACCENT_CYAN_SOFT))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            typeface = Typeface.DEFAULT_BOLD
+            letterSpacing = 0.07f
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply {
+                if (topMarginDp > 0) topMargin = K2049ClassicPalette.dp(context, topMarginDp)
+                bottomMargin = K2049ClassicPalette.dp(context, 9)
+            }
+        }
 
-        val wrapper = LinearLayout(context).apply {
+    private fun buildPanelBox(classicModal: Boolean, highlightedAmber: Boolean = false): LinearLayout =
+        LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
+            val p = K2049ClassicPalette.dp(context, 13)
+            setPadding(p, p, p, p)
+            background = if (classicModal) {
+                K2049ClassicPalette.roundedShape(
+                    context,
+                    fillHex = if (highlightedAmber) "#1A1710" else K2049ClassicPalette.BG_CARD,
+                    strokeHex = if (highlightedAmber) K2049ClassicPalette.ACCENT_AMBER else K2049ClassicPalette.BORDER_SUBTLE,
+                    strokeWidthDp = if (highlightedAmber) 1.3f else 1f,
+                    radiusDp = 14f
+                )
+            } else {
+                K2049HudPalette.frame(
+                    context,
+                    fillTopHex = if (highlightedAmber) "#221608" else "#0B1624",
+                    fillBottomHex = if (highlightedAmber) "#110C06" else "#08101B",
+                    strokeHex = if (highlightedAmber) "#FFA726" else "#1E5273",
+                    glowHex = if (highlightedAmber) K2049HudPalette.ACCENT_AMBER else K2049HudPalette.ACCENT_CYAN,
+                    bracketHex = if (highlightedAmber) "#FFD54F" else "#38BDF8",
+                    cutDp = 9f,
+                    insetDp = 2.5f,
+                    glowStrength = if (highlightedAmber) 0.65f else 0.4f
+                )
+            }
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
             )
         }
 
-        val autoRow = LinearLayout(context).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            val p = K2049ClassicPalette.dp(context, 13)
-            setPadding(p, p, p, p)
-            background = if (classicModal) {
-                if (autoPlayEnabled) {
-                    K2049ClassicPalette.roundedShape(
-                        context,
-                        fillHex = "#152331",
-                        strokeHex = K2049ClassicPalette.ACCENT_CYAN,
-                        strokeWidthDp = 1.3f,
-                        radiusDp = 14f
-                    )
-                } else {
-                    K2049ClassicPalette.roundedShape(
-                        context,
-                        fillHex = K2049ClassicPalette.BG_CARD,
-                        strokeHex = K2049ClassicPalette.BORDER_SUBTLE,
-                        strokeWidthDp = 1f,
-                        radiusDp = 14f
-                    )
-                }
-            } else {
-                if (autoPlayEnabled) {
-                    K2049HudPalette.frame(
-                        context,
-                        fillTopHex = "#0E2638",
-                        fillBottomHex = "#081420",
-                        strokeHex = "#00DCEB",
-                        glowHex = K2049HudPalette.ACCENT_CYAN,
-                        bracketHex = "#7DD3FC",
-                        cutDp = 9f,
-                        insetDp = 2.5f,
-                        glowStrength = 0.65f
-                    )
-                } else {
-                    K2049HudPalette.frame(
-                        context,
-                        fillTopHex = "#0B1624",
-                        fillBottomHex = "#08101B",
-                        strokeHex = "#1B425E",
-                        glowHex = K2049HudPalette.ACCENT_CYAN,
-                        bracketHex = "#2989A8",
-                        cutDp = 9f,
-                        insetDp = 2.5f,
-                        glowStrength = 0.2f
-                    )
-                }
+    private fun buildHeadsetAndVolumeDoubleClickPanel(classicModal: Boolean): View {
+        val headsetOnly = K2049ThemePrefs.isDoubleClickHeadsetOnly(context)
+        val route = K2049JoiSettingsBridge.inspectAudioRoute(context)
+        val box = buildPanelBox(classicModal, highlightedAmber = false)
+
+        val routeBadgeText: String
+        val routeColorHex: String
+        when {
+            route.hasHeadsetWithMic -> {
+                routeBadgeText = "🎧 SŁUCHAWKI Z MIKROFONEM: ${route.deviceLabel}"
+                routeColorHex = "#4ADE80"
             }
+            route.isBluetoothSpeakerOnly -> {
+                routeBadgeText = "🔊 GŁOŚNIK BT (BEZ MIKROFONU): ${route.deviceLabel}"
+                routeColorHex = "#FFB74D"
+            }
+            else -> {
+                routeBadgeText = "📱 BRAK SŁUCHAWEK (${route.deviceLabel})"
+                routeColorHex = K2049ClassicPalette.TEXT_SECONDARY
+            }
+        }
+
+        val routeTv = TextView(context).apply {
+            text = routeBadgeText
+            setTextColor(Color.parseColor(routeColorHex))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            typeface = Typeface.create("sans-serif-condensed", Typeface.BOLD)
+            letterSpacing = 0.03f
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
             ).apply {
                 bottomMargin = K2049ClassicPalette.dp(context, 8)
             }
+        }
+        box.addView(routeTv)
+
+        val toggleRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
             setOnClickListener {
-                confirmClearOfflineArmed = false
-                K2049ThemePrefs.setAutoPlayNextEpisodeEnabled(context, !autoPlayEnabled)
+                K2049ThemePrefs.setDoubleClickHeadsetOnly(context, !headsetOnly)
                 rebuildModalContent(currentTheme)
             }
         }
 
-        val autoTextCol = LinearLayout(context).apply {
+        val textCol = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
                 rightMargin = K2049ClassicPalette.dp(context, 10)
             }
         }
 
-        val autoTitleTv = TextView(context).apply {
-            text = "Auto-odtwarzanie kolejnego odcinka"
-            setTextColor(
-                Color.parseColor(
-                    if (autoPlayEnabled) "#E0F7FA" else K2049ClassicPalette.TEXT_PRIMARY
-                )
-            )
+        val titleTv = TextView(context).apply {
+            text = "Dwuklik Vol+ / Vol- tylko na słuchawkach"
+            setTextColor(Color.parseColor(K2049ClassicPalette.TEXT_PRIMARY))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f)
             typeface = Typeface.DEFAULT_BOLD
         }
-
-        val autoSubTv = TextView(context).apply {
-            text = "Po zakończeniu odcinka automatycznie uruchamia następny chronologicznie (np. odc. 12 ➔ 13) lub kolejny pobrany w trybie Offline."
+        val descTv = TextView(context).apply {
+            text = "Działa również przy zgaszonym ekranie w kieszeni, ale automatycznie ignoruje głośniki Bluetooth bez mikrofonu oraz sam telefon. Na słuchawkach działa też 2× dotknięcie słuchawki."
             setTextColor(Color.parseColor(K2049ClassicPalette.TEXT_SECONDARY))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             setLineSpacing(K2049ClassicPalette.dpF(context, 1.5f), 1.04f)
@@ -534,86 +692,467 @@ class K2049SettingsModalView(
                 topMargin = K2049ClassicPalette.dp(context, 3)
             }
         }
+        textCol.addView(titleTv)
+        textCol.addView(descTv)
 
-        autoTextCol.addView(autoTitleTv)
-        autoTextCol.addView(autoSubTv)
-        autoRow.addView(autoTextCol)
+        val badgeTv = buildTogglePillBadge(enabled = headsetOnly, classicModal = classicModal)
+        toggleRow.addView(textCol)
+        toggleRow.addView(badgeTv)
+        box.addView(toggleRow)
 
-        val autoBadgeTv = TextView(context).apply {
-            text = if (autoPlayEnabled) "● WŁĄCZONE" else "○ WYŁĄCZONE"
-            setTextColor(
-                Color.parseColor(
-                    if (autoPlayEnabled) K2049ClassicPalette.ACCENT_CYAN else K2049ClassicPalette.TEXT_SECONDARY
-                )
-            )
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
-            typeface = Typeface.create("sans-serif-condensed", Typeface.BOLD)
-            letterSpacing = 0.05f
-        }
-        autoRow.addView(autoBadgeTv)
-        wrapper.addView(autoRow)
+        return box
+    }
 
-        val offlineInfoRow = LinearLayout(context).apply {
+    private fun buildVoiceIdEnrollmentPanel(classicModal: Boolean): View {
+        val samplesCount = K2049JoiSettingsBridge.getEnrolledSamplesCount(context)
+        val totalReq = K2049JoiSettingsBridge.REQUIRED_VOICE_SAMPLES
+        val profileReady = samplesCount >= totalReq
+        val voiceOnlyEnabled = K2049ThemePrefs.isVoiceIdOnlyEnabled(context)
+
+        val box = buildPanelBox(classicModal, highlightedAmber = profileReady && voiceOnlyEnabled)
+
+        val topRow = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            val pH = K2049ClassicPalette.dp(context, 13)
-            val pV = K2049ClassicPalette.dp(context, 10)
-            setPadding(pH, pV, pH, pV)
-            background = if (classicModal) {
-                K2049ClassicPalette.roundedShape(
-                    context,
-                    fillHex = K2049ClassicPalette.BG_CARD,
-                    strokeHex = K2049ClassicPalette.BORDER_SUBTLE,
-                    strokeWidthDp = 1f,
-                    radiusDp = 12f
+        }
+
+        val statusTitle = when {
+            voiceRecordingInProgress -> "🎙 Trwa nagrywanie próbki głosu..."
+            profileReady -> "✓ Twój głos zapisany ($samplesCount/$totalReq próbki)"
+            samplesCount > 0 -> "Kalibracja w toku ($samplesCount/$totalReq próbki)"
+            else -> "Brak zapisanego profilu głosu (0/$totalReq)"
+        }
+
+        val statusTv = TextView(context).apply {
+            text = statusTitle
+            setTextColor(
+                Color.parseColor(
+                    when {
+                        voiceRecordingInProgress -> "#FFB74D"
+                        profileReady -> "#4ADE80"
+                        else -> K2049ClassicPalette.TEXT_PRIMARY
+                    }
                 )
-            } else {
-                K2049HudPalette.frame(
-                    context,
-                    fillTopHex = "#09131F",
-                    fillBottomHex = "#070E17",
-                    strokeHex = "#1A3F5A",
-                    glowHex = K2049HudPalette.ACCENT_CYAN,
-                    bracketHex = "#2989A8",
-                    cutDp = 8f,
-                    insetDp = 2f,
-                    glowStrength = 0.2f
+            )
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f)
+            typeface = Typeface.DEFAULT_BOLD
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        topRow.addView(statusTv)
+        box.addView(topRow)
+
+        val helperText = if (voiceCalibrationStatusMsg.isNotBlank()) {
+            voiceCalibrationStatusMsg
+        } else if (profileReady) {
+            "Joi porównuje barwę i ton podstawowy (F0) z Twoim głosem, odrzucając telewizor, radio i obce osoby w tle."
+        } else {
+            "Nagraj 3 krótkie próbki (np. powiedz normalnym głosem: „Hej Joi, włącz radio”), aby Tryb Tło reagował wyłącznie na Twój głos."
+        }
+
+        val descTv = TextView(context).apply {
+            text = helperText
+            setTextColor(
+                Color.parseColor(
+                    if (voiceCalibrationStatusMsg.isNotBlank()) K2049ClassicPalette.ACCENT_CYAN
+                    else K2049ClassicPalette.TEXT_SECONDARY
                 )
-            }
+            )
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setLineSpacing(K2049ClassicPalette.dpF(context, 1.5f), 1.04f)
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
-            )
-        }
-
-        val storageTv = TextView(context).apply {
-            text = if (offlineCount > 0) {
-                "Pobrane odcinki Offline: $offlineCount • $offlineSizeStr"
-            } else {
-                "Pamięć Offline: brak pobranych odcinków (0 MB)"
+            ).apply {
+                topMargin = K2049ClassicPalette.dp(context, 4)
+                bottomMargin = K2049ClassicPalette.dp(context, 10)
             }
-            setTextColor(Color.parseColor(K2049ClassicPalette.TEXT_SECONDARY))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         }
-        offlineInfoRow.addView(storageTv)
+        box.addView(descTv)
 
-        if (offlineCount > 0) {
-            val clearBtn = TextView(context).apply {
-                text = if (confirmClearOfflineArmed) "POTWIERDŹ USUNIĘCIE" else "WYCZYŚĆ"
-                setTextColor(
-                    Color.parseColor(
-                        if (confirmClearOfflineArmed) "#FF5252" else "#FFB74D"
-                    )
+        // 3 segmenty postępu próbek głosu
+        val barsRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                K2049ClassicPalette.dp(context, 7)
+            ).apply {
+                bottomMargin = K2049ClassicPalette.dp(context, 11)
+            }
+        }
+        for (idx in 1..totalReq) {
+            val filled = idx <= samplesCount
+            val seg = View(context).apply {
+                background = K2049ClassicPalette.roundedShape(
+                    context,
+                    fillHex = when {
+                        filled && profileReady -> "#4ADE80"
+                        filled -> K2049ClassicPalette.ACCENT_CYAN
+                        else -> "#1B2838"
+                    },
+                    radiusDp = 4f
                 )
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f).apply {
+                    if (idx > 1) leftMargin = K2049ClassicPalette.dp(context, 5)
+                }
+            }
+            barsRow.addView(seg)
+        }
+        box.addView(barsRow)
+
+        // Przełącznik: Reaguj w tle tylko na mój głos
+        val filterRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply {
+                bottomMargin = K2049ClassicPalette.dp(context, 10)
+            }
+            setOnClickListener {
+                val next = !voiceOnlyEnabled
+                K2049ThemePrefs.setVoiceIdOnlyEnabled(context, next)
+                K2049JoiSettingsBridge.onVoiceIdFilterToggled?.invoke(context, next)
+                rebuildModalContent(currentTheme)
+            }
+        }
+        val filterLabel = TextView(context).apply {
+            text = if (profileReady) {
+                "Reaguj w Trybie Tło tylko na mój głos"
+            } else {
+                "Reaguj tylko na mój głos (aktywuje się po nagraniu 3/3)"
+            }
+            setTextColor(Color.parseColor(K2049ClassicPalette.TEXT_PRIMARY))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                rightMargin = K2049ClassicPalette.dp(context, 8)
+            }
+        }
+        filterRow.addView(filterLabel)
+        filterRow.addView(buildTogglePillBadge(enabled = voiceOnlyEnabled, classicModal = classicModal))
+        box.addView(filterRow)
+
+        // Przyciski akcji: Nagraj próbkę / Resetuj profil
+        val btnRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+
+        val nextSampleIndex = (samplesCount + 1).coerceAtMost(totalReq)
+        val recordBtnLabel = when {
+            voiceRecordingInProgress -> "🎙 MÓW TERAZ: „HEJ JOI, WŁĄCZ RADIO”..."
+            profileReady -> "🎙 DOUCZ KOLEJNĄ PRÓBKĘ GŁOSU"
+            else -> "🎙 NAGRAJ PRÓBKĘ GŁOSU ($nextSampleIndex/$totalReq)"
+        }
+
+        val recordBtn = TextView(context).apply {
+            text = recordBtnLabel
+            gravity = Gravity.CENTER
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            typeface = Typeface.create(if (classicModal) "sans-serif" else "sans-serif-condensed", Typeface.BOLD)
+            setTextColor(
+                Color.parseColor(
+                    if (voiceRecordingInProgress) "#0B0F17"
+                    else if (classicModal) "#081018"
+                    else "#E0F7FA"
+                )
+            )
+            setPadding(
+                K2049ClassicPalette.dp(context, 12),
+                K2049ClassicPalette.dp(context, 10),
+                K2049ClassicPalette.dp(context, 12),
+                K2049ClassicPalette.dp(context, 10)
+            )
+            background = if (voiceRecordingInProgress) {
+                K2049ClassicPalette.roundedShape(context, K2049ClassicPalette.ACCENT_AMBER_BRIGHT, radiusDp = 12f)
+            } else if (classicModal) {
+                K2049ClassicPalette.roundedShape(context, K2049ClassicPalette.ACCENT_CYAN, radiusDp = 12f)
+            } else {
+                K2049HudPalette.frame(
+                    context,
+                    fillTopHex = "#0E3347",
+                    fillBottomHex = "#081F2D",
+                    strokeHex = "#00DCEB",
+                    glowHex = K2049HudPalette.ACCENT_CYAN,
+                    bracketHex = "#7DD3FC",
+                    cutDp = 7f,
+                    insetDp = 2f,
+                    glowStrength = 0.6f
+                )
+            }
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            setOnClickListener {
+                if (voiceRecordingInProgress) return@setOnClickListener
+                if (context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+                    voiceCalibrationStatusMsg = "Brak uprawnienia mikrofonu — dotknij ikony Joi na górze ekranu i zezwól na mikrofon."
+                    rebuildModalContent(currentTheme)
+                    return@setOnClickListener
+                }
+                val handler = K2049JoiSettingsBridge.recordVoiceSampleHandler
+                if (handler == null) {
+                    voiceCalibrationStatusMsg = "Moduł VoiceID zostanie aktywowany po wgraniu kompletu plików Joi 2.0."
+                    rebuildModalContent(currentTheme)
+                    return@setOnClickListener
+                }
+                confirmClearVoiceArmed = false
+                voiceRecordingInProgress = true
+                voiceCalibrationStatusMsg = "Mów teraz normalnym głosem przez ok. 2.5 sekundy: „Hej Joi, włącz moje ulubione radio”..."
+                rebuildModalContent(currentTheme)
+
+                handler.invoke(context, nextSampleIndex) { ok, message ->
+                    mainHandler.post {
+                        voiceRecordingInProgress = false
+                        voiceCalibrationStatusMsg = message.ifBlank {
+                            if (ok) "Próbka głosu zapisana pomyślnie!" else "Zbyt cicho lub hałas w tle — spróbuj jeszcze raz."
+                        }
+                        rebuildModalContent(currentTheme)
+                    }
+                }
+            }
+        }
+        btnRow.addView(recordBtn)
+
+        if (samplesCount > 0 && !voiceRecordingInProgress) {
+            val resetVoiceBtn = TextView(context).apply {
+                text = if (confirmClearVoiceArmed) "POTWIERDŹ" else "USUŃ"
+                gravity = Gravity.CENTER
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
                 typeface = Typeface.create("sans-serif-condensed", Typeface.BOLD)
-                letterSpacing = 0.04f
+                setTextColor(Color.parseColor(if (confirmClearVoiceArmed) "#FCA5A5" else K2049ClassicPalette.TEXT_SECONDARY))
+                setPadding(
+                    K2049ClassicPalette.dp(context, 12),
+                    K2049ClassicPalette.dp(context, 10),
+                    K2049ClassicPalette.dp(context, 12),
+                    K2049ClassicPalette.dp(context, 10)
+                )
+                background = K2049ClassicPalette.roundedShape(
+                    context,
+                    fillHex = if (confirmClearVoiceArmed) "#3B1016" else "#0C1420",
+                    strokeHex = if (confirmClearVoiceArmed) "#EF4444" else K2049ClassicPalette.BORDER_SUBTLE,
+                    strokeWidthDp = 1f,
+                    radiusDp = 12f
+                )
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply {
+                    leftMargin = K2049ClassicPalette.dp(context, 8)
+                }
+                setOnClickListener {
+                    if (!confirmClearVoiceArmed) {
+                        confirmClearVoiceArmed = true
+                        rebuildModalContent(currentTheme)
+                    } else {
+                        confirmClearVoiceArmed = false
+                        voiceCalibrationStatusMsg = "Profil głosu został wyczyszczony."
+                        K2049JoiSettingsBridge.clearVoiceProfileHandler?.invoke(context)
+                        rebuildModalContent(currentTheme)
+                    }
+                }
+            }
+            btnRow.addView(resetVoiceBtn)
+        }
+
+        box.addView(btnRow)
+        return box
+    }
+
+    private fun buildJoiLearningModePanel(classicModal: Boolean): View {
+        val learningEnabled = K2049ThemePrefs.isJoiLearningModeEnabled(context)
+        val learnedCount = K2049JoiSettingsBridge.getLearnedRulesCount(context)
+
+        val box = buildPanelBox(classicModal, highlightedAmber = learningEnabled)
+
+        val toggleRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setOnClickListener {
+                val next = !learningEnabled
+                K2049ThemePrefs.setJoiLearningModeEnabled(context, next)
+                K2049JoiSettingsBridge.onLearningModeToggled?.invoke(context, next)
+                rebuildModalContent(currentTheme)
+            }
+        }
+
+        val textCol = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                rightMargin = K2049ClassicPalette.dp(context, 10)
+            }
+        }
+
+        val titleTv = TextView(context).apply {
+            text = "Tryb Nauki Joi (uczenie głosu i komend)"
+            setTextColor(Color.parseColor(if (learningEnabled) "#FFB74D" else K2049ClassicPalette.TEXT_PRIMARY))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f)
+            typeface = Typeface.DEFAULT_BOLD
+        }
+
+        val descTv = TextView(context).apply {
+            text = "Gdy włączony: po każdej komendzie głosowej w szufladzie Joi zobaczysz przyciski „✓ Dobrze” oraz „✕ Źle — popraw Joi”. Gdy Joi pomyli komendę, wpisujesz co powinna zrobić, a ona zapamięta to na stałe i douczy swój wzorzec Twojego głosu."
+            setTextColor(Color.parseColor(K2049ClassicPalette.TEXT_SECONDARY))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setLineSpacing(K2049ClassicPalette.dpF(context, 1.5f), 1.04f)
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply {
+                topMargin = K2049ClassicPalette.dp(context, 3)
+            }
+        }
+        textCol.addView(titleTv)
+        textCol.addView(descTv)
+
+        toggleRow.addView(textCol)
+        toggleRow.addView(buildTogglePillBadge(enabled = learningEnabled, classicModal = classicModal))
+        box.addView(toggleRow)
+
+        val footerRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply {
+                topMargin = K2049ClassicPalette.dp(context, 10)
+            }
+        }
+
+        val statsTv = TextView(context).apply {
+            text = "Wyuczone korekty komend: $learnedCount"
+            setTextColor(Color.parseColor(if (learnedCount > 0) K2049ClassicPalette.ACCENT_CYAN else K2049ClassicPalette.TEXT_SECONDARY))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            typeface = Typeface.DEFAULT_BOLD
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        footerRow.addView(statsTv)
+
+        if (learnedCount > 0) {
+            val clearRulesBtn = TextView(context).apply {
+                text = if (confirmClearLearnedArmed) "POTWIERDŹ USUNIĘCIE" else "WYCZYŚĆ KOREKTY"
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
+                typeface = Typeface.create("sans-serif-condensed", Typeface.BOLD)
+                setTextColor(Color.parseColor(if (confirmClearLearnedArmed) "#FCA5A5" else K2049ClassicPalette.TEXT_SECONDARY))
                 setPadding(
                     K2049ClassicPalette.dp(context, 10),
-                    K2049ClassicPalette.dp(context, 5),
                     K2049ClassicPalette.dp(context, 6),
-                    K2049ClassicPalette.dp(context, 5)
+                    K2049ClassicPalette.dp(context, 10),
+                    K2049ClassicPalette.dp(context, 6)
+                )
+                background = K2049ClassicPalette.roundedShape(
+                    context,
+                    fillHex = if (confirmClearLearnedArmed) "#3B1016" else "#0B1320",
+                    strokeHex = if (confirmClearLearnedArmed) "#EF4444" else K2049ClassicPalette.BORDER_SUBTLE,
+                    strokeWidthDp = 1f,
+                    radiusDp = 10f
+                )
+                setOnClickListener {
+                    if (!confirmClearLearnedArmed) {
+                        confirmClearLearnedArmed = true
+                        rebuildModalContent(currentTheme)
+                    } else {
+                        confirmClearLearnedArmed = false
+                        K2049JoiSettingsBridge.clearLearnedRulesHandler?.invoke(context)
+                        rebuildModalContent(currentTheme)
+                    }
+                }
+            }
+            footerRow.addView(clearRulesBtn)
+        }
+
+        box.addView(footerRow)
+        return box
+    }
+
+    private fun buildPodcastAndOfflinePanel(classicModal: Boolean): View {
+        val autoNext = K2049ThemePrefs.isAutoPlayNextEpisodeEnabled(context)
+        val offlineEntries = MajsterOfflineStore.getAllEntries(context)
+        val offlineBytes = MajsterOfflineStore.getTotalStorageBytes(context)
+
+        val box = buildPanelBox(classicModal, highlightedAmber = false)
+
+        val autoRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setOnClickListener {
+                K2049ThemePrefs.setAutoPlayNextEpisodeEnabled(context, !autoNext)
+                rebuildModalContent(currentTheme)
+            }
+        }
+
+        val textCol = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                rightMargin = K2049ClassicPalette.dp(context, 10)
+            }
+        }
+        val titleTv = TextView(context).apply {
+            text = "Auto-odtwarzanie kolejnego odcinka"
+            setTextColor(Color.parseColor(K2049ClassicPalette.TEXT_PRIMARY))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f)
+            typeface = Typeface.DEFAULT_BOLD
+        }
+        val subTv = TextView(context).apply {
+            text = "Po zakończeniu odcinka oznacza go jako „Ukończono ✓” i włącza następny chronologicznie (lub kolejny z listy Offline bez internetu)."
+            setTextColor(Color.parseColor(K2049ClassicPalette.TEXT_SECONDARY))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setLineSpacing(K2049ClassicPalette.dpF(context, 1.5f), 1.04f)
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply {
+                topMargin = K2049ClassicPalette.dp(context, 3)
+            }
+        }
+        textCol.addView(titleTv)
+        textCol.addView(subTv)
+        autoRow.addView(textCol)
+        autoRow.addView(buildTogglePillBadge(enabled = autoNext, classicModal = classicModal))
+        box.addView(autoRow)
+
+        val divider = View(context).apply {
+            setBackgroundColor(Color.parseColor("#1A2B3E"))
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                K2049ClassicPalette.dp(context, 1)
+            ).apply {
+                topMargin = K2049ClassicPalette.dp(context, 11)
+                bottomMargin = K2049ClassicPalette.dp(context, 10)
+            }
+        }
+        box.addView(divider)
+
+        val offlineRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val offlineInfoTv = TextView(context).apply {
+            text = "Pobrane Offline: ${offlineEntries.size} odc. (${MajsterOfflineStore.formatSizeMb(offlineBytes)})"
+            setTextColor(Color.parseColor(if (offlineEntries.isNotEmpty()) "#38BDF8" else K2049ClassicPalette.TEXT_SECONDARY))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            typeface = Typeface.DEFAULT_BOLD
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        offlineRow.addView(offlineInfoTv)
+
+        if (offlineEntries.isNotEmpty()) {
+            val clearOfflineBtn = TextView(context).apply {
+                text = if (confirmClearOfflineArmed) "POTWIERDŹ USUNIĘCIE" else "WYCZYŚĆ OFFLINE"
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
+                typeface = Typeface.create("sans-serif-condensed", Typeface.BOLD)
+                setTextColor(Color.parseColor(if (confirmClearOfflineArmed) "#FCA5A5" else "#CBD5E1"))
+                setPadding(
+                    K2049ClassicPalette.dp(context, 10),
+                    K2049ClassicPalette.dp(context, 6),
+                    K2049ClassicPalette.dp(context, 10),
+                    K2049ClassicPalette.dp(context, 6)
+                )
+                background = K2049ClassicPalette.roundedShape(
+                    context,
+                    fillHex = if (confirmClearOfflineArmed) "#3B1016" else "#0C1624",
+                    strokeHex = if (confirmClearOfflineArmed) "#EF4444" else K2049ClassicPalette.BORDER_SUBTLE,
+                    strokeWidthDp = 1f,
+                    radiusDp = 10f
                 )
                 setOnClickListener {
                     if (!confirmClearOfflineArmed) {
@@ -626,12 +1165,44 @@ class K2049SettingsModalView(
                     }
                 }
             }
-            offlineInfoRow.addView(clearBtn)
+            offlineRow.addView(clearOfflineBtn)
         }
 
-        wrapper.addView(offlineInfoRow)
-        return wrapper
+        box.addView(offlineRow)
+        return box
     }
+
+    private fun buildTogglePillBadge(enabled: Boolean, classicModal: Boolean): TextView =
+        TextView(context).apply {
+            text = if (enabled) "● WŁ." else "○ WYŁ."
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            typeface = Typeface.create("sans-serif-condensed", Typeface.BOLD)
+            letterSpacing = 0.05f
+            setTextColor(
+                Color.parseColor(
+                    when {
+                        enabled && classicModal -> "#0B0F17"
+                        enabled -> "#FFB74D"
+                        else -> K2049ClassicPalette.TEXT_SECONDARY
+                    }
+                )
+            )
+            setPadding(
+                K2049ClassicPalette.dp(context, 11),
+                K2049ClassicPalette.dp(context, 6),
+                K2049ClassicPalette.dp(context, 11),
+                K2049ClassicPalette.dp(context, 6)
+            )
+            background = if (enabled) {
+                if (classicModal) {
+                    K2049ClassicPalette.roundedShape(context, K2049ClassicPalette.ACCENT_AMBER, radiusDp = 14f)
+                } else {
+                    K2049ClassicPalette.roundedShape(context, "#281908", "#FFA726", 1.2f, 12f)
+                }
+            } else {
+                K2049ClassicPalette.roundedShape(context, "#0B121D", K2049ClassicPalette.BORDER_SUBTLE, 1f, 12f)
+            }
+        }
 
     private fun buildGuardSensitivityPanel(classicModal: Boolean): View {
         val currentLevel = RadioCommander.getGuardSensitivity(context).coerceIn(1, 5)
@@ -646,43 +1217,14 @@ class K2049SettingsModalView(
         }
 
         val levelDescription = when (currentLevel) {
-            1 -> "Głośne auto i nawiew: najwyższa odporność na hałas drogi i muzykę. Wymaga głośnego zawołania „Joi”."
-            2 -> "Trasa i ulica: podwyższony próg odcięcia szumów otoczenia oraz rozmów w tle."
-            3 -> "Zbalansowana (domyślna): uniwersalna czułość do codziennego słuchania (~96 ms reakcji)."
-            4 -> "Dom i biuro: szybkie wyłapywanie spokojnego głosu (~64 ms) z większej odległości."
+            1 -> "Remont, warsztat i głośne auto: najwyższa odporność na hałas, stuknięcia i muzykę. Wymaga wyraźnego zawołania „Joi”."
+            2 -> "Trasa i telewizor w tle: podwyższony próg odcięcia szumów otoczenia oraz rozmów z TV."
+            3 -> "Zbalansowana (domyślna): uniwersalna czułość do codziennego słuchania z filtrem Twojego głosu."
+            4 -> "Dom i biuro: szybkie wyłapywanie spokojnego głosu z większej odległości."
             else -> "Cichy pokój i noc: maksymalne wzmocnienie detekcji — reaguje nawet na ciche hasło „Joi”."
         }
 
-        val box = LinearLayout(context).apply {
-            orientation = LinearLayout.VERTICAL
-            val p = K2049ClassicPalette.dp(context, 13)
-            setPadding(p, p, p, p)
-            background = if (classicModal) {
-                K2049ClassicPalette.roundedShape(
-                    context,
-                    fillHex = K2049ClassicPalette.BG_CARD,
-                    strokeHex = K2049ClassicPalette.BORDER_SUBTLE,
-                    strokeWidthDp = 1f,
-                    radiusDp = 14f
-                )
-            } else {
-                K2049HudPalette.frame(
-                    context,
-                    fillTopHex = "#0B1624",
-                    fillBottomHex = "#08101B",
-                    strokeHex = "#1E5273",
-                    glowHex = K2049HudPalette.ACCENT_CYAN,
-                    bracketHex = "#38BDF8",
-                    cutDp = 9f,
-                    insetDp = 2.5f,
-                    glowStrength = 0.4f
-                )
-            }
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT
-            )
-        }
+        val box = buildPanelBox(classicModal, highlightedAmber = false)
 
         val topStatusRow = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -838,7 +1380,6 @@ class K2049SettingsModalView(
                 }
 
                 setOnClickListener {
-                    confirmClearOfflineArmed = false
                     RadioCommander.setGuardSensitivity(context, lvl)
                     rebuildModalContent(currentTheme)
                 }
@@ -913,10 +1454,7 @@ class K2049SettingsModalView(
             ).apply {
                 bottomMargin = K2049ClassicPalette.dp(context, 10)
             }
-            setOnClickListener {
-                confirmClearOfflineArmed = false
-                onClick()
-            }
+            setOnClickListener { onClick() }
         }
 
         val textCol = LinearLayout(context).apply {
@@ -1165,190 +1703,6 @@ class K2049EpisodePlayButtonView(
             iconPath.close()
         }
         canvas.drawPath(iconPath, iconPaint)
-    }
-}
-
-class K2049EpisodeProgressBarView(
-    context: Context,
-    private val classicStyle: Boolean = false
-) : View(context) {
-    private val density = resources.displayMetrics.density
-    private val trackRect = RectF()
-    private val fillRect = RectF()
-
-    private val trackPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        style = Paint.Style.FILL
-        color = if (classicStyle) Color.parseColor("#243244") else Color.parseColor("#163147")
-    }
-    private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        style = Paint.Style.FILL
-        color = Color.parseColor("#00DCEB")
-    }
-    private val glowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        style = Paint.Style.FILL
-        color = Color.parseColor("#4400DCEB")
-    }
-
-    private var fraction: Float = 0f
-
-    fun setProgressState(progressFraction: Float, isCompleted: Boolean, accentHex: String = "#00DCEB") {
-        val clamped = if (isCompleted) 1f else progressFraction.coerceIn(0f, 1f)
-        val targetColor = if (isCompleted) {
-            Color.parseColor(K2049ClassicPalette.ACCENT_GREEN)
-        } else {
-            runCatching { Color.parseColor(accentHex) }.getOrDefault(Color.parseColor("#00DCEB"))
-        }
-        if (fraction != clamped || fillPaint.color != targetColor) {
-            fraction = clamped
-            fillPaint.color = targetColor
-            glowPaint.color = Color.argb(72, Color.red(targetColor), Color.green(targetColor), Color.blue(targetColor))
-            postInvalidateOnAnimation()
-        }
-    }
-
-    override fun onDraw(canvas: Canvas) {
-        super.onDraw(canvas)
-        val w = width.toFloat()
-        val h = height.toFloat()
-        if (w <= 4f || h <= 1f) return
-
-        val barH = (3.5f * density).coerceAtMost(h)
-        val top = (h - barH) * 0.5f
-        val r = barH * 0.5f
-
-        trackRect.set(0f, top, w, top + barH)
-        canvas.drawRoundRect(trackRect, r, r, trackPaint)
-
-        if (fraction > 0.005f) {
-            val fillW = (w * fraction).coerceAtLeast(barH)
-            fillRect.set(0f, top, fillW.coerceAtMost(w), top + barH)
-            if (!classicStyle) {
-                canvas.drawRoundRect(
-                    RectF(fillRect.left, (fillRect.top - 1.2f * density).coerceAtLeast(0f), fillRect.right, (fillRect.bottom + 1.2f * density).coerceAtMost(h)),
-                    r * 1.4f,
-                    r * 1.4f,
-                    glowPaint
-                )
-            }
-            canvas.drawRoundRect(fillRect, r, r, fillPaint)
-        }
-    }
-}
-
-class K2049OfflineActionButtonView(
-    context: Context,
-    private val classicStyle: Boolean = false
-) : View(context) {
-    private val density = resources.displayMetrics.density
-    private val arcRect = RectF()
-    private val iconPath = Path()
-
-    private val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        style = Paint.Style.FILL
-    }
-    private val ringPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        style = Paint.Style.STROKE
-        strokeWidth = 1.5f * density
-    }
-    private val progressArcPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        style = Paint.Style.STROKE
-        strokeCap = Paint.Cap.ROUND
-        strokeWidth = 2.2f * density
-        color = Color.parseColor("#FFB74D")
-    }
-    private val iconStrokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        style = Paint.Style.STROKE
-        strokeCap = Paint.Cap.ROUND
-        strokeJoin = Paint.Join.ROUND
-        strokeWidth = 1.8f * density
-    }
-    private val stopFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        style = Paint.Style.FILL
-        color = Color.parseColor("#FFB74D")
-    }
-
-    private var downloadedState: Boolean = false
-    private var downloadingState: Boolean = false
-    private var progressPct: Int = 0
-
-    init {
-        syncColors()
-    }
-
-    fun setOfflineState(downloaded: Boolean, downloading: Boolean, pct: Int = 0) {
-        val safePct = pct.coerceIn(0, 99)
-        if (downloadedState != downloaded || downloadingState != downloading || progressPct != safePct) {
-            downloadedState = downloaded
-            downloadingState = downloading
-            progressPct = safePct
-            syncColors()
-            postInvalidateOnAnimation()
-        }
-    }
-
-    private fun syncColors() {
-        when {
-            downloadedState -> {
-                bgPaint.color = if (classicStyle) Color.parseColor("#0F2922") else Color.parseColor("#0C2824")
-                ringPaint.color = Color.parseColor(K2049ClassicPalette.ACCENT_GREEN)
-                iconStrokePaint.color = Color.parseColor(K2049ClassicPalette.ACCENT_GREEN)
-            }
-            downloadingState -> {
-                bgPaint.color = if (classicStyle) Color.parseColor("#24190B") else Color.parseColor("#1E150A")
-                ringPaint.color = Color.parseColor("#44FFB74D")
-                iconStrokePaint.color = Color.parseColor("#FFB74D")
-            }
-            else -> {
-                bgPaint.color = if (classicStyle) Color.parseColor("#121C2B") else Color.parseColor("#0A1726")
-                ringPaint.color = if (classicStyle) Color.parseColor("#334155") else Color.parseColor("#1E5273")
-                iconStrokePaint.color = if (classicStyle) Color.parseColor("#CBD5E1") else Color.parseColor("#7DD3FC")
-            }
-        }
-    }
-
-    override fun onDraw(canvas: Canvas) {
-        super.onDraw(canvas)
-        val cx = width * 0.5f
-        val cy = height * 0.5f
-        val minDim = min(width, height).toFloat()
-        if (minDim <= 6f) return
-
-        val r = minDim * 0.43f
-        canvas.drawCircle(cx, cy, r, bgPaint)
-        canvas.drawCircle(cx, cy, r, ringPaint)
-
-        when {
-            downloadingState -> {
-                arcRect.set(cx - r, cy - r, cx + r, cy + r)
-                val sweep = (progressPct.coerceAtLeast(6) / 100f) * 360f
-                canvas.drawArc(arcRect, -90f, sweep, false, progressArcPaint)
-                val stopHalf = minDim * 0.11f
-                canvas.drawRoundRect(
-                    RectF(cx - stopHalf, cy - stopHalf, cx + stopHalf, cy + stopHalf),
-                    1.5f * density,
-                    1.5f * density,
-                    stopFillPaint
-                )
-            }
-            downloadedState -> {
-                iconPath.reset()
-                iconPath.moveTo(cx - r * 0.36f, cy + r * 0.02f)
-                iconPath.lineTo(cx - r * 0.08f, cy + r * 0.30f)
-                iconPath.lineTo(cx + r * 0.40f, cy - r * 0.26f)
-                canvas.drawPath(iconPath, iconStrokePaint)
-            }
-            else -> {
-                iconPath.reset()
-                iconPath.moveTo(cx, cy - r * 0.36f)
-                iconPath.lineTo(cx, cy + r * 0.18f)
-                iconPath.moveTo(cx - r * 0.25f, cy - r * 0.05f)
-                iconPath.lineTo(cx, cy + r * 0.22f)
-                iconPath.lineTo(cx + r * 0.25f, cy - r * 0.05f)
-                iconPath.moveTo(cx - r * 0.30f, cy + r * 0.36f)
-                iconPath.lineTo(cx + r * 0.30f, cy + r * 0.36f)
-                canvas.drawPath(iconPath, iconStrokePaint)
-            }
-        }
     }
 }
 
@@ -1771,10 +2125,10 @@ class K2049TabVectorDrawable(
                 canvas.drawLine(l + w * 0.65f, t + h * 0.65f, l + w * 0.88f, t + h * 0.88f, p)
             }
             KIND_OFFLINE -> drawWithOptionalGlow { p ->
-                canvas.drawLine(l + w * 0.50f, t + h * 0.14f, l + w * 0.50f, t + h * 0.66f, p)
-                canvas.drawLine(l + w * 0.28f, t + h * 0.46f, l + w * 0.50f, t + h * 0.68f, p)
-                canvas.drawLine(l + w * 0.72f, t + h * 0.46f, l + w * 0.50f, t + h * 0.68f, p)
-                canvas.drawLine(l + w * 0.18f, t + h * 0.86f, l + w * 0.82f, t + h * 0.86f, p)
+                canvas.drawLine(l + w * 0.50f, t + h * 0.14f, l + w * 0.50f, t + h * 0.68f, p)
+                canvas.drawLine(l + w * 0.28f, t + h * 0.48f, l + w * 0.50f, t + h * 0.70f, p)
+                canvas.drawLine(l + w * 0.72f, t + h * 0.48f, l + w * 0.50f, t + h * 0.70f, p)
+                canvas.drawLine(l + w * 0.20f, t + h * 0.86f, l + w * 0.80f, t + h * 0.86f, p)
             }
         }
     }
