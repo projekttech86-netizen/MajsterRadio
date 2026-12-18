@@ -198,7 +198,7 @@ class K2049PocketVolumeDoubleClickObserver(
             val streamType = intent.getIntExtra("android.media.EXTRA_VOLUME_STREAM_TYPE", -1)
             if (streamType == -1 ||
                 streamType == AudioManager.STREAM_MUSIC ||
-                streamType == AudioManager.STREAM_BLUETOOTH_SCO
+                streamType == 6
             ) {
                 val newVol = intent.getIntExtra("android.media.EXTRA_VOLUME_STREAM_VALUE", -1)
                 val oldVol = intent.getIntExtra("android.media.EXTRA_PREV_VOLUME_STREAM_VALUE", -1)
