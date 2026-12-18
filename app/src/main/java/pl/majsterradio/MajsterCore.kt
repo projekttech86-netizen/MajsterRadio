@@ -1,3 +1,7 @@
+MajsterRadio (K-2049) — Poprawki Joi (Krok 2 z 3): MajsterCore.kt
+
+Wklej poniższą kompletną zawartość do pliku app/src/main/java/pl/majsterradio/MajsterCore.kt (Ctrl + A ➔ Delete ➔ Ctrl + V na GitHubie).
+
 package pl.majsterradio
 
 import android.app.Notification
@@ -36,6 +40,7 @@ import android.os.Vibrator
 import android.os.VibratorManager
 import android.provider.Settings
 import android.util.Xml
+import android.view.KeyEvent
 import androidx.annotation.OptIn
 import androidx.core.app.NotificationCompat
 import androidx.media3.common.AudioAttributes
@@ -89,24 +94,62 @@ import kotlin.math.roundToInt
 import kotlin.math.sqrt
 
 /**
- * Odtwarzacz przekierowujący dla Android Auto i słuchawek Bluetooth.
- * Dotknięcie słuchawki Bluetooth działa wyłącznie jako standardowe Play/Pause (bez wywoływania Joi).
+ * Odtwarzacz przekierowujący dla Android Auto i słuchawek Bluetooth (Opcja A):
+ * - 1 klik słuchawki = standardowe Play/Pause (lub przerwanie aktywnej sesji Joi)
+ * - Szybki dwuklik (2x klik < 420 ms) = wybudzenie Joi (obsługuje również słuchawki TWS
+ *   wysyłające na OxygenOS 16 bezpośrednie komendy AVRCP pause() + play() zamiast KeyEvent).
  */
 @OptIn(UnstableApi::class)
 class MajsterAutoForwardingPlayer(
     exoPlayer: ExoPlayer,
-    @Suppress("UNUSED_PARAMETER") private val appContext: Context,
+    private val appContext: Context,
     @Suppress("UNUSED_PARAMETER") private val sessionProvider: () -> MediaLibraryService.MediaLibrarySession?
 ) : ForwardingPlayer(exoPlayer) {
 
-    @Volatile var lastHeadsetTriggerElapsedMs: Long = 0L
+    @Volatile var lastMediaButtonHandledElapsedMs: Long = 0L
+    @Volatile var internalAppTransportCallUntilMs: Long = 0L
+
+    private var lastExternalToggleElapsedMs: Long = 0L
+    private var wasPlayingBeforeFirstExternalTap: Boolean = false
 
     override fun play() {
+        if (interceptAvrcpHeadsetDoubleTap(isPlayCall = true)) return
         super.play()
     }
 
     override fun pause() {
+        if (interceptAvrcpHeadsetDoubleTap(isPlayCall = false)) return
         super.pause()
+    }
+
+    private fun interceptAvrcpHeadsetDoubleTap(isPlayCall: Boolean): Boolean {
+        val now = SystemClock.elapsedRealtime()
+        if (now < internalAppTransportCallUntilMs) return false
+        if (now - lastMediaButtonHandledElapsedMs < 650L) return false
+        if (RadioCommander.isCarUiMode(appContext)) return false
+        if (!RadioCommander.isExternalHeadsetOutputConnected(appContext)) return false
+
+        if (JoiAssistant.isSessionActive) {
+            lastExternalToggleElapsedMs = 0L
+            JoiAssistant.cancelActiveSession(appContext)
+            return true
+        }
+
+        val delta = now - lastExternalToggleElapsedMs
+        if (delta in 55L..430L) {
+            lastExternalToggleElapsedMs = 0L
+            if (wasPlayingBeforeFirstExternalTap && !wrappedPlayer.isPlaying) {
+                super.play()
+            } else if (!wasPlayingBeforeFirstExternalTap && wrappedPlayer.isPlaying) {
+                super.pause()
+            }
+            JoiAssistant.startVolumeHoldListen(appContext)
+            return true
+        }
+
+        wasPlayingBeforeFirstExternalTap = if (isPlayCall) false else wrappedPlayer.isPlaying
+        lastExternalToggleElapsedMs = now
+        return false
     }
 
     override fun getAvailableCommands(): Player.Commands =
@@ -142,22 +185,24 @@ class MajsterAutoForwardingPlayer(
 }
 
 /**
- * Obserwator przytrzymania przycisku Głośność+ (~1,5 s) w kieszeni przy wygaszonym ekranie
- * na OnePlus 15R (OxygenOS 16). Gdy ekran jest włączony, zdarzenie obsługuje MainActivity.
+ * Globalny detektor szybkiego dwukliku klawisza Vol+ LUB Vol- (2 kliknięcia w ~460 ms).
+ * Działa zarówno przy zgaszonym ekranie w kieszeni, jak i przy włączonym ekranie,
+ * gdy aplikacja jest zminimalizowana w tle (na OnePlus 15R / OxygenOS 16).
  */
-class K2049PocketVolUpHoldObserver(
+class K2049PocketVolumeDoubleClickObserver(
     private val appContext: Context,
-    private val onTriggerJoiHold: () -> Unit
+    private val onTriggerJoiDoubleClick: () -> Unit
 ) : ContentObserver(Handler(Looper.getMainLooper())) {
 
     private val audioManager = appContext.getSystemService(Context.AUDIO_SERVICE) as AudioManager
     private val powerManager = appContext.getSystemService(Context.POWER_SERVICE) as? PowerManager
+
     private var lastObservedVolume = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
-    private var holdBurstStartElapsed = 0L
-    private var holdStartBaseVolume = lastObservedVolume
-    private var consecutiveUpSteps = 0
-    private var lastStepElapsed = 0L
-    private var lastTriggeredElapsed = 0L
+    private var firstClickElapsedMs = 0L
+    private var firstClickDirection = 0
+    private var baseVolumeBeforeClicks = lastObservedVolume
+    private var lastTriggeredElapsedMs = 0L
+    private var ignoreSelfChangeUntilElapsedMs = 0L
     private var receiverRegistered = false
 
     private val volumeBroadcastReceiver = object : BroadcastReceiver() {
@@ -165,7 +210,9 @@ class K2049PocketVolUpHoldObserver(
             if (intent?.action == "android.media.VOLUME_CHANGED_ACTION") {
                 val streamType = intent.getIntExtra("android.media.EXTRA_VOLUME_STREAM_TYPE", -1)
                 if (streamType == -1 || streamType == AudioManager.STREAM_MUSIC) {
-                    evaluateVolumeStep()
+                    val newVol = intent.getIntExtra("android.media.EXTRA_VOLUME_STREAM_VALUE", -1)
+                    val prevVol = intent.getIntExtra("android.media.EXTRA_PREV_VOLUME_STREAM_VALUE", -1)
+                    evaluateVolumeEvent(newVol, prevVol)
                 }
             }
         }
@@ -200,44 +247,67 @@ class K2049PocketVolUpHoldObserver(
 
     override fun onChange(selfChange: Boolean) {
         super.onChange(selfChange)
-        evaluateVolumeStep()
+        evaluateVolumeEvent(-1, -1)
     }
 
-    private fun evaluateVolumeStep() {
-        val curVol = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
-        if (curVol == lastObservedVolume) return
-
+    private fun evaluateVolumeEvent(intentNewVol: Int, intentPrevVol: Int) {
         val now = SystemClock.elapsedRealtime()
-        val screenInteractive = runCatching { powerManager?.isInteractive == true }.getOrDefault(true)
-        if (screenInteractive || RadioCommander.isCarUiMode(appContext)) {
+        val curVol = if (intentNewVol >= 0) intentNewVol else audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
+
+        if (now < ignoreSelfChangeUntilElapsedMs || now < RadioCommander.internalVolumeChangeUntilMs) {
             lastObservedVolume = curVol
-            consecutiveUpSteps = 0
             return
         }
 
-        if (curVol > lastObservedVolume) {
-            if (consecutiveUpSteps == 0 || (now - lastStepElapsed) > 480L) {
-                consecutiveUpSteps = 1
-                holdBurstStartElapsed = now
-                holdStartBaseVolume = lastObservedVolume
-            } else {
-                consecutiveUpSteps++
-            }
-            lastStepElapsed = now
+        val screenInteractive = runCatching { powerManager?.isInteractive == true }.getOrDefault(true)
+        // Gdy MainActivity jest aktywna na wierzchu i ekran świeci, dwuklik obsługuje dispatchKeyEvent w MainActivity
+        if ((screenInteractive && RadioCommander.isMainUiInForeground) || RadioCommander.isCarUiMode(appContext)) {
             lastObservedVolume = curVol
+            firstClickDirection = 0
+            return
+        }
 
-            val heldDurationMs = now - holdBurstStartElapsed
-            if (consecutiveUpSteps >= 4 && heldDurationMs >= 1350L && (now - lastTriggeredElapsed) > 2500L) {
-                lastTriggeredElapsed = now
-                consecutiveUpSteps = 0
-                runCatching { audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, holdStartBaseVolume, 0) }
-                lastObservedVolume = holdStartBaseVolume
-                vibrateConfirmation()
-                onTriggerJoiHold()
-            }
-        } else {
+        val maxVol = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
+        val refPrev = if (intentPrevVol >= 0) intentPrevVol else lastObservedVolume
+        val delta = curVol - refPrev
+
+        val direction = when {
+            delta > 0 -> 1
+            delta < 0 -> -1
+            intentNewVol >= 0 && curVol >= maxVol && firstClickDirection == 1 -> 1
+            intentNewVol >= 0 && curVol <= 0 && firstClickDirection == -1 -> -1
+            else -> 0
+        }
+
+        if (direction == 0) {
             lastObservedVolume = curVol
-            consecutiveUpSteps = 0
+            return
+        }
+
+        // Odrzucenie gwałtownego skoku (np. suwak na ekranie zmieniony jednym ruchem o >= 4 stopnie)
+        if (abs(delta) >= 4) {
+            lastObservedVolume = curVol
+            firstClickDirection = 0
+            return
+        }
+
+        lastObservedVolume = curVol
+        val elapsedSinceFirst = now - firstClickElapsedMs
+
+        if (firstClickDirection == direction && elapsedSinceFirst in 45L..480L && (now - lastTriggeredElapsedMs) > 1200L) {
+            lastTriggeredElapsedMs = now
+            firstClickDirection = 0
+            firstClickElapsedMs = 0L
+            ignoreSelfChangeUntilElapsedMs = now + 420L
+            val restoreVol = baseVolumeBeforeClicks.coerceIn(0, maxVol)
+            runCatching { audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, restoreVol, 0) }
+            lastObservedVolume = restoreVol
+            vibrateConfirmation()
+            onTriggerJoiDoubleClick()
+        } else {
+            firstClickDirection = direction
+            firstClickElapsedMs = now
+            baseVolumeBeforeClicks = refPrev.coerceIn(0, maxVol)
         }
     }
 
@@ -245,15 +315,15 @@ class K2049PocketVolUpHoldObserver(
         runCatching {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 val vm = appContext.getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as? VibratorManager
-                vm?.defaultVibrator?.vibrate(VibrationEffect.createOneShot(60L, VibrationEffect.DEFAULT_AMPLITUDE))
+                vm?.defaultVibrator?.vibrate(VibrationEffect.createOneShot(55L, VibrationEffect.DEFAULT_AMPLITUDE))
             } else {
                 @Suppress("DEPRECATION")
                 val v = appContext.getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                    v?.vibrate(VibrationEffect.createOneShot(60L, VibrationEffect.DEFAULT_AMPLITUDE))
+                    v?.vibrate(VibrationEffect.createOneShot(55L, VibrationEffect.DEFAULT_AMPLITUDE))
                 } else {
                     @Suppress("DEPRECATION")
-                    v?.vibrate(60L)
+                    v?.vibrate(55L)
                 }
             }
         }
@@ -281,6 +351,10 @@ object RadioCommander {
     var appContext: Context? = null
     var player: ExoPlayer? = null
     private var sessionControllerFuture: ListenableFuture<MediaController>? = null
+    internal var forwardingPlayerRef: MajsterAutoForwardingPlayer? = null
+
+    @Volatile var isMainUiInForeground: Boolean = false
+    @Volatile var internalVolumeChangeUntilMs: Long = 0L
 
     var channelTitle: String = "Terminal K-2049"
     var statusDetail: String = "Gotowy do odbioru HD"
@@ -383,6 +457,7 @@ object RadioCommander {
             registerForestNetworkRecoveryWatcher(app)
             OnlineCatalogRepository.warmUpInBackground(app)
             JoiAssistant.init(app)
+            mainHandler.post { ensurePlaybackServiceRunning() }
             mainHandler.postDelayed(progressSaveRunnable, 2000L)
         }
     }
@@ -599,6 +674,7 @@ object RadioCommander {
             if (exo?.isPlaying == true && hasBluetoothHeadsetConnected(c)) {
                 pausedForActiveJoi = true
                 saveSnapshotNow()
+                forwardingPlayerRef?.internalAppTransportCallUntilMs = SystemClock.elapsedRealtime() + 350L
                 exo.pause()
             }
         }
@@ -640,7 +716,10 @@ object RadioCommander {
             if (exo != null) {
                 runCatching { exo.setPreferredAudioDevice(btOut) }
                 exo.volume = currentExoGainForState()
-                if (shouldResume && exo.currentMediaItem != null && !exo.isPlaying) exo.play()
+                if (shouldResume && exo.currentMediaItem != null && !exo.isPlaying) {
+                    forwardingPlayerRef?.internalAppTransportCallUntilMs = SystemClock.elapsedRealtime() + 350L
+                    exo.play()
+                }
                 notifyUiState(c)
             }
         }
@@ -713,8 +792,6 @@ object RadioCommander {
             .setConnectTimeoutMs(12000)
             .setReadTimeoutMs(18000)
 
-        // KLUCZOWE DLA OFFLINE: DefaultDataSource obsługuje zarówno lokalne pliki file:///
-        // (FileDataSource) jak i strumienie http/https (przez nasz httpFactory).
         val dataSourceFactory = DefaultDataSource.Factory(context.applicationContext, httpFactory)
 
         val loadControl = DefaultLoadControl.Builder()
@@ -781,7 +858,6 @@ object RadioCommander {
                 val failedUri = exo.currentMediaItem?.localConfiguration?.uri?.toString().orEmpty()
 
                 if (pod != null && ep != null) {
-                    // 1. Gdyby lokalny plik file:// był uszkodzony, a jest internet — płynnie przełącz na strumień online
                     if (failedUri.startsWith("file:") && ep.audioUrl.startsWith("http") && hasActiveInternet(context.applicationContext)) {
                         val saved = PodcastHistoryStore.getForEpisode(context.applicationContext, ep.audioUrl, ep.title)
                         val resumePos = if (saved != null && !saved.isCompleted) saved.positionMs else 0L
@@ -801,7 +877,6 @@ object RadioCommander {
                         return
                     }
 
-                    // 2. Jeśli padł strumień sieciowy, a odcinek leży na dysku Offline — przełącz na plik lokalny
                     if (!failedUri.startsWith("file:")) {
                         val localFallback = MajsterOfflineStore.getLocalFile(context.applicationContext, ep.audioUrl)
                         if (localFallback != null) {
@@ -842,12 +917,6 @@ object RadioCommander {
         return exo
     }
 
-    /**
-     * Obsługa zakończenia odcinka:
-     * 1. Oznacza bieżący odcinek jako Ukończony (✓ 100%).
-     * 2. Jeśli w ustawieniach włączone jest Auto-odtwarzanie, uruchamia kolejny odcinek
-     *    chronologicznie do przodu (starszy -> nowszy, np. odc. 12 -> 13), lub kolejny z Offline bez zasięgu.
-     */
     private fun handlePodcastEpisodeEnded() {
         if (handlingEpisodeEndedGuard) return
         val ctx = appContext ?: return
@@ -905,8 +974,6 @@ object RadioCommander {
     ): Pair<PodcastPreset, EpisodeItem>? {
         val onlineAvailable = hasActiveInternet(ctx)
 
-        // Lista z RSS jest posortowana od najnowszego (indeks 0) do najstarszego (indeks N-1).
-        // Kolejny chronologicznie (starszy -> nowszy) to indeks curIdx - 1 (w górę listy).
         val rssEpisodes = if (onlineAvailable) {
             fetchPodcastEpisodesList(pod, maxCount = 80)
         } else {
@@ -990,7 +1057,7 @@ object RadioCommander {
         }
     }
 
-    private fun ensurePlaybackServiceRunning() {
+    fun ensurePlaybackServiceRunning() {
         val ctx = appContext ?: return
         val existing = sessionControllerFuture
         if (existing != null && (!existing.isDone || runCatching { existing.get().isConnected }.getOrDefault(false))) return
@@ -1037,6 +1104,7 @@ object RadioCommander {
                     am.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_UNMUTE, 0)
                 }
 
+                internalVolumeChangeUntilMs = SystemClock.elapsedRealtime() + 450L
                 val flags = if (showSystemUi) AudioManager.FLAG_SHOW_UI else 0
                 am.setStreamVolume(AudioManager.STREAM_MUSIC, targetStep, flags)
                 finalFraction = (targetStep.toFloat() / maxSteps.toFloat()).coerceIn(0f, 1f)
@@ -1248,6 +1316,7 @@ object RadioCommander {
 
         val itemMediaId = mediaIdOverride.ifBlank { url }
         val item = buildPlayableMediaItem(itemMediaId, url, title, sub, currentArtBytes, artUrl, description, stationOrShow, isPodcast)
+        forwardingPlayerRef?.internalAppTransportCallUntilMs = SystemClock.elapsedRealtime() + 400L
         if (seekMs > 3000L) {
             exo.setMediaItem(item, seekMs)
         } else {
@@ -1273,6 +1342,7 @@ object RadioCommander {
         pausedForActiveJoi = false
         mainHandler.post {
             saveSnapshotNow()
+            forwardingPlayerRef?.internalAppTransportCallUntilMs = SystemClock.elapsedRealtime() + 350L
             player?.pause()
             statusDetail = "Wstrzymano transmisję"
             notifyUiState()
@@ -1288,6 +1358,7 @@ object RadioCommander {
             val exo = ensurePlayer(c)
             forceNormalBluetoothAudioMode(c)
             syncPreferredBluetoothDeviceOnPlayer()
+            forwardingPlayerRef?.internalAppTransportCallUntilMs = SystemClock.elapsedRealtime() + 350L
             if (exo.currentMediaItem != null) {
                 if (exo.playbackState == Player.STATE_ENDED) {
                     exo.seekTo(0L)
@@ -1961,12 +2032,22 @@ object RadioCommander {
 class PlaybackService : MediaLibraryService() {
     private var mediaLibrarySession: MediaLibraryService.MediaLibrarySession? = null
     private lateinit var forwardingPlayer: MajsterAutoForwardingPlayer
-    private var pocketVolUpObserver: K2049PocketVolUpHoldObserver? = null
+    private var pocketVolumeDoubleClickObserver: K2049PocketVolumeDoubleClickObserver? = null
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val mainHandler = Handler(Looper.getMainLooper())
     private val searchResultsCache = ConcurrentHashMap<String, List<MediaItem>>()
 
+    // Obsługa słuchawek Bluetooth — Opcja A (1 klik = Play/Pause, 2x klik = Joi)
+    private var headsetTapCount: Int = 0
+    private var lastHeadsetTapDownElapsedMs: Long = 0L
+    private val pendingSingleHeadsetTapRunnable = Runnable {
+        headsetTapCount = 0
+        RadioCommander.togglePlayPause(applicationContext)
+    }
+
     companion object {
+        private const val HEADSET_DOUBLE_TAP_WINDOW_MS = 400L
+
         private const val ROOT_ID = "root_majster_auto"
         private const val TAB_FAV_RADIOS = "tab_fav_radios"
         private const val TAB_RECENT_RADIOS = "tab_recent_radios"
@@ -1994,8 +2075,9 @@ class PlaybackService : MediaLibraryService() {
         super.onCreate()
         val rawPlayer = RadioCommander.ensurePlayer(this)
         forwardingPlayer = MajsterAutoForwardingPlayer(rawPlayer, applicationContext) { mediaLibrarySession }
+        RadioCommander.forwardingPlayerRef = forwardingPlayer
 
-        pocketVolUpObserver = K2049PocketVolUpHoldObserver(applicationContext) {
+        pocketVolumeDoubleClickObserver = K2049PocketVolumeDoubleClickObserver(applicationContext) {
             JoiAssistant.startVolumeHoldListen(applicationContext)
         }.also { it.register() }
 
@@ -2042,6 +2124,50 @@ class PlaybackService : MediaLibraryService() {
             }
 
             override fun onMediaButtonEvent(session: MediaSession, controllerInfo: MediaSession.ControllerInfo, intent: Intent): Boolean {
+                val isCarController = RadioCommander.isCarUiMode(this@PlaybackService) ||
+                    controllerInfo.packageName.lowercase(Locale.ROOT).let { it.contains("gearhead") || it.contains("car") }
+
+                if (!isCarController) {
+                    @Suppress("DEPRECATION")
+                    val keyEvent: KeyEvent? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                        intent.getParcelableExtra(Intent.EXTRA_KEY_EVENT, KeyEvent::class.java)
+                    } else {
+                        intent.getParcelableExtra(Intent.EXTRA_KEY_EVENT)
+                    }
+
+                    val code = keyEvent?.keyCode ?: 0
+                    val isHeadsetPlayPauseKey = code == KeyEvent.KEYCODE_HEADSETHOOK ||
+                        code == KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE ||
+                        code == KeyEvent.KEYCODE_MEDIA_PLAY ||
+                        code == KeyEvent.KEYCODE_MEDIA_PAUSE
+
+                    if (keyEvent != null && isHeadsetPlayPauseKey) {
+                        val now = SystemClock.elapsedRealtime()
+                        forwardingPlayer.lastMediaButtonHandledElapsedMs = now
+
+                        if (keyEvent.action == KeyEvent.ACTION_DOWN && keyEvent.repeatCount == 0) {
+                            if (JoiAssistant.isSessionActive) {
+                                mainHandler.removeCallbacks(pendingSingleHeadsetTapRunnable)
+                                headsetTapCount = 0
+                                JoiAssistant.cancelActiveSession(applicationContext)
+                                return true
+                            }
+
+                            if (headsetTapCount == 1 && (now - lastHeadsetTapDownElapsedMs) <= HEADSET_DOUBLE_TAP_WINDOW_MS) {
+                                mainHandler.removeCallbacks(pendingSingleHeadsetTapRunnable)
+                                headsetTapCount = 0
+                                lastHeadsetTapDownElapsedMs = 0L
+                                JoiAssistant.startVolumeHoldListen(applicationContext)
+                            } else {
+                                headsetTapCount = 1
+                                lastHeadsetTapDownElapsedMs = now
+                                mainHandler.removeCallbacks(pendingSingleHeadsetTapRunnable)
+                                mainHandler.postDelayed(pendingSingleHeadsetTapRunnable, HEADSET_DOUBLE_TAP_WINDOW_MS)
+                            }
+                        }
+                        return true
+                    }
+                }
                 return super.onMediaButtonEvent(session, controllerInfo, intent)
             }
 
@@ -2630,8 +2756,12 @@ class PlaybackService : MediaLibraryService() {
     override fun onGetSession(controllerInfo: MediaSession.ControllerInfo): MediaLibrarySession? = mediaLibrarySession
 
     override fun onDestroy() {
-        pocketVolUpObserver?.unregister()
-        pocketVolUpObserver = null
+        mainHandler.removeCallbacks(pendingSingleHeadsetTapRunnable)
+        pocketVolumeDoubleClickObserver?.unregister()
+        pocketVolumeDoubleClickObserver = null
+        if (RadioCommander.forwardingPlayerRef === forwardingPlayer) {
+            RadioCommander.forwardingPlayerRef = null
+        }
         RadioCommander.onAutoCatalogChanged = null
         mediaLibrarySession?.run { release(); mediaLibrarySession = null }
         super.onDestroy()
@@ -2686,9 +2816,9 @@ class VoiceGuardService : Service() {
         }
 
         fun getSensitivityDescription(level: Int = guardSensitivity): String = when (level.coerceIn(1, 5)) {
-            1 -> "Poziom 1/5 (Bardzo niska) — Remont, warsztat, stuknięcia narzędzi i głośne auto. Maksymalny filtr uderzeń."
-            2 -> "Poziom 2/5 (Niska) — Jazda miejska i hałaśliwe otoczenie. Odporność na hałas tła."
-            3 -> "Poziom 3/5 (Standardowa) — Zbalansowany próg nasłuchu z filtrem stuknięć do codziennego użytku."
+            1 -> "Poziom 1/5 (Bardzo niska) — Remont, telewizor w tle, głośne auto. Maksymalny filtr tła."
+            2 -> "Poziom 2/5 (Niska) — Jazda miejska i rozmowy/TV w tle. Podwyższona odporność na głosy z oddali."
+            3 -> "Poziom 3/5 (Standardowa) — Zbalansowany próg nasłuchu z adaptacyjnym filtrem telewizora i stuknięć."
             4 -> "Poziom 4/5 (Wysoka) — Dom lub biuro. Wyłapuje spokojny głos z większej odległości."
             else -> "Poziom 5/5 (Maksymalna) — Cichy pokój lub noc. Reaguje nawet na ciche zawołanie „Joi”."
         }
@@ -2709,6 +2839,7 @@ class VoiceGuardService : Service() {
     override fun onCreate() {
         super.onCreate()
         RadioCommander.init(this)
+        RadioCommander.ensurePlaybackServiceRunning()
         getSensitivity(this)
         val chId = "k2049_guard_channel"
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -2719,7 +2850,7 @@ class VoiceGuardService : Service() {
         val pi = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE)
         val notif: Notification = NotificationCompat.Builder(this, chId)
             .setContentTitle("K-2049 • Joi czuwa w tle")
-            .setContentText("Powiedz „Joi” lub przytrzymaj Głośność+ przez 1,5 s")
+            .setContentText("Powiedz „Joi”, kliknij 2× Vol+/Vol- lub 2× słuchawkę")
             .setSmallIcon(android.R.drawable.ic_btn_speak_now)
             .setContentIntent(pi)
             .setOngoing(true)
@@ -2755,14 +2886,20 @@ class VoiceGuardService : Service() {
         }
     }
 
+    /**
+     * Pętla czuwania z filtrem stuknięć oraz adaptacyjnym tłumieniem telewizora/radia w tle:
+     * gdy weryfikacja cicha (WAKE_VERIFY) odrzuci mowę z TV bez hasła „Joi”, próg tła (rollingFloor)
+     * podnosi się ponad głośność telewizora i aktywuje krótki cooldown, eliminując ciągłe wybudzenia.
+     */
     private fun startStandbyLoop() {
         workerThread = Thread {
             val sr = 16000
             val frameSamples = 512
             val minBuf = AudioRecord.getMinBufferSize(sr, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT).coerceAtLeast(3200)
             val frame = ShortArray(frameSamples)
-            var rollingFloor = 0.016f
+            var rollingFloor = 0.018f
             var activeSessionObservedSinceMs = 0L
+            var consecutiveTvRejects = 0
 
             while (running && !Thread.currentThread().isInterrupted) {
                 if (JoiAssistant.isSessionActive) {
@@ -2810,11 +2947,13 @@ class VoiceGuardService : Service() {
                 val ns = runCatching { if (NoiseSuppressor.isAvailable()) NoiseSuppressor.create(rec.audioSessionId)?.apply { enabled = true } else null }.getOrNull()
 
                 var triggeredWake = false
+                var triggerRmsSnapshot = rollingFloor
                 try {
                     rec.startRecording()
                     updateGuardUi("AKTYWNY (CZUŁOŚĆ $guardSensitivity/5) • POWIEDZ „JOI”")
                     var speechFrames = 0
                     var impactHoldoffFrames = 0
+                    var quietFrames = 0
                     var prevRms = rollingFloor
 
                     while (running && !Thread.currentThread().isInterrupted && !JoiAssistant.isSessionActive) {
@@ -2841,27 +2980,23 @@ class VoiceGuardService : Service() {
                         val zcrRatio = zeroCrossings.toFloat() / n.toFloat()
 
                         val sens = guardSensitivity.coerceIn(1, 5)
-                        val floorMult = when (sens) {
-                            1 -> 4.30f; 2 -> 3.55f; 3 -> 2.85f; 4 -> 2.15f; else -> 1.65f
-                        }
+                        val tvPenaltyBoost = 1f + (consecutiveTvRejects.coerceAtMost(4) * 0.22f)
+                        val floorMult = (when (sens) {
+                            1 -> 4.35f; 2 -> 3.60f; 3 -> 2.90f; 4 -> 2.20f; else -> 1.70f
+                        }) * tvPenaltyBoost
+
                         val minThresh = when (sens) {
-                            1 -> 0.068f; 2 -> 0.048f; 3 -> 0.032f; 4 -> 0.020f; else -> 0.013f
+                            1 -> 0.070f; 2 -> 0.050f; 3 -> 0.034f; 4 -> 0.022f; else -> 0.014f
                         }
                         val maxThresh = when (sens) {
-                            1 -> 0.165f; 2 -> 0.135f; 3 -> 0.105f; 4 -> 0.082f; else -> 0.065f
+                            1 -> 0.185f; 2 -> 0.155f; 3 -> 0.130f; 4 -> 0.098f; else -> 0.078f
                         }
-                        val requiredFrames = when (sens) {
-                            1 -> 7
-                            2 -> 6
-                            3 -> 5
-                            4 -> 4
-                            else -> 3
-                        }
+                        val requiredFrames = (when (sens) {
+                            1 -> 8; 2 -> 7; 3 -> 6; 4 -> 5; else -> 4
+                        }) + (if (consecutiveTvRejects >= 2) 2 else 0)
+
                         val maxVoiceCrest = when (sens) {
-                            1 -> 3.95f
-                            2 -> 4.25f
-                            3 -> 4.60f
-                            else -> 5.10f
+                            1 -> 3.95f; 2 -> 4.25f; 3 -> 4.60f; else -> 5.10f
                         }
 
                         val triggerThreshold = (rollingFloor * floorMult).coerceIn(minThresh, maxThresh)
@@ -2882,18 +3017,29 @@ class VoiceGuardService : Service() {
                             continue
                         }
 
-                        val isPlausibleVowelBand = zcrRatio in 0.020f..0.25f && crestFactor <= maxVoiceCrest
+                        val isPlausibleVowelBand = zcrRatio in 0.020f..0.24f && crestFactor <= maxVoiceCrest
 
+                        // Wymagamy wyraźnego skoku energii blisko mikrofonu ponad tło z telewizora
                         if (rms > triggerThreshold && isPlausibleVowelBand) {
+                            quietFrames = 0
                             speechFrames++
                             if (speechFrames >= requiredFrames) {
                                 triggeredWake = true
+                                triggerRmsSnapshot = rms
                                 break
                             }
                         } else {
                             speechFrames = (speechFrames - 2).coerceAtLeast(0)
-                            if (rms < triggerThreshold * 1.12f) {
-                                rollingFloor = (rollingFloor * 0.96f + rms * 0.04f).coerceIn(0.008f, 0.075f)
+                            if (rms < triggerThreshold * 0.92f) {
+                                quietFrames++
+                                // Gdy w pokoju zapadnie cisza (~6 sekund), zdejmujemy blokadę po telewizorze
+                                if (quietFrames > 190 && consecutiveTvRejects > 0) {
+                                    consecutiveTvRejects = 0
+                                    quietFrames = 0
+                                }
+                            }
+                            if (rms < triggerThreshold * 1.18f) {
+                                rollingFloor = (rollingFloor * 0.94f + rms * 0.06f).coerceIn(0.009f, 0.105f)
                             }
                         }
                         prevRms = rms
@@ -2907,12 +3053,18 @@ class VoiceGuardService : Service() {
                 }
 
                 if (triggeredWake && running && !JoiAssistant.isSessionActive) {
-                    updateGuardUi("SPRAWDZAM HASŁO „JOI”...")
+                    val transcriptBeforeVerify = JoiAssistant.lastTranscript
+                    val verifyStartedAt = SystemClock.elapsedRealtime()
                     RadioCommander.forceNormalBluetoothAudioMode(applicationContext)
                     JoiAssistant.onBackgroundWakeDetected(applicationContext)
-                    try { Thread.sleep(450) } catch (_: InterruptedException) { break }
+                    try { Thread.sleep(380) } catch (_: InterruptedException) { break }
+
+                    var wokeConfirmedJoi = false
                     while (running && JoiAssistant.isSessionActive) {
                         val now = SystemClock.elapsedRealtime()
+                        if (JoiAssistant.isSpeaking || JoiAssistant.lastTranscript != transcriptBeforeVerify) {
+                            wokeConfirmedJoi = true
+                        }
                         if (activeSessionObservedSinceMs == 0L) activeSessionObservedSinceMs = now
                         if (now - activeSessionObservedSinceMs > 18_000L) {
                             JoiAssistant.cancelActiveSession(applicationContext)
@@ -2922,7 +3074,20 @@ class VoiceGuardService : Service() {
                         try { Thread.sleep(150) } catch (_: InterruptedException) { break }
                     }
                     activeSessionObservedSinceMs = 0L
-                    try { Thread.sleep(400) } catch (_: InterruptedException) { break }
+
+                    val verifyElapsed = SystemClock.elapsedRealtime() - verifyStartedAt
+                    if (wokeConfirmedJoi || JoiAssistant.lastTranscript != transcriptBeforeVerify) {
+                        consecutiveTvRejects = 0
+                        try { Thread.sleep(400) } catch (_: InterruptedException) { break }
+                    } else {
+                        // Odrzucono mowę tła (np. telewizor bez słowa „Joi”) -> adaptacja progu i cooldown
+                        consecutiveTvRejects = (consecutiveTvRejects + 1).coerceAtMost(5)
+                        rollingFloor = max(rollingFloor, triggerRmsSnapshot * 0.85f).coerceIn(0.015f, 0.110f)
+                        val cooldownMs = if (verifyElapsed < 7_500L) {
+                            (1500L + consecutiveTvRejects * 850L).coerceAtMost(4_800L)
+                        } else 900L
+                        try { Thread.sleep(cooldownMs) } catch (_: InterruptedException) { break }
+                    }
                 }
             }
         }.apply { start() }
