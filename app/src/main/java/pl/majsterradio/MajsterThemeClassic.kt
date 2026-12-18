@@ -29,6 +29,7 @@ import kotlin.math.sin
 object K2049ThemePrefs {
     private const val PREFS_NAME = "k2049_ui_prefs_v1"
     private const val KEY_UI_THEME = "selected_ui_theme"
+    private const val KEY_AUTO_PLAY_NEXT_EPISODE = "auto_play_next_podcast_ep"
 
     fun getTheme(context: Context): K2049UiTheme {
         val raw = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -42,6 +43,17 @@ object K2049ThemePrefs {
             .putString(KEY_UI_THEME, theme.name)
             .apply()
     }
+
+    fun isAutoPlayNextEpisodeEnabled(context: Context): Boolean =
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getBoolean(KEY_AUTO_PLAY_NEXT_EPISODE, true)
+
+    fun setAutoPlayNextEpisodeEnabled(context: Context, enabled: Boolean) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(KEY_AUTO_PLAY_NEXT_EPISODE, enabled)
+            .apply()
+    }
 }
 
 object K2049ClassicPalette {
@@ -52,6 +64,7 @@ object K2049ClassicPalette {
     const val ACCENT_AMBER = "#FF9800"
     const val ACCENT_AMBER_BRIGHT = "#FFA726"
     const val ACCENT_CYAN = "#00DCEB"
+    const val ACCENT_GREEN = "#34D399"
     const val TEXT_PRIMARY = "#F8FAFC"
     const val TEXT_SECONDARY = "#94A3B8"
 
@@ -218,6 +231,7 @@ class K2049SettingsModalView(
 ) : FrameLayout(context) {
 
     private val cardHost: LinearLayout
+    private var confirmClearOfflineArmed: Boolean = false
 
     init {
         setBackgroundColor(Color.parseColor("#CC03060C"))
@@ -376,8 +390,8 @@ class K2049SettingsModalView(
             }
         )
 
-        val guardSectionTv = TextView(context).apply {
-            text = "CZUŁOŚĆ NASŁUCHU W TLE (JOI)"
+        val podcastSectionTv = TextView(context).apply {
+            text = "ODTWARZANIE PODCASTÓW I PAMIĘĆ OFFLINE"
             setTextColor(Color.parseColor(if (classic) K2049ClassicPalette.ACCENT_CYAN else K2049HudPalette.ACCENT_CYAN_SOFT))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
             typeface = Typeface.DEFAULT_BOLD
@@ -390,9 +404,233 @@ class K2049SettingsModalView(
                 bottomMargin = K2049ClassicPalette.dp(context, 10)
             }
         }
+        cardHost.addView(podcastSectionTv)
+
+        cardHost.addView(buildPodcastPlaybackPanel(classicModal = classic))
+
+        val guardSectionTv = TextView(context).apply {
+            text = "CZUŁOŚĆ NASŁUCHU W TLE (JOI)"
+            setTextColor(Color.parseColor(if (classic) K2049ClassicPalette.ACCENT_CYAN else K2049HudPalette.ACCENT_CYAN_SOFT))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            typeface = Typeface.DEFAULT_BOLD
+            letterSpacing = 0.07f
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply {
+                topMargin = K2049ClassicPalette.dp(context, 14)
+                bottomMargin = K2049ClassicPalette.dp(context, 10)
+            }
+        }
         cardHost.addView(guardSectionTv)
 
         cardHost.addView(buildGuardSensitivityPanel(classicModal = classic))
+    }
+
+    private fun buildPodcastPlaybackPanel(classicModal: Boolean): View {
+        val autoPlayEnabled = K2049ThemePrefs.isAutoPlayNextEpisodeEnabled(context)
+        val offlineEntries = MajsterOfflineStore.getAllEntries(context)
+        val offlineCount = offlineEntries.size
+        val offlineSizeStr = MajsterOfflineStore.formatSizeMb(MajsterOfflineStore.getTotalStorageBytes(context))
+
+        val wrapper = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+        }
+
+        val autoRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            val p = K2049ClassicPalette.dp(context, 13)
+            setPadding(p, p, p, p)
+            background = if (classicModal) {
+                if (autoPlayEnabled) {
+                    K2049ClassicPalette.roundedShape(
+                        context,
+                        fillHex = "#152331",
+                        strokeHex = K2049ClassicPalette.ACCENT_CYAN,
+                        strokeWidthDp = 1.3f,
+                        radiusDp = 14f
+                    )
+                } else {
+                    K2049ClassicPalette.roundedShape(
+                        context,
+                        fillHex = K2049ClassicPalette.BG_CARD,
+                        strokeHex = K2049ClassicPalette.BORDER_SUBTLE,
+                        strokeWidthDp = 1f,
+                        radiusDp = 14f
+                    )
+                }
+            } else {
+                if (autoPlayEnabled) {
+                    K2049HudPalette.frame(
+                        context,
+                        fillTopHex = "#0E2638",
+                        fillBottomHex = "#081420",
+                        strokeHex = "#00DCEB",
+                        glowHex = K2049HudPalette.ACCENT_CYAN,
+                        bracketHex = "#7DD3FC",
+                        cutDp = 9f,
+                        insetDp = 2.5f,
+                        glowStrength = 0.65f
+                    )
+                } else {
+                    K2049HudPalette.frame(
+                        context,
+                        fillTopHex = "#0B1624",
+                        fillBottomHex = "#08101B",
+                        strokeHex = "#1B425E",
+                        glowHex = K2049HudPalette.ACCENT_CYAN,
+                        bracketHex = "#2989A8",
+                        cutDp = 9f,
+                        insetDp = 2.5f,
+                        glowStrength = 0.2f
+                    )
+                }
+            }
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply {
+                bottomMargin = K2049ClassicPalette.dp(context, 8)
+            }
+            setOnClickListener {
+                confirmClearOfflineArmed = false
+                K2049ThemePrefs.setAutoPlayNextEpisodeEnabled(context, !autoPlayEnabled)
+                rebuildModalContent(currentTheme)
+            }
+        }
+
+        val autoTextCol = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                rightMargin = K2049ClassicPalette.dp(context, 10)
+            }
+        }
+
+        val autoTitleTv = TextView(context).apply {
+            text = "Auto-odtwarzanie kolejnego odcinka"
+            setTextColor(
+                Color.parseColor(
+                    if (autoPlayEnabled) "#E0F7FA" else K2049ClassicPalette.TEXT_PRIMARY
+                )
+            )
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f)
+            typeface = Typeface.DEFAULT_BOLD
+        }
+
+        val autoSubTv = TextView(context).apply {
+            text = "Po zakończeniu odcinka automatycznie uruchamia następny chronologicznie (np. odc. 12 ➔ 13) lub kolejny pobrany w trybie Offline."
+            setTextColor(Color.parseColor(K2049ClassicPalette.TEXT_SECONDARY))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setLineSpacing(K2049ClassicPalette.dpF(context, 1.5f), 1.04f)
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply {
+                topMargin = K2049ClassicPalette.dp(context, 3)
+            }
+        }
+
+        autoTextCol.addView(autoTitleTv)
+        autoTextCol.addView(autoSubTv)
+        autoRow.addView(autoTextCol)
+
+        val autoBadgeTv = TextView(context).apply {
+            text = if (autoPlayEnabled) "● WŁĄCZONE" else "○ WYŁĄCZONE"
+            setTextColor(
+                Color.parseColor(
+                    if (autoPlayEnabled) K2049ClassicPalette.ACCENT_CYAN else K2049ClassicPalette.TEXT_SECONDARY
+                )
+            )
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            typeface = Typeface.create("sans-serif-condensed", Typeface.BOLD)
+            letterSpacing = 0.05f
+        }
+        autoRow.addView(autoBadgeTv)
+        wrapper.addView(autoRow)
+
+        val offlineInfoRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            val pH = K2049ClassicPalette.dp(context, 13)
+            val pV = K2049ClassicPalette.dp(context, 10)
+            setPadding(pH, pV, pH, pV)
+            background = if (classicModal) {
+                K2049ClassicPalette.roundedShape(
+                    context,
+                    fillHex = K2049ClassicPalette.BG_CARD,
+                    strokeHex = K2049ClassicPalette.BORDER_SUBTLE,
+                    strokeWidthDp = 1f,
+                    radiusDp = 12f
+                )
+            } else {
+                K2049HudPalette.frame(
+                    context,
+                    fillTopHex = "#09131F",
+                    fillBottomHex = "#070E17",
+                    strokeHex = "#1A3F5A",
+                    glowHex = K2049HudPalette.ACCENT_CYAN,
+                    bracketHex = "#2989A8",
+                    cutDp = 8f,
+                    insetDp = 2f,
+                    glowStrength = 0.2f
+                )
+            }
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+        }
+
+        val storageTv = TextView(context).apply {
+            text = if (offlineCount > 0) {
+                "Pobrane odcinki Offline: $offlineCount • $offlineSizeStr"
+            } else {
+                "Pamięć Offline: brak pobranych odcinków (0 MB)"
+            }
+            setTextColor(Color.parseColor(K2049ClassicPalette.TEXT_SECONDARY))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        offlineInfoRow.addView(storageTv)
+
+        if (offlineCount > 0) {
+            val clearBtn = TextView(context).apply {
+                text = if (confirmClearOfflineArmed) "POTWIERDŹ USUNIĘCIE" else "WYCZYŚĆ"
+                setTextColor(
+                    Color.parseColor(
+                        if (confirmClearOfflineArmed) "#FF5252" else "#FFB74D"
+                    )
+                )
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+                typeface = Typeface.create("sans-serif-condensed", Typeface.BOLD)
+                letterSpacing = 0.04f
+                setPadding(
+                    K2049ClassicPalette.dp(context, 10),
+                    K2049ClassicPalette.dp(context, 5),
+                    K2049ClassicPalette.dp(context, 6),
+                    K2049ClassicPalette.dp(context, 5)
+                )
+                setOnClickListener {
+                    if (!confirmClearOfflineArmed) {
+                        confirmClearOfflineArmed = true
+                        rebuildModalContent(currentTheme)
+                    } else {
+                        confirmClearOfflineArmed = false
+                        MajsterOfflineStore.clearAllDownloads(context)
+                        rebuildModalContent(currentTheme)
+                    }
+                }
+            }
+            offlineInfoRow.addView(clearBtn)
+        }
+
+        wrapper.addView(offlineInfoRow)
+        return wrapper
     }
 
     private fun buildGuardSensitivityPanel(classicModal: Boolean): View {
@@ -600,6 +838,7 @@ class K2049SettingsModalView(
                 }
 
                 setOnClickListener {
+                    confirmClearOfflineArmed = false
                     RadioCommander.setGuardSensitivity(context, lvl)
                     rebuildModalContent(currentTheme)
                 }
@@ -674,7 +913,10 @@ class K2049SettingsModalView(
             ).apply {
                 bottomMargin = K2049ClassicPalette.dp(context, 10)
             }
-            setOnClickListener { onClick() }
+            setOnClickListener {
+                confirmClearOfflineArmed = false
+                onClick()
+            }
         }
 
         val textCol = LinearLayout(context).apply {
@@ -923,6 +1165,190 @@ class K2049EpisodePlayButtonView(
             iconPath.close()
         }
         canvas.drawPath(iconPath, iconPaint)
+    }
+}
+
+class K2049EpisodeProgressBarView(
+    context: Context,
+    private val classicStyle: Boolean = false
+) : View(context) {
+    private val density = resources.displayMetrics.density
+    private val trackRect = RectF()
+    private val fillRect = RectF()
+
+    private val trackPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+        color = if (classicStyle) Color.parseColor("#243244") else Color.parseColor("#163147")
+    }
+    private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+        color = Color.parseColor("#00DCEB")
+    }
+    private val glowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+        color = Color.parseColor("#4400DCEB")
+    }
+
+    private var fraction: Float = 0f
+
+    fun setProgressState(progressFraction: Float, isCompleted: Boolean, accentHex: String = "#00DCEB") {
+        val clamped = if (isCompleted) 1f else progressFraction.coerceIn(0f, 1f)
+        val targetColor = if (isCompleted) {
+            Color.parseColor(K2049ClassicPalette.ACCENT_GREEN)
+        } else {
+            runCatching { Color.parseColor(accentHex) }.getOrDefault(Color.parseColor("#00DCEB"))
+        }
+        if (fraction != clamped || fillPaint.color != targetColor) {
+            fraction = clamped
+            fillPaint.color = targetColor
+            glowPaint.color = Color.argb(72, Color.red(targetColor), Color.green(targetColor), Color.blue(targetColor))
+            postInvalidateOnAnimation()
+        }
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        super.onDraw(canvas)
+        val w = width.toFloat()
+        val h = height.toFloat()
+        if (w <= 4f || h <= 1f) return
+
+        val barH = (3.5f * density).coerceAtMost(h)
+        val top = (h - barH) * 0.5f
+        val r = barH * 0.5f
+
+        trackRect.set(0f, top, w, top + barH)
+        canvas.drawRoundRect(trackRect, r, r, trackPaint)
+
+        if (fraction > 0.005f) {
+            val fillW = (w * fraction).coerceAtLeast(barH)
+            fillRect.set(0f, top, fillW.coerceAtMost(w), top + barH)
+            if (!classicStyle) {
+                canvas.drawRoundRect(
+                    RectF(fillRect.left, (fillRect.top - 1.2f * density).coerceAtLeast(0f), fillRect.right, (fillRect.bottom + 1.2f * density).coerceAtMost(h)),
+                    r * 1.4f,
+                    r * 1.4f,
+                    glowPaint
+                )
+            }
+            canvas.drawRoundRect(fillRect, r, r, fillPaint)
+        }
+    }
+}
+
+class K2049OfflineActionButtonView(
+    context: Context,
+    private val classicStyle: Boolean = false
+) : View(context) {
+    private val density = resources.displayMetrics.density
+    private val arcRect = RectF()
+    private val iconPath = Path()
+
+    private val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+    }
+    private val ringPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = 1.5f * density
+    }
+    private val progressArcPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeCap = Paint.Cap.ROUND
+        strokeWidth = 2.2f * density
+        color = Color.parseColor("#FFB74D")
+    }
+    private val iconStrokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeCap = Paint.Cap.ROUND
+        strokeJoin = Paint.Join.ROUND
+        strokeWidth = 1.8f * density
+    }
+    private val stopFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+        color = Color.parseColor("#FFB74D")
+    }
+
+    private var downloadedState: Boolean = false
+    private var downloadingState: Boolean = false
+    private var progressPct: Int = 0
+
+    init {
+        syncColors()
+    }
+
+    fun setOfflineState(downloaded: Boolean, downloading: Boolean, pct: Int = 0) {
+        val safePct = pct.coerceIn(0, 99)
+        if (downloadedState != downloaded || downloadingState != downloading || progressPct != safePct) {
+            downloadedState = downloaded
+            downloadingState = downloading
+            progressPct = safePct
+            syncColors()
+            postInvalidateOnAnimation()
+        }
+    }
+
+    private fun syncColors() {
+        when {
+            downloadedState -> {
+                bgPaint.color = if (classicStyle) Color.parseColor("#0F2922") else Color.parseColor("#0C2824")
+                ringPaint.color = Color.parseColor(K2049ClassicPalette.ACCENT_GREEN)
+                iconStrokePaint.color = Color.parseColor(K2049ClassicPalette.ACCENT_GREEN)
+            }
+            downloadingState -> {
+                bgPaint.color = if (classicStyle) Color.parseColor("#24190B") else Color.parseColor("#1E150A")
+                ringPaint.color = Color.parseColor("#44FFB74D")
+                iconStrokePaint.color = Color.parseColor("#FFB74D")
+            }
+            else -> {
+                bgPaint.color = if (classicStyle) Color.parseColor("#121C2B") else Color.parseColor("#0A1726")
+                ringPaint.color = if (classicStyle) Color.parseColor("#334155") else Color.parseColor("#1E5273")
+                iconStrokePaint.color = if (classicStyle) Color.parseColor("#CBD5E1") else Color.parseColor("#7DD3FC")
+            }
+        }
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        super.onDraw(canvas)
+        val cx = width * 0.5f
+        val cy = height * 0.5f
+        val minDim = min(width, height).toFloat()
+        if (minDim <= 6f) return
+
+        val r = minDim * 0.43f
+        canvas.drawCircle(cx, cy, r, bgPaint)
+        canvas.drawCircle(cx, cy, r, ringPaint)
+
+        when {
+            downloadingState -> {
+                arcRect.set(cx - r, cy - r, cx + r, cy + r)
+                val sweep = (progressPct.coerceAtLeast(6) / 100f) * 360f
+                canvas.drawArc(arcRect, -90f, sweep, false, progressArcPaint)
+                val stopHalf = minDim * 0.11f
+                canvas.drawRoundRect(
+                    RectF(cx - stopHalf, cy - stopHalf, cx + stopHalf, cy + stopHalf),
+                    1.5f * density,
+                    1.5f * density,
+                    stopFillPaint
+                )
+            }
+            downloadedState -> {
+                iconPath.reset()
+                iconPath.moveTo(cx - r * 0.36f, cy + r * 0.02f)
+                iconPath.lineTo(cx - r * 0.08f, cy + r * 0.30f)
+                iconPath.lineTo(cx + r * 0.40f, cy - r * 0.26f)
+                canvas.drawPath(iconPath, iconStrokePaint)
+            }
+            else -> {
+                iconPath.reset()
+                iconPath.moveTo(cx, cy - r * 0.36f)
+                iconPath.lineTo(cx, cy + r * 0.18f)
+                iconPath.moveTo(cx - r * 0.25f, cy - r * 0.05f)
+                iconPath.lineTo(cx, cy + r * 0.22f)
+                iconPath.lineTo(cx + r * 0.25f, cy - r * 0.05f)
+                iconPath.moveTo(cx - r * 0.30f, cy + r * 0.36f)
+                iconPath.lineTo(cx + r * 0.30f, cy + r * 0.36f)
+                canvas.drawPath(iconPath, iconStrokePaint)
+            }
+        }
     }
 }
 
@@ -1281,6 +1707,7 @@ class K2049TabVectorDrawable(
         const val KIND_RADIO = 1
         const val KIND_PODCAST = 2
         const val KIND_SEARCH = 3
+        const val KIND_OFFLINE = 4
     }
 
     private val sizePx = (16f * density).toInt().coerceAtLeast(12)
@@ -1342,6 +1769,12 @@ class K2049TabVectorDrawable(
             KIND_SEARCH -> drawWithOptionalGlow { p ->
                 canvas.drawCircle(l + w * 0.44f, t + h * 0.44f, w * 0.28f, p)
                 canvas.drawLine(l + w * 0.65f, t + h * 0.65f, l + w * 0.88f, t + h * 0.88f, p)
+            }
+            KIND_OFFLINE -> drawWithOptionalGlow { p ->
+                canvas.drawLine(l + w * 0.50f, t + h * 0.14f, l + w * 0.50f, t + h * 0.66f, p)
+                canvas.drawLine(l + w * 0.28f, t + h * 0.46f, l + w * 0.50f, t + h * 0.68f, p)
+                canvas.drawLine(l + w * 0.72f, t + h * 0.46f, l + w * 0.50f, t + h * 0.68f, p)
+                canvas.drawLine(l + w * 0.18f, t + h * 0.86f, l + w * 0.82f, t + h * 0.86f, p)
             }
         }
     }
