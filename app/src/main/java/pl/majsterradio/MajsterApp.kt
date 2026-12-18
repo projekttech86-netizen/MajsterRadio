@@ -24,6 +24,8 @@ import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.LayerDrawable
 import android.media.AudioManager
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -166,7 +168,11 @@ class MainActivity : Activity() {
     private var userDraggingSeekBar: Boolean = false
     private var lastSyncedActiveSignature: String = ""
 
-    // Obsługa szybkiego dwukliku Vol+ lub Vol- do wywołania Joi przy aktywnym oknie aplikacji
+    // Stan Trybu Nauki Joi (ostatnio rozpoznana fraza do oceny / poprawy)
+    private var lastCapturedUserVoicePhrase: String = ""
+    private var awaitingLearningFeedback: Boolean = false
+
+    // Obsługa szybkiego dwukliku Vol+ lub Vol- (gdy podłączone słuchawki z mikrofonem)
     private var pendingVolClickKeyCode: Int = 0
     private var lastVolTapUpElapsedMs: Long = 0L
     private var volHoldRepeating: Boolean = false
@@ -187,6 +193,10 @@ class MainActivity : Activity() {
     private lateinit var joiDrawerContainer: LinearLayout
     private lateinit var joiWaveView: K2049VoightKampffWaveView
     private lateinit var joiStatusTv: TextView
+    private lateinit var joiLearningBox: LinearLayout
+    private lateinit var joiLearningPromptTv: TextView
+    private lateinit var joiLearningGoodBtn: TextView
+    private lateinit var joiLearningFixBtn: TextView
     private lateinit var joiCommandInput: EditText
     private lateinit var joiMuteVoiceBtn: TextView
 
@@ -243,7 +253,7 @@ class MainActivity : Activity() {
     private lateinit var fullDescHeaderTv: TextView
     private lateinit var fullDescBodyTv: TextView
 
-    // Modal ustawień (Motyw CRT HUD / Klasyczny + Auto-play + Pamięć Offline + Czułość Tła)
+    // Modal ustawień (Motyw + Słuchawki + VoiceID + Tryb Nauki + Auto-play + Offline)
     private lateinit var settingsModalView: K2049SettingsModalView
 
     private val fallbackBitmapMemCache = object : LruCache<String, Bitmap>(96) {}
@@ -281,6 +291,7 @@ class MainActivity : Activity() {
         currentUiTheme = K2049ThemePrefs.getTheme(this)
         applySystemBarColors()
 
+        wireJoiSettingsBridge()
         RadioCommander.init(applicationContext)
         JoiAssistant.init(applicationContext)
         lastKnownOfflineCount = MajsterOfflineStore.getAllEntries(applicationContext).size
@@ -299,14 +310,14 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
-        RadioCommander.isMainUiInForeground = true
+        setCommanderForegroundFlag(true)
         syncAllPlayerAndHudViews()
         refreshVisibleEpisodeCardsLive()
         syncSystemBackCallbackState()
     }
 
     override fun onPause() {
-        RadioCommander.isMainUiInForeground = false
+        setCommanderForegroundFlag(false)
         mainHandler.removeCallbacks(pendingSingleVolClickRunnable)
         pendingVolClickKeyCode = 0
         lastVolTapUpElapsedMs = 0L
@@ -315,7 +326,7 @@ class MainActivity : Activity() {
     }
 
     override fun onDestroy() {
-        RadioCommander.isMainUiInForeground = false
+        setCommanderForegroundFlag(false)
         mainHandler.removeCallbacks(pendingSingleVolClickRunnable)
         MajsterOfflineStore.removeListener(offlineStoreListener)
         unregisterSystemBackNavigation()
@@ -325,6 +336,381 @@ class MainActivity : Activity() {
         }
         uiScope.cancel()
         super.onDestroy()
+    }
+
+    // =========================================================================
+    // MOSTEK POMIĘDZY OKNEM USTAWIEŃ A MODUŁEM VOICE ID / TRYBEM NAUKI JOI
+    // =========================================================================
+
+    private fun wireJoiSettingsBridge() {
+        K2049JoiSettingsBridge.audioRouteInspector = { ctx ->
+            inspectAudioRouteViaDetectorOrFallback(ctx)
+        }
+
+        K2049JoiSettingsBridge.voiceSamplesCountProvider = { ctx ->
+            querySingletonIntMethod(
+                className = "pl.majsterradio.JoiVoiceIdManager",
+                ctx = ctx,
+                keywords = listOf("sample", "enrolled", "count")
+            )
+        }
+
+        K2049JoiSettingsBridge.recordVoiceSampleHandler = { ctx, sampleIdx, onDone ->
+            val wasPlayingBefore = RadioCommander.isPlaying
+            if (wasPlayingBefore) {
+                RadioCommander.pause(ctx)
+            }
+            invokeVoiceSampleRecording(ctx, sampleIdx) { ok, msg ->
+                mainHandler.post {
+                    onDone(ok, msg)
+                    syncAllPlayerAndHudViews()
+                }
+            }
+        }
+
+        K2049JoiSettingsBridge.clearVoiceProfileHandler = { ctx ->
+            invokeSingletonVoidContextMethod(
+                className = "pl.majsterradio.JoiVoiceIdManager",
+                ctx = ctx,
+                keywords = listOf("clear", "reset", "delete")
+            )
+            syncAllPlayerAndHudViews()
+        }
+
+        K2049JoiSettingsBridge.learnedRulesCountProvider = { ctx ->
+            querySingletonIntMethod(
+                className = "pl.majsterradio.JoiLearningStore",
+                ctx = ctx,
+                keywords = listOf("count", "size", "rule", "learned")
+            )
+        }
+
+        K2049JoiSettingsBridge.clearLearnedRulesHandler = { ctx ->
+            invokeSingletonVoidContextMethod(
+                className = "pl.majsterradio.JoiLearningStore",
+                ctx = ctx,
+                keywords = listOf("clear", "reset", "delete")
+            )
+            awaitingLearningFeedback = false
+            syncJoiLearningBar()
+        }
+
+        K2049JoiSettingsBridge.onVoiceIdFilterToggled = { _, _ ->
+            syncAllPlayerAndHudViews()
+        }
+
+        K2049JoiSettingsBridge.onLearningModeToggled = { _, enabled ->
+            if (!enabled) awaitingLearningFeedback = false
+            syncJoiLearningBar()
+            syncAllPlayerAndHudViews()
+        }
+    }
+
+    private fun inspectAudioRouteViaDetectorOrFallback(ctx: Context): K2049AudioRouteSnapshot {
+        runCatching {
+            val cls = Class.forName("pl.majsterradio.JoiHeadsetDetector")
+            val inst = cls.getField("INSTANCE").get(null)
+            val hasMicMethod = cls.methods.firstOrNull { m ->
+                m.parameterTypes.size == 1 &&
+                    Context::class.java.isAssignableFrom(m.parameterTypes[0]) &&
+                    m.returnType == Boolean::class.javaPrimitiveType &&
+                    (m.name.contains("Headset", ignoreCase = true) || m.name.contains("Mic", ignoreCase = true))
+            }
+            val labelMethod = cls.methods.firstOrNull { m ->
+                m.parameterTypes.size == 1 &&
+                    Context::class.java.isAssignableFrom(m.parameterTypes[0]) &&
+                    m.returnType == String::class.java
+            }
+            val speakerOnlyMethod = cls.methods.firstOrNull { m ->
+                m.parameterTypes.size == 1 &&
+                    Context::class.java.isAssignableFrom(m.parameterTypes[0]) &&
+                    m.returnType == Boolean::class.javaPrimitiveType &&
+                    m.name.contains("Speaker", ignoreCase = true)
+            }
+            if (hasMicMethod != null) {
+                val hasMic = (hasMicMethod.invoke(inst, ctx) as? Boolean) ?: false
+                val isSpeakerOnly = (speakerOnlyMethod?.invoke(inst, ctx) as? Boolean) ?: false
+                val label = (labelMethod?.invoke(inst, ctx) as? String).orEmpty().ifBlank {
+                    if (hasMic) "Zestaw słuchawkowy z mikrofonem"
+                    else if (isSpeakerOnly) "Głośnik Bluetooth"
+                    else "Głośnik wbudowany telefonu"
+                }
+                return K2049AudioRouteSnapshot(hasMic, isSpeakerOnly, label)
+            }
+        }
+        // Bezpośredni fallback sprzętowy AudioManager
+        val prev = K2049JoiSettingsBridge.audioRouteInspector
+        K2049JoiSettingsBridge.audioRouteInspector = null
+        val snap = K2049JoiSettingsBridge.inspectAudioRoute(ctx)
+        K2049JoiSettingsBridge.audioRouteInspector = prev
+        return snap
+    }
+
+    private fun querySingletonIntMethod(className: String, ctx: Context, keywords: List<String>): Int {
+        return try {
+            val cls = Class.forName(className)
+            val inst = cls.getField("INSTANCE").get(null)
+            val method = cls.methods.firstOrNull { m ->
+                m.parameterTypes.size == 1 &&
+                    Context::class.java.isAssignableFrom(m.parameterTypes[0]) &&
+                    (m.returnType == Int::class.javaPrimitiveType || m.returnType == Integer::class.java) &&
+                    keywords.any { kw -> m.name.contains(kw, ignoreCase = true) }
+            } ?: return 0
+            (method.invoke(inst, ctx) as? Number)?.toInt() ?: 0
+        } catch (_: Throwable) {
+            0
+        }
+    }
+
+    private fun invokeSingletonVoidContextMethod(className: String, ctx: Context, keywords: List<String>) {
+        runCatching {
+            val cls = Class.forName(className)
+            val inst = cls.getField("INSTANCE").get(null)
+            val method = cls.methods.firstOrNull { m ->
+                m.parameterTypes.size == 1 &&
+                    Context::class.java.isAssignableFrom(m.parameterTypes[0]) &&
+                    keywords.any { kw -> m.name.contains(kw, ignoreCase = true) }
+            }
+            method?.invoke(inst, ctx)
+        }
+    }
+
+    private fun invokeVoiceSampleRecording(
+        ctx: Context,
+        sampleIndex: Int,
+        onResult: (Boolean, String) -> Unit
+    ) {
+        try {
+            val cls = Class.forName("pl.majsterradio.JoiVoiceIdManager")
+            val inst = cls.getField("INSTANCE").get(null)
+            val callbackFn2: Function2<Boolean, String, Unit> = { ok, msg -> onResult(ok, msg) }
+
+            val m3 = cls.methods.firstOrNull { m ->
+                val p = m.parameterTypes
+                p.size == 3 &&
+                    Context::class.java.isAssignableFrom(p[0]) &&
+                    (p[1] == Int::class.javaPrimitiveType || p[1] == Integer::class.java) &&
+                    Function2::class.java.isAssignableFrom(p[2])
+            }
+            if (m3 != null) {
+                m3.invoke(inst, ctx, sampleIndex, callbackFn2)
+                return
+            }
+
+            val m2 = cls.methods.firstOrNull { m ->
+                val p = m.parameterTypes
+                p.size == 2 &&
+                    Context::class.java.isAssignableFrom(p[0]) &&
+                    Function2::class.java.isAssignableFrom(p[1])
+            }
+            if (m2 != null) {
+                m2.invoke(inst, ctx, callbackFn2)
+                return
+            }
+
+            onResult(false, "Nie znaleziono funkcji kalibracji mikrofonu w JoiVoiceIdManager.")
+        } catch (t: Throwable) {
+            onResult(false, "Błąd dostępu do modułu VoiceID: ${t.localizedMessage ?: "spróbuj ponownie"}")
+        }
+    }
+
+    private fun confirmPositiveLearningTurn() {
+        runCatching {
+            val cls = Class.forName("pl.majsterradio.JoiLearningStore")
+            val inst = cls.getField("INSTANCE").get(null)
+            val m1 = cls.methods.firstOrNull { m ->
+                m.parameterTypes.size == 1 &&
+                    Context::class.java.isAssignableFrom(m.parameterTypes[0]) &&
+                    (m.name.contains("confirm", ignoreCase = true) ||
+                        m.name.contains("positive", ignoreCase = true) ||
+                        m.name.contains("good", ignoreCase = true) ||
+                        m.name.contains("approve", ignoreCase = true))
+            }
+            m1?.invoke(inst, applicationContext)
+        }
+        awaitingLearningFeedback = false
+        syncJoiLearningBar()
+        Toast.makeText(this, "✓ Zapamiętano — dobra reakcja Joi!", Toast.LENGTH_SHORT).show()
+    }
+
+    private fun saveAndExecuteUserCorrection(heardPhrase: String, desiredCommand: String) {
+        val cleanHeard = heardPhrase.trim()
+        val cleanTarget = desiredCommand.trim()
+        if (cleanTarget.isBlank()) return
+
+        var handledByJoiDirectly = false
+        runCatching {
+            val joiCls = JoiAssistant::class.java
+            val m3 = joiCls.methods.firstOrNull { m ->
+                m.name == "applyUserCorrectionAndExecute" &&
+                    m.parameterTypes.size == 3 &&
+                    Context::class.java.isAssignableFrom(m.parameterTypes[0]) &&
+                    m.parameterTypes[1] == String::class.java &&
+                    m.parameterTypes[2] == String::class.java
+            }
+            if (m3 != null) {
+                m3.invoke(JoiAssistant, applicationContext, cleanHeard, cleanTarget)
+                handledByJoiDirectly = true
+                return@runCatching
+            }
+            val m2 = joiCls.methods.firstOrNull { m ->
+                m.name == "applyUserCorrectionAndExecute" &&
+                    m.parameterTypes.size == 2 &&
+                    Context::class.java.isAssignableFrom(m.parameterTypes[0]) &&
+                    m.parameterTypes[1] == String::class.java
+            }
+            if (m2 != null) {
+                m2.invoke(JoiAssistant, applicationContext, cleanTarget)
+                handledByJoiDirectly = true
+            }
+        }
+
+        if (!handledByJoiDirectly) {
+            if (cleanHeard.length >= 2) {
+                runCatching {
+                    val cls = Class.forName("pl.majsterradio.JoiLearningStore")
+                    val inst = cls.getField("INSTANCE").get(null)
+                    val saveMethod = cls.methods.firstOrNull { m ->
+                        val p = m.parameterTypes
+                        p.size == 3 &&
+                            Context::class.java.isAssignableFrom(p[0]) &&
+                            p[1] == String::class.java &&
+                            p[2] == String::class.java &&
+                            !m.name.contains("Turn", ignoreCase = true) &&
+                            !m.name.contains("Feedback", ignoreCase = true)
+                    }
+                    saveMethod?.invoke(inst, applicationContext, cleanHeard, cleanTarget)
+                }
+                // Zapisz dodatkowo w lokalnym słowniku aliasów NLU jako pewny fallback
+                runCatching {
+                    val prefs = getSharedPreferences("k2049_joi_brain_v1", Context.MODE_PRIVATE)
+                    val obj = runCatching {
+                        JSONObject(prefs.getString("aliases_json", "{}").orEmpty())
+                    }.getOrDefault(JSONObject())
+                    obj.put(normalizePl(cleanHeard), cleanTarget)
+                    prefs.edit().putString("aliases_json", obj.toString()).apply()
+                }
+            }
+            JoiAssistant.handleTextCommand(this, cleanTarget)
+        }
+
+        awaitingLearningFeedback = false
+        syncJoiLearningBar()
+        if (settingsModalVisible) {
+            settingsModalView.rebuildModalContent(currentUiTheme)
+        }
+        Toast.makeText(
+            this,
+            "🧠 Joi nauczyła się: „$cleanHeard” ➔ „$cleanTarget”",
+            Toast.LENGTH_SHORT
+        ).show()
+    }
+
+    private fun showJoiCorrectionDialog() {
+        val initialHeard = readLatestHeardPhrase().ifBlank { lastCapturedUserVoicePhrase }
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            val pad = dp(18)
+            setPadding(pad, dp(12), pad, dp(6))
+        }
+
+        val heardLabel = TextView(this).apply {
+            text = "1. Co powiedziano do mikrofonu (możesz poprawić):"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            typeface = Typeface.DEFAULT_BOLD
+        }
+        val heardInput = EditText(this).apply {
+            setText(initialHeard)
+            hint = "Np. włącz majchra / trójka / ścisz trochę"
+            inputType = InputType.TYPE_CLASS_TEXT
+            setSingleLine(true)
+            if (initialHeard.isNotEmpty()) setSelection(initialHeard.length)
+        }
+
+        val targetLabel = TextView(this).apply {
+            text = "2. Co dokładnie powinna zrobić Joi:"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            typeface = Typeface.DEFAULT_BOLD
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply {
+                topMargin = dp(12)
+            }
+        }
+        val targetInput = EditText(this).apply {
+            hint = "Np. Włącz Radio 357 / Podcast Kryminatorium / Głośność na 40%"
+            inputType = InputType.TYPE_CLASS_TEXT
+            setSingleLine(true)
+        }
+
+        container.addView(heardLabel)
+        container.addView(heardInput)
+        container.addView(targetLabel)
+        container.addView(targetInput)
+
+        AlertDialog.Builder(this)
+            .setTitle("Naucz Joi właściwej reakcji")
+            .setView(container)
+            .setPositiveButton("Zapisz i wykonaj") { d, _ ->
+                val h = heardInput.text?.toString()?.trim().orEmpty()
+                val t = targetInput.text?.toString()?.trim().orEmpty()
+                hideKeyboard(targetInput)
+                if (t.isNotBlank()) {
+                    saveAndExecuteUserCorrection(h, t)
+                }
+                d.dismiss()
+            }
+            .setNegativeButton("Anuluj", null)
+            .show()
+    }
+
+    private fun readLatestHeardPhrase(): String {
+        runCatching {
+            val cls = Class.forName("pl.majsterradio.JoiLearningStore")
+            val inst = cls.getField("INSTANCE").get(null)
+            val m0 = cls.methods.firstOrNull { m ->
+                m.parameterTypes.isEmpty() &&
+                    m.returnType == String::class.java &&
+                    (m.name.contains("Heard", ignoreCase = true) ||
+                        m.name.contains("Input", ignoreCase = true) ||
+                        m.name.contains("Phrase", ignoreCase = true))
+            }
+            val fromStore = (m0?.invoke(inst) as? String)?.trim().orEmpty()
+            if (fromStore.isNotBlank()) return fromStore
+        }
+        return lastCapturedUserVoicePhrase
+    }
+
+    private fun setCommanderForegroundFlag(inForeground: Boolean) {
+        runCatching {
+            val f = RadioCommander::class.java.getDeclaredField("isMainUiInForeground")
+            f.isAccessible = true
+            f.setBoolean(RadioCommander, inForeground)
+        }
+    }
+
+    private fun markCommanderInternalVolumeChange(untilElapsedMs: Long) {
+        runCatching {
+            val f = RadioCommander::class.java.getDeclaredField("internalVolumeChangeUntilMs")
+            f.isAccessible = true
+            f.setLong(RadioCommander, untilElapsedMs)
+        }
+    }
+
+    private fun hasActiveInternetLocal(): Boolean = try {
+        val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+        val net = cm?.activeNetwork
+        val caps = if (net != null) cm.getNetworkCapabilities(net) else null
+        caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) == true
+    } catch (_: Throwable) {
+        true
+    }
+
+    private fun isCurrentEpisodeOfflineLocal(): Boolean {
+        if (!RadioCommander.isPodcastMode) return false
+        val url = RadioCommander.currentEpisode?.audioUrl.orEmpty()
+        return url.isNotBlank() && MajsterOfflineStore.isDownloaded(this, url)
     }
 
     // =========================================================================
@@ -426,11 +812,18 @@ class MainActivity : Activity() {
     }
 
     // =========================================================================
-    // WYWOŁANIE JOI SZYBKIM DWUKLIKIEM PRZYCISKÓW VOL+ LUB VOL-
+    // WYWOŁANIE JOI SZYBKIM DWUKLIKIEM VOL+ / VOL- (TYLKO NA SŁUCHAWKACH Z MIKROFONEM)
     // =========================================================================
 
+    private fun isVolumeDoubleClickAllowedNow(): Boolean {
+        if (RadioCommander.isCarUiMode(this)) return false
+        val headsetOnly = K2049ThemePrefs.isDoubleClickHeadsetOnly(this)
+        if (!headsetOnly) return true
+        return K2049JoiSettingsBridge.inspectAudioRoute(this).hasHeadsetWithMic
+    }
+
     private fun applySingleHardwareVolumeStep(raise: Boolean) {
-        RadioCommander.internalVolumeChangeUntilMs = SystemClock.elapsedRealtime() + 500L
+        markCommanderInternalVolumeChange(SystemClock.elapsedRealtime() + 500L)
         val am = getSystemService(Context.AUDIO_SERVICE) as? AudioManager
         am?.adjustStreamVolume(
             AudioManager.STREAM_MUSIC,
@@ -457,15 +850,17 @@ class MainActivity : Activity() {
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
         val code = event.keyCode
-        if ((code == KeyEvent.KEYCODE_VOLUME_UP || code == KeyEvent.KEYCODE_VOLUME_DOWN) &&
-            !RadioCommander.isCarUiMode(this)
-        ) {
+        if (code == KeyEvent.KEYCODE_VOLUME_UP || code == KeyEvent.KEYCODE_VOLUME_DOWN) {
+            // Gdy używamy głośnika telefonu lub głośnika Bluetooth bez mikrofonu — natywna głośność 0 ms opóźnienia
+            if (!isVolumeDoubleClickAllowedNow()) {
+                return super.dispatchKeyEvent(event)
+            }
+
             when (event.action) {
                 KeyEvent.ACTION_DOWN -> {
                     if (event.repeatCount == 0) {
                         volHoldRepeating = false
                     } else {
-                        // Przytrzymanie klawisza głośności płynnie podgłaśnia/ścisza
                         if (!volHoldRepeating && pendingVolClickKeyCode != 0) {
                             mainHandler.removeCallbacks(pendingSingleVolClickRunnable)
                             val prevCode = pendingVolClickKeyCode
@@ -938,7 +1333,7 @@ class MainActivity : Activity() {
             gravity = Gravity.CENTER_VERTICAL
         }
         joiStatusTv = TextView(this).apply {
-            text = "JOI GOTOWA • Powiedz „Joi”, kliknij 2× Vol+/Vol- lub 2× słuchawkę"
+            text = "JOI GOTOWA • Powiedz „Joi”, na słuchawkach 2× dotknij lub 2× Vol±"
             setTextColor(Color.parseColor(K2049ClassicPalette.ACCENT_CYAN))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
             typeface = Typeface.DEFAULT_BOLD
@@ -1000,6 +1395,88 @@ class MainActivity : Activity() {
             }
         }
         drawer.addView(joiWaveView)
+
+        // Panel Trybu Nauki Joi (ocena komendy: ✓ Dobrze / ✕ Źle — popraw Joi)
+        joiLearningBox = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = View.GONE
+            setPadding(dp(10), dp(8), dp(10), dp(8))
+            background = K2049ClassicPalette.roundedShape(
+                this@MainActivity,
+                fillHex = "#19150C",
+                strokeHex = K2049ClassicPalette.ACCENT_AMBER,
+                strokeWidthDp = 1f,
+                radiusDp = 12f
+            )
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply {
+                bottomMargin = dp(8)
+            }
+        }
+
+        joiLearningPromptTv = TextView(this).apply {
+            text = "🧠 TRYB NAUKI AKTYWNY — powiedz komendę i oceń reakcję Joi"
+            setTextColor(Color.parseColor("#FFB74D"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            typeface = Typeface.DEFAULT_BOLD
+            maxLines = 2
+            ellipsize = TextUtils.TruncateAt.END
+        }
+        joiLearningBox.addView(joiLearningPromptTv)
+
+        val learningBtnsRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply {
+                topMargin = dp(6)
+            }
+        }
+
+        joiLearningGoodBtn = TextView(this).apply {
+            text = "✓ Dobrze"
+            gravity = Gravity.CENTER
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.parseColor("#4ADE80"))
+            setPadding(dp(10), dp(6), dp(10), dp(6))
+            background = K2049ClassicPalette.roundedShape(
+                this@MainActivity,
+                fillHex = "#0B261A",
+                strokeHex = "#22C55E",
+                strokeWidthDp = 1f,
+                radiusDp = 10f
+            )
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                rightMargin = dp(6)
+            }
+            setOnClickListener { confirmPositiveLearningTurn() }
+        }
+
+        joiLearningFixBtn = TextView(this).apply {
+            text = "✕ Źle — popraw Joi"
+            gravity = Gravity.CENTER
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.parseColor("#0B0F17"))
+            setPadding(dp(10), dp(6), dp(10), dp(6))
+            background = K2049ClassicPalette.roundedShape(
+                this@MainActivity,
+                fillHex = K2049ClassicPalette.ACCENT_AMBER_BRIGHT,
+                radiusDp = 10f
+            )
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.35f)
+            setOnClickListener { showJoiCorrectionDialog() }
+        }
+
+        learningBtnsRow.addView(joiLearningGoodBtn)
+        learningBtnsRow.addView(joiLearningFixBtn)
+        joiLearningBox.addView(learningBtnsRow)
+        drawer.addView(joiLearningBox)
 
         val inputRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -1100,6 +1577,27 @@ class MainActivity : Activity() {
         drawer.addView(inputRow)
 
         return drawer
+    }
+
+    private fun syncJoiLearningBar() {
+        if (!::joiLearningBox.isInitialized) return
+        val learningOn = K2049ThemePrefs.isJoiLearningModeEnabled(this)
+        if (!learningOn) {
+            joiLearningBox.visibility = View.GONE
+            return
+        }
+        joiLearningBox.visibility = View.VISIBLE
+        val phrase = readLatestHeardPhrase().ifBlank { lastCapturedUserVoicePhrase }
+        if (phrase.isNotBlank() && awaitingLearningFeedback) {
+            joiLearningPromptTv.text = "🧠 Usłyszałam: „$phrase” — czy reakcja Joi jest prawidłowa?"
+            joiLearningGoodBtn.visibility = View.VISIBLE
+        } else if (phrase.isNotBlank()) {
+            joiLearningPromptTv.text = "🧠 Ostatnia fraza: „$phrase”"
+            joiLearningGoodBtn.visibility = View.GONE
+        } else {
+            joiLearningPromptTv.text = "🧠 TRYB NAUKI AKTYWNY — powiedz komendę lub kliknij „Popraw Joi”"
+            joiLearningGoodBtn.visibility = View.GONE
+        }
     }
 
     private fun buildSearchBarPanel(): LinearLayout {
@@ -2420,7 +2918,6 @@ class MainActivity : Activity() {
     private fun getInstantCachedEpisodesLocal(preset: PodcastPreset): List<EpisodeItem> {
         val key = normalizePl(preset.name)
         if (key.isBlank()) return emptyList()
-        RadioCommander.getCachedEpisodesInstant(preset.name)?.let { return it }
         localEpisodesRamCache.get(key)?.takeIf { it.isNotEmpty() }?.let { return it }
 
         return try {
@@ -2505,7 +3002,7 @@ class MainActivity : Activity() {
                 instantRows.add(UiRow.EpisodeCard(preset, ep, idx))
             }
             rowsAdapter.submitRows(instantRows, resetScroll = resetScroll)
-            if (RadioCommander.hasActiveInternet(this)) {
+            if (hasActiveInternetLocal()) {
                 OnlineArtworkCache.prefetchUrlsInBackground(
                     applicationContext,
                     listOf(preset.artworkUrl) + cachedEps.take(35).map { it.artworkUrl }
@@ -2526,7 +3023,7 @@ class MainActivity : Activity() {
 
             if (freshEps.isNotEmpty()) {
                 saveInstantCachedEpisodesLocal(preset, freshEps)
-                if (RadioCommander.hasActiveInternet(this@MainActivity)) {
+                if (hasActiveInternetLocal()) {
                     OnlineArtworkCache.prefetchUrlsInBackground(
                         applicationContext,
                         listOf(preset.artworkUrl) + freshEps.take(40).map { it.artworkUrl }
@@ -3588,7 +4085,12 @@ class MainActivity : Activity() {
                     RadioCommander.currentEpisode?.audioUrl == ep.audioUrl
                 when {
                     isCurrentEpNow -> RadioCommander.togglePlayPause(this@MainActivity)
-                    offlineEntry != null -> RadioCommander.playOfflineEntry(offlineEntry, speakConfirm = false)
+                    offlineEntry != null -> RadioCommander.playPodcastEpisode(
+                        podcast,
+                        offlineEntry.toEpisodeItem(),
+                        autoResume = true,
+                        speakConfirm = false
+                    )
                     savedProgress != null -> RadioCommander.resumeSavedPodcast(savedProgress, speakConfirm = false)
                     else -> RadioCommander.playPodcastEpisode(podcast, ep, autoResume = true, speakConfirm = false)
                 }
@@ -3812,7 +4314,7 @@ class MainActivity : Activity() {
             imageView.setImageDrawable(ColorDrawable(Color.parseColor("#1E293B")))
         }
 
-        if (cleanUrl.startsWith("http") && RadioCommander.hasActiveInternet(this)) {
+        if (cleanUrl.startsWith("http") && hasActiveInternetLocal()) {
             uiScope.launch(Dispatchers.IO) {
                 OnlineArtworkCache.fetchAndCacheBytes(applicationContext, cleanUrl, 300)
                 val loaded = OnlineArtworkCache.getInstantBitmap(applicationContext, cleanUrl)
@@ -3900,6 +4402,8 @@ class MainActivity : Activity() {
         }
         JoiAssistant.onTranscriptChanged = { txt ->
             joiStatusTv.text = txt
+            captureUserPhraseFromTranscriptIfNeeded(txt)
+            syncJoiLearningBar()
         }
         JoiAssistant.onVisualizerLevel = { level, speaking ->
             joiWaveView.pushLevel(level, speaking)
@@ -3907,8 +4411,31 @@ class MainActivity : Activity() {
             fullJoiLensBtn.setActivityLevel(level, JoiAssistant.isListening || speaking)
         }
         JoiAssistant.onAutoCloseDrawerRequested = {
-            if (joiDrawerExpanded) {
+            // W Trybie Nauki zostawiamy szufladę otwartą, aby użytkownik mógł kliknąć ✓ Dobrze / ✕ Popraw Joi
+            if (joiDrawerExpanded && !K2049ThemePrefs.isJoiLearningModeEnabled(this)) {
                 setJoiDrawerExpanded(false)
+            } else {
+                syncJoiLearningBar()
+            }
+        }
+    }
+
+    private fun captureUserPhraseFromTranscriptIfNeeded(rawTxt: String) {
+        val t = rawTxt.trim()
+        when {
+            t.startsWith("„") && t.endsWith("”") && t.length > 3 -> {
+                val inner = t.substring(1, t.length - 1).trim()
+                if (inner.length >= 2 && !JoiAssistant.isListening) {
+                    lastCapturedUserVoicePhrase = inner
+                    awaitingLearningFeedback = true
+                }
+            }
+            t.startsWith("Ty: „") && t.endsWith("”") -> {
+                val inner = t.removePrefix("Ty: „").removeSuffix("”").trim()
+                if (inner.length >= 2) {
+                    lastCapturedUserVoicePhrase = inner
+                    awaitingLearningFeedback = true
+                }
             }
         }
     }
@@ -4037,7 +4564,7 @@ class MainActivity : Activity() {
             val ep = RadioCommander.currentEpisode
             val podName = pod?.name ?: RadioCommander.currentStationTitle
             val epTitle = ep?.title ?: RadioCommander.statusDetail
-            val isOfflineNow = RadioCommander.isCurrentEpisodeOffline()
+            val isOfflineNow = isCurrentEpisodeOfflineLocal()
             val autoNextOn = K2049ThemePrefs.isAutoPlayNextEpisodeEnabled(this)
 
             miniTitleTv.text = epTitle
@@ -4154,7 +4681,7 @@ class MainActivity : Activity() {
 
             val podName = RadioCommander.currentPodcastPreset?.name ?: RadioCommander.currentStationTitle
             val remMs = (dur - pos).coerceAtLeast(0L)
-            val offPrefix = if (RadioCommander.isCurrentEpisodeOffline()) "⬇ " else ""
+            val offPrefix = if (isCurrentEpisodeOfflineLocal()) "⬇ " else ""
             miniSubTv.text = if (dur > 0L && remMs >= 60_000L) {
                 "$offPrefix$podName • ${PodcastHistoryStore.formatRemainingTimePl(remMs)}"
             } else {
@@ -4189,6 +4716,7 @@ class MainActivity : Activity() {
         } else if (VoiceGuardService.guardEnabled) {
             joiStatusTv.text = RadioCommander.guardStatusText
         }
+        syncJoiLearningBar()
     }
 
     // =========================================================================
@@ -4295,7 +4823,7 @@ class MainActivity : Activity() {
     private fun setJoiDrawerExpanded(expanded: Boolean) {
         joiDrawerExpanded = expanded
         joiDrawerContainer.visibility = if (expanded) View.VISIBLE else View.GONE
-        if (!expanded) hideKeyboard(joiCommandInput)
+        if (expanded) syncJoiLearningBar() else hideKeyboard(joiCommandInput)
         syncSystemBackCallbackState()
     }
 
@@ -4314,6 +4842,7 @@ class MainActivity : Activity() {
             settingsModalView.visibility = View.VISIBLE
         } else {
             settingsModalView.visibility = View.GONE
+            syncJoiLearningBar()
             syncAllPlayerAndHudViews()
         }
         syncSystemBackCallbackState()
@@ -4324,6 +4853,8 @@ class MainActivity : Activity() {
         if (raw.isBlank()) return
         joiCommandInput.setText("")
         hideKeyboard(joiCommandInput)
+        lastCapturedUserVoicePhrase = raw
+        awaitingLearningFeedback = true
         JoiAssistant.handleTextCommand(this, raw)
     }
 
@@ -4332,7 +4863,8 @@ class MainActivity : Activity() {
             requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), REQ_AUDIO_PERM_JOI)
             return
         }
-        JoiAssistant.startManualListen(this)
+        val closeAfter = !K2049ThemePrefs.isJoiLearningModeEnabled(this)
+        JoiAssistant.startManualListen(this, closeAfter)
     }
 
     private fun toggleBackgroundVoiceGuard() {
