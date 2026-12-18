@@ -3,6 +3,7 @@ package pl.majsterradio
 import android.content.Context
 import android.content.Intent
 import android.media.AudioAttributes
+import android.media.AudioFocusRequest
 import android.media.AudioManager
 import android.media.ToneGenerator
 import android.os.Build
@@ -50,6 +51,7 @@ object JoiAssistant {
     private var recognizer: SpeechRecognizer? = null
     private var tts: TextToSpeech? = null
     @Volatile private var ttsReady: Boolean = false
+    private var activeAudioFocusReq: AudioFocusRequest? = null
 
     @Volatile private var listenMode: ListenMode = ListenMode.IDLE
 
@@ -75,21 +77,21 @@ object JoiAssistant {
     @Volatile private var autoCloseDrawerAfterTurn: Boolean = true
     @Volatile private var sessionToken: Long = 0L
     @Volatile private var peakRmsDbInTurn: Float = -10f
+    @Volatile private var wakeConfirmedInPartial: Boolean = false
 
     private var sessionWatchdogJob: Job? = null
+    private var speechFallbackJob: Job? = null
     private var visualizerPulseJob: Job? = null
     private var pendingAfterSpeechAction: (() -> Unit)? = null
 
     private val wakeTriggerStems = listOf(
         "joi", "dzoj", "dzoi", "joy", "joie", "joja", "joji",
-        "dzoja", "jola", "joli", "halo joi", "hej joi"
+        "dzoja", "jola", "joli", "halo joi", "hej joi", "ok joi", "okej joi"
     )
 
     private val directCommandPrefixes = listOf(
-        "wlacz ", "odtworz ", "pusc ", "uruchom ", "wznow ",
-        "zatrzymaj", "pauza", "stop", "przewin ", "cofnij ",
-        "podglosnij", "glosniej", "scisz", "ciszej", "wycisz", "odcisz",
-        "nastepna stacja", "poprzednia stacja", "ulubion", "zapamietaj "
+        "wlacz radio ", "wlacz podcast ", "wlacz stacje ",
+        "nastepna stacja", "poprzednia stacja", "zapamietaj "
     )
 
     fun init(context: Context) {
@@ -162,6 +164,37 @@ object JoiAssistant {
         }
     }
 
+    private fun requestTransientTtsAudioFocus(ctx: Context) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            runCatching {
+                val am = ctx.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
+                val req = activeAudioFocusReq ?: AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
+                    .setAudioAttributes(
+                        AudioAttributes.Builder()
+                            .setUsage(AudioAttributes.USAGE_MEDIA)
+                            .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                            .build()
+                    )
+                    .setAcceptsDelayedFocusGain(false)
+                    .setOnAudioFocusChangeListener {}
+                    .build()
+                    .also { activeAudioFocusReq = it }
+                am.requestAudioFocus(req)
+            }
+        }
+    }
+
+    private fun abandonTransientTtsAudioFocus(ctx: Context?) {
+        if (ctx == null) return
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val req = activeAudioFocusReq ?: return
+            runCatching {
+                val am = ctx.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+                am?.abandonAudioFocusRequest(req)
+            }
+        }
+    }
+
     private fun ensureTtsInitialized(context: Context) {
         if (tts != null) return
         val app = context.applicationContext
@@ -230,7 +263,13 @@ object JoiAssistant {
                 return@post
             }
             autoCloseDrawerAfterTurn = autoCloseOnCommand
-            beginSessionInternal(app, ListenMode.ACTIVE_COMMAND, playPromptTone = true, vibrateFeedback = false)
+            beginSessionInternal(
+                ctx = app,
+                mode = ListenMode.ACTIVE_COMMAND,
+                playPromptTone = true,
+                vibrateFeedback = false,
+                speakGreetingFirst = false
+            )
         }
     }
 
@@ -238,6 +277,11 @@ object JoiAssistant {
         startManualListen(context, true)
     }
 
+    /**
+     * Wywołanie Joi z dwukliku klawiszy Vol+/Vol- lub z dwukliku słuchawki Bluetooth:
+     * wstrzymuje muzykę, daje wibrację + sygnał i mówi „Tak, słucham?” przed otwarciem mikrofonu,
+     * dzięki czemu przy zgaszonym ekranie lub w słuchawkach zawsze wiesz, że Joi słucha.
+     */
     fun startVolumeHoldListen(context: Context) {
         val app = context.applicationContext
         init(app)
@@ -248,21 +292,39 @@ object JoiAssistant {
                 return@post
             }
             autoCloseDrawerAfterTurn = true
-            beginSessionInternal(app, ListenMode.ACTIVE_COMMAND, playPromptTone = true, vibrateFeedback = true)
+            val shouldSpeakPrompt = !RadioCommander.ttsMuted && ttsReady
+            beginSessionInternal(
+                ctx = app,
+                mode = ListenMode.ACTIVE_COMMAND,
+                playPromptTone = true,
+                vibrateFeedback = true,
+                speakGreetingFirst = shouldSpeakPrompt
+            )
         }
     }
 
     fun triggerHeadsetTouchListen(context: Context) {
-        RadioCommander.togglePlayPause(context.applicationContext)
+        startVolumeHoldListen(context.applicationContext)
     }
 
+    /**
+     * Cicha weryfikacja w tle z VoiceGuardService:
+     * NIE przycisza i NIE pauzuje muzyki na starcie, żeby telewizor w tle nie przerywał słuchania.
+     * Przyciszenie i odpowiedź „Tak, słucham?” następują dopiero po potwierdzeniu hasła „Joi”.
+     */
     fun onBackgroundWakeDetected(context: Context) {
         val app = context.applicationContext
         init(app)
         mainHandler.post {
             if (isSessionActive || !VoiceGuardService.guardEnabled) return@post
             autoCloseDrawerAfterTurn = false
-            beginSessionInternal(app, ListenMode.WAKE_VERIFY, playPromptTone = false, vibrateFeedback = false)
+            beginSessionInternal(
+                ctx = app,
+                mode = ListenMode.WAKE_VERIFY,
+                playPromptTone = false,
+                vibrateFeedback = false,
+                speakGreetingFirst = false
+            )
         }
     }
 
@@ -308,6 +370,7 @@ object JoiAssistant {
         mainHandler.post {
             sessionToken = SystemClock.elapsedRealtimeNanos()
             sessionWatchdogJob?.cancel()
+            speechFallbackJob?.cancel()
             pendingAfterSpeechAction = null
             isListening = false
             isSpeaking = false
@@ -319,15 +382,26 @@ object JoiAssistant {
         }
     }
 
+    private fun pauseMediaSafelyForJoi() {
+        if (RadioCommander.isPlaying) {
+            RadioCommander.pausedForActiveJoi = true
+            RadioCommander.forwardingPlayerRef?.internalAppTransportCallUntilMs = SystemClock.elapsedRealtime() + 400L
+            RadioCommander.player?.pause()
+        }
+        RadioCommander.setAudioDucked(true)
+    }
+
     private fun beginSessionInternal(
         ctx: Context,
         mode: ListenMode,
         playPromptTone: Boolean,
-        vibrateFeedback: Boolean
+        vibrateFeedback: Boolean,
+        speakGreetingFirst: Boolean
     ) {
         sessionToken = SystemClock.elapsedRealtimeNanos()
         val myToken = sessionToken
         sessionWatchdogJob?.cancel()
+        speechFallbackJob?.cancel()
         pendingAfterSpeechAction = null
 
         ensureTtsInitialized(ctx)
@@ -335,6 +409,7 @@ object JoiAssistant {
         isSpeaking = false
         stopSpeakingVisualizerLoop()
         commandStartedNewPlayback = false
+        wakeConfirmedInPartial = false
 
         val wasPlaying = RadioCommander.isPlaying || RadioCommander.pausedForActiveJoi
         if (!isSessionActive) {
@@ -342,43 +417,56 @@ object JoiAssistant {
         }
         isSessionActive = true
         listenMode = mode
-        isListening = (mode != ListenMode.WAKE_VERIFY)
+        isListening = false
         peakRmsDbInTurn = -10f
 
         ensureNormalMediaAudioMode(ctx)
 
         if (mode == ListenMode.WAKE_VERIFY) {
-            RadioCommander.setAudioDucked(true)
-        } else {
-            if (RadioCommander.isPlaying) {
-                RadioCommander.pausedForActiveJoi = true
-                RadioCommander.player?.pause()
-            }
-            RadioCommander.setAudioDucked(true)
-            updateTranscript("Słucham — powiedz komendę...")
-            RadioCommander.updateStatus("Joi słucha — powiedz komendę...")
-            emitVisualizer(0.12f, false)
+            // Tryb cichej weryfikacji: brak pauzy i brak ściszania muzyki dopóki nie padnie hasło „Joi”
+            val verifyDelayMs = 45L
+            mainHandler.postDelayed({
+                if (sessionToken != myToken || !isSessionActive) return@postDelayed
+                startSpeechRecognizerOnMain(ctx, ListenMode.WAKE_VERIFY, myToken)
+            }, verifyDelayMs)
+            armWatchdog(ctx, myToken, 5_600L)
+            return
         }
+
+        pauseMediaSafelyForJoi()
+        updateTranscript("Tak, słucham — powiedz komendę...")
+        RadioCommander.updateStatus("Joi słucha — powiedz komendę...")
+        emitVisualizer(0.12f, false)
         notifyJoiState(ctx)
 
         if (vibrateFeedback) vibrateShort(ctx, 55L)
         if (playPromptTone) playReadyBeep()
 
-        val startDelay = if (playPromptTone) 160L else 50L
+        if (speakGreetingFirst && !RadioCommander.ttsMuted && ttsReady) {
+            mainHandler.postDelayed({
+                if (sessionToken != myToken || !isSessionActive) return@postDelayed
+                speakInternal(ctx, "Tak, słucham?", openFollowUpMicAfter = true, followUpMode = ListenMode.ACTIVE_COMMAND)
+            }, 140L)
+            return
+        }
+
+        val startDelay = if (playPromptTone) 180L else 60L
         mainHandler.postDelayed({
             if (sessionToken != myToken || !isSessionActive) return@postDelayed
             startSpeechRecognizerOnMain(ctx, mode, myToken)
         }, startDelay)
 
-        armWatchdog(ctx, myToken, if (mode == ListenMode.WAKE_VERIFY) 7_000L else 11_500L)
+        armWatchdog(ctx, myToken, 11_500L)
     }
 
     private fun startSpeechRecognizerOnMain(ctx: Context, mode: ListenMode, token: Long) {
         destroyRecognizerOnMain()
         if (!SpeechRecognizer.isRecognitionAvailable(ctx)) {
             isListening = false
-            updateTranscript("Brak usługi rozpoznawania mowy Google")
-            RadioCommander.updateStatus("Brak usługi rozpoznawania mowy Google")
+            if (mode != ListenMode.WAKE_VERIFY) {
+                updateTranscript("Brak usługi rozpoznawania mowy Google")
+                RadioCommander.updateStatus("Brak usługi rozpoznawania mowy Google")
+            }
             finishAndRestoreMedia(ctx, forceNoResume = false)
             return
         }
@@ -391,7 +479,9 @@ object JoiAssistant {
         }
         recognizer = sr
         isListening = (mode != ListenMode.WAKE_VERIFY)
-        notifyJoiState(ctx)
+        if (mode != ListenMode.WAKE_VERIFY) {
+            notifyJoiState(ctx)
+        }
 
         sr.setRecognitionListener(object : RecognitionListener {
             override fun onReadyForSpeech(params: Bundle?) {
@@ -407,7 +497,7 @@ object JoiAssistant {
 
             override fun onRmsChanged(rmsdB: Float) {
                 if (rmsdB > peakRmsDbInTurn) peakRmsDbInTurn = rmsdB
-                if (mode != ListenMode.WAKE_VERIFY && isListening) {
+                if ((mode != ListenMode.WAKE_VERIFY || wakeConfirmedInPartial) && isListening) {
                     val normLvl = ((rmsdB + 2f) / 10f).coerceIn(0.05f, 1.0f)
                     emitVisualizer(normLvl, false)
                 }
@@ -419,24 +509,38 @@ object JoiAssistant {
                 isListening = false
                 emitVisualizer(0f, false)
                 ensureNormalMediaAudioMode(ctx)
-                notifyJoiState(ctx)
+                if (mode != ListenMode.WAKE_VERIFY || wakeConfirmedInPartial) {
+                    notifyJoiState(ctx)
+                }
             }
 
             override fun onPartialResults(partialResults: Bundle?) {
                 if (sessionToken != token) return
-                val rawPart = partialResults
-                    ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-                    ?.firstOrNull()
-                    ?.trim()
-                    .orEmpty()
+                val partialList = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION).orEmpty()
+                val rawPart = partialList.firstOrNull()?.trim().orEmpty()
                 if (rawPart.isBlank()) return
 
                 if (mode == ListenMode.WAKE_VERIFY) {
-                    if (matchesWakeWord(rawPart.normalizePl())) {
-                        isListening = true
-                        updateTranscript("Słucham...")
-                        RadioCommander.updateStatus("Joi słucha...")
-                        notifyJoiState(ctx)
+                    val anyWakeMatch = partialList.any { cand ->
+                        val n = cand.normalizePl()
+                        matchesWakeWord(n) || directCommandPrefixes.any { n.startsWith(it) }
+                    }
+                    if (anyWakeMatch) {
+                        if (!wakeConfirmedInPartial) {
+                            wakeConfirmedInPartial = true
+                            isListening = true
+                            pauseMediaSafelyForJoi()
+                            updateTranscript("Słucham...")
+                            RadioCommander.updateStatus("Joi słucha...")
+                            notifyJoiState(ctx)
+                        }
+                    } else if (!wakeConfirmedInPartial) {
+                        // Szybkie odcięcie telewizora/rozmowy w tle: jeśli padły już >= 4 słowa bez „Joi”, przerywamy cicho od razu
+                        val wordCount = rawPart.normalizePl().split(" ").count { it.length >= 2 }
+                        if (wordCount >= 4) {
+                            destroyRecognizerOnMain()
+                            finishAndRestoreMedia(ctx, forceNoResume = false)
+                        }
                     }
                 } else {
                     updateTranscript("„$rawPart”")
@@ -449,7 +553,6 @@ object JoiAssistant {
                 emitVisualizer(0f, false)
                 destroyRecognizerOnMain()
                 ensureNormalMediaAudioMode(ctx)
-                notifyJoiState(ctx)
                 val candidates = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION).orEmpty()
                 handleRecognitionCandidates(ctx, mode, candidates, token)
             }
@@ -460,8 +563,7 @@ object JoiAssistant {
                 emitVisualizer(0f, false)
                 destroyRecognizerOnMain()
                 ensureNormalMediaAudioMode(ctx)
-                notifyJoiState(ctx)
-                handleRecognitionError(ctx, mode)
+                handleRecognitionError(ctx, mode, token)
             }
 
             override fun onEvent(eventType: Int, params: Bundle?) {}
@@ -471,15 +573,15 @@ object JoiAssistant {
             putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
             putExtra(RecognizerIntent.EXTRA_LANGUAGE, "pl-PL")
             putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, "pl-PL")
-            putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 4)
+            putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 5)
             putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
             putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, ctx.packageName)
             if (mode == ListenMode.WAKE_VERIFY) {
-                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 900L)
-                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 700L)
+                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 780L)
+                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 580L)
             } else {
-                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1450L)
-                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 1100L)
+                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1500L)
+                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 1150L)
             }
         }
 
@@ -490,6 +592,27 @@ object JoiAssistant {
         }
     }
 
+    private fun promptWakeAcknowledgementAndListen(ctx: Context, token: Long) {
+        pauseMediaSafelyForJoi()
+        listenMode = ListenMode.ACTIVE_COMMAND
+        updateTranscript("Tak, słucham?")
+        RadioCommander.updateStatus("Joi: Tak, słucham?")
+        vibrateShort(ctx, 45L)
+        playReadyBeep()
+
+        // Odczekujemy 200 ms po zamknięciu mikrofonu Google, aby OxygenOS 16 nie uciął odpowiedzi głosowej TTS
+        mainHandler.postDelayed({
+            if (sessionToken != token || !isSessionActive) return@postDelayed
+            ensureNormalMediaAudioMode(ctx)
+            if (!RadioCommander.ttsMuted && ttsReady) {
+                speakInternal(ctx, "Tak, słucham?", openFollowUpMicAfter = true, followUpMode = ListenMode.ACTIVE_COMMAND)
+            } else {
+                startSpeechRecognizerOnMain(ctx, ListenMode.ACTIVE_COMMAND, token)
+                armWatchdog(ctx, token, 11_000L)
+            }
+        }, 200L)
+    }
+
     private fun handleRecognitionCandidates(
         ctx: Context,
         mode: ListenMode,
@@ -498,7 +621,11 @@ object JoiAssistant {
     ) {
         val rawBest = candidates.firstOrNull { it.isNotBlank() }?.trim().orEmpty()
         if (rawBest.isBlank()) {
-            finishAndRestoreMedia(ctx, forceNoResume = false)
+            if (mode == ListenMode.WAKE_VERIFY && wakeConfirmedInPartial) {
+                promptWakeAcknowledgementAndListen(ctx, token)
+            } else {
+                finishAndRestoreMedia(ctx, forceNoResume = false)
+            }
             return
         }
 
@@ -510,34 +637,28 @@ object JoiAssistant {
                 matchesWakeWord(norm) || directCommandPrefixes.any { norm.startsWith(it) }
             }
 
-            if (matchedCandidate == null || (peakRmsDbInTurn > -9f && peakRmsDbInTurn < minWakeRms && sens <= 2)) {
+            if (matchedCandidate == null) {
+                if (wakeConfirmedInPartial) {
+                    promptWakeAcknowledgementAndListen(ctx, token)
+                } else {
+                    // Ciche odrzucenie mowy z TV — bez zmiany transkrypcji i bez dotykania muzyki
+                    finishAndRestoreMedia(ctx, forceNoResume = false)
+                }
+                return
+            }
+
+            if (peakRmsDbInTurn > -9f && peakRmsDbInTurn < minWakeRms && sens <= 2 && !wakeConfirmedInPartial) {
                 finishAndRestoreMedia(ctx, forceNoResume = false)
                 return
             }
 
             val stripped = stripWakePrefix(matchedCandidate)
             if (stripped.length < 3) {
-                if (RadioCommander.isPlaying) {
-                    RadioCommander.pausedForActiveJoi = true
-                    RadioCommander.player?.pause()
-                }
-                listenMode = ListenMode.ACTIVE_COMMAND
-                updateTranscript("Słucham?")
-                RadioCommander.updateStatus("Joi: Słucham?")
-                if (!RadioCommander.ttsMuted && ttsReady) {
-                    speakInternal(ctx, "Słucham?", openFollowUpMicAfter = true)
-                } else {
-                    playReadyBeep()
-                    mainHandler.postDelayed({
-                        if (sessionToken == token && isSessionActive) {
-                            startSpeechRecognizerOnMain(ctx, ListenMode.ACTIVE_COMMAND, token)
-                            armWatchdog(ctx, token, 10_000L)
-                        }
-                    }, 180L)
-                }
+                promptWakeAcknowledgementAndListen(ctx, token)
                 return
             }
 
+            pauseMediaSafelyForJoi()
             executeRecognizedCommand(ctx, stripped, token)
             return
         }
@@ -571,10 +692,14 @@ object JoiAssistant {
 
             if (reply.isNotBlank() && !RadioCommander.ttsMuted && ttsReady) {
                 if (RadioCommander.isPlaying && outcome.expectFollowUpAnswer) {
-                    RadioCommander.pausedForActiveJoi = true
-                    RadioCommander.player?.pause()
+                    pauseMediaSafelyForJoi()
                 }
-                speakInternal(ctx, reply, openFollowUpMicAfter = outcome.expectFollowUpAnswer)
+                speakInternal(
+                    ctx = ctx,
+                    text = reply,
+                    openFollowUpMicAfter = outcome.expectFollowUpAnswer,
+                    followUpMode = ListenMode.DIALOG_FOLLOW_UP
+                )
             } else {
                 if (outcome.expectFollowUpAnswer) {
                     listenMode = ListenMode.DIALOG_FOLLOW_UP
@@ -595,23 +720,45 @@ object JoiAssistant {
         }
     }
 
-    private fun handleRecognitionError(ctx: Context, mode: ListenMode) {
+    private fun handleRecognitionError(ctx: Context, mode: ListenMode, token: Long) {
+        if (mode == ListenMode.WAKE_VERIFY) {
+            if (wakeConfirmedInPartial) {
+                promptWakeAcknowledgementAndListen(ctx, token)
+            } else {
+                finishAndRestoreMedia(ctx, forceNoResume = false)
+            }
+            return
+        }
         if (mode == ListenMode.DIALOG_FOLLOW_UP) {
             JoiEmbeddedNlu.clearFollowUp()
         }
-        if (mode != ListenMode.WAKE_VERIFY) {
-            updateTranscript("Nie usłyszałam komendy.")
-        }
+        updateTranscript("Nie usłyszałam komendy.")
         finishAndRestoreMedia(ctx, forceNoResume = false)
     }
 
-    private fun speakInternal(ctx: Context, text: String, openFollowUpMicAfter: Boolean) {
+    private fun speakInternal(
+        ctx: Context,
+        text: String,
+        openFollowUpMicAfter: Boolean,
+        followUpMode: ListenMode = ListenMode.DIALOG_FOLLOW_UP
+    ) {
         ensureTtsInitialized(ctx)
         ensureNormalMediaAudioMode(ctx)
+        speechFallbackJob?.cancel()
 
+        val myToken = sessionToken
         val engine = tts
         if (engine == null || !ttsReady || RadioCommander.ttsMuted) {
-            if (isSessionActive && !openFollowUpMicAfter) {
+            if (openFollowUpMicAfter && isSessionActive && sessionToken == myToken) {
+                listenMode = followUpMode
+                playReadyBeep()
+                mainHandler.postDelayed({
+                    if (sessionToken == myToken && isSessionActive) {
+                        startSpeechRecognizerOnMain(ctx, followUpMode, myToken)
+                        armWatchdog(ctx, myToken, 11_500L)
+                    }
+                }, 180L)
+            } else if (isSessionActive) {
                 if (commandStartedNewPlayback && autoCloseDrawerAfterTurn) {
                     mainHandler.post { onAutoCloseDrawerRequested?.invoke() }
                 }
@@ -620,19 +767,20 @@ object JoiAssistant {
             return
         }
 
-        val myToken = sessionToken
         if (RadioCommander.player?.isPlaying == true) {
             RadioCommander.setAudioDucked(true)
         }
+        requestTransientTtsAudioFocus(ctx)
 
         pendingAfterSpeechAction = {
+            abandonTransientTtsAudioFocus(ctx)
             if (openFollowUpMicAfter && isSessionActive && sessionToken == myToken) {
-                listenMode = ListenMode.DIALOG_FOLLOW_UP
-                updateTranscript("Słucham odpowiedzi...")
+                listenMode = followUpMode
+                updateTranscript(if (followUpMode == ListenMode.ACTIVE_COMMAND) "Słucham komendy..." else "Słucham odpowiedzi...")
                 playReadyBeep()
                 mainHandler.postDelayed({
                     if (sessionToken == myToken && isSessionActive) {
-                        startSpeechRecognizerOnMain(ctx, ListenMode.DIALOG_FOLLOW_UP, myToken)
+                        startSpeechRecognizerOnMain(ctx, followUpMode, myToken)
                         armWatchdog(ctx, myToken, 11_500L)
                     }
                 }, 200L)
@@ -655,7 +803,17 @@ object JoiAssistant {
         startSpeakingVisualizerLoop()
         notifyJoiState(ctx)
 
+        // Bezpiecznik przeciw zagubieniu callbacku UtteranceProgressListener na Bluetooth / OxygenOS
+        val estSpeakDurationMs = (1_350L + text.length * 78L).coerceIn(1_700L, 12_500L)
+        speechFallbackJob = scope.launch {
+            delay(estSpeakDurationMs)
+            if (isSpeaking && pendingAfterSpeechAction != null && sessionToken == myToken) {
+                onSpeechFinished()
+            }
+        }
+
         mainHandler.postDelayed({
+            if (sessionToken != myToken && isSessionActive) return@postDelayed
             ensureNormalMediaAudioMode(ctx)
             val params = Bundle().apply {
                 putInt(TextToSpeech.Engine.KEY_PARAM_STREAM, AudioManager.STREAM_MUSIC)
@@ -665,10 +823,12 @@ object JoiAssistant {
             if (code == TextToSpeech.ERROR) {
                 onSpeechFinished()
             }
-        }, 140L)
+        }, 160L)
     }
 
     private fun onSpeechFinished() {
+        speechFallbackJob?.cancel()
+        speechFallbackJob = null
         isSpeaking = false
         stopSpeakingVisualizerLoop()
         val action = pendingAfterSpeechAction
@@ -676,6 +836,7 @@ object JoiAssistant {
         if (action != null) {
             action.invoke()
         } else {
+            abandonTransientTtsAudioFocus(appCtx)
             RadioCommander.setAudioDucked(false)
             notifyJoiState(appCtx)
         }
@@ -683,7 +844,11 @@ object JoiAssistant {
 
     private fun finishAndRestoreMedia(ctx: Context?, forceNoResume: Boolean) {
         sessionWatchdogJob?.cancel()
+        speechFallbackJob?.cancel()
         pendingAfterSpeechAction = null
+        val prevMode = listenMode
+        val wasWakeConfirmed = wakeConfirmedInPartial
+        wakeConfirmedInPartial = false
         isListening = false
         isSpeaking = false
         stopSpeakingVisualizerLoop()
@@ -692,8 +857,19 @@ object JoiAssistant {
         isSessionActive = false
 
         destroyRecognizerOnMain()
+        abandonTransientTtsAudioFocus(ctx)
         if (ctx != null) ensureNormalMediaAudioMode(ctx)
-        RadioCommander.setAudioDucked(false)
+
+        if (RadioCommander.audioDucked) {
+            RadioCommander.setAudioDucked(false)
+        }
+
+        val silentTvReject = (prevMode == ListenMode.WAKE_VERIFY && !wasWakeConfirmed && !RadioCommander.pausedForActiveJoi)
+        if (silentTvReject) {
+            resumeMediaAfterSession = false
+            commandStartedNewPlayback = false
+            return
+        }
 
         val shouldResume = !forceNoResume && !commandStartedNewPlayback &&
             (resumeMediaAfterSession || RadioCommander.pausedForActiveJoi)
@@ -706,6 +882,7 @@ object JoiAssistant {
                 if (!isSessionActive) {
                     val exo = RadioCommander.player
                     if (exo != null && exo.currentMediaItem != null && !exo.isPlaying) {
+                        RadioCommander.forwardingPlayerRef?.internalAppTransportCallUntilMs = SystemClock.elapsedRealtime() + 350L
                         exo.play()
                     }
                     notifyJoiState(ctx)
@@ -743,7 +920,7 @@ object JoiAssistant {
         var working = raw.trim()
         val prefixes = listOf(
             "hej joi", "halo joi", "sluchaj joi", "ok joi", "okej joi",
-            "joi", "dzoj", "dzoi", "joy", "joie", "jola"
+            "joi", "dzoj", "dzoi", "joy", "joie", "joja", "joji", "jola", "joli"
         )
         val norm = working.normalizePl()
         for (p in prefixes) {
@@ -764,9 +941,9 @@ object JoiAssistant {
 
     private fun playReadyBeep() {
         runCatching {
-            val tg = ToneGenerator(AudioManager.STREAM_MUSIC, 65)
-            tg.startTone(ToneGenerator.TONE_PROP_BEEP, 95)
-            mainHandler.postDelayed({ runCatching { tg.release() } }, 220L)
+            val tg = ToneGenerator(AudioManager.STREAM_MUSIC, 78)
+            tg.startTone(ToneGenerator.TONE_PROP_BEEP, 110)
+            mainHandler.postDelayed({ runCatching { tg.release() } }, 250L)
         }
     }
 
@@ -1001,6 +1178,7 @@ private object JoiEmbeddedNlu {
 
     private fun setBluetoothSafeSystemVolumePct(am: AudioManager, pct: Int) {
         val clamped = pct.coerceIn(0, 100)
+        RadioCommander.internalVolumeChangeUntilMs = SystemClock.elapsedRealtime() + 450L
         runCatching {
             if (am.mode != AudioManager.MODE_NORMAL) am.mode = AudioManager.MODE_NORMAL
             val maxV = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
@@ -1010,7 +1188,7 @@ private object JoiEmbeddedNlu {
         RadioCommander.adjustVolumePercent(clamped)
     }
 
-    private suspend fun handleTeachAlias(ctx: Context, rawInput: String, norm: String): Outcome {
+    private suspend fun handleTeachAlias(ctx: Context, @Suppress("UNUSED_PARAMETER") rawInput: String, norm: String): Outcome {
         val body = norm
             .removePrefix("zapamietaj ze ")
             .removePrefix("zapamietaj ")
