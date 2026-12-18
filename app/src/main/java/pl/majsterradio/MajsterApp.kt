@@ -15,7 +15,6 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.ColorFilter
 import android.graphics.Paint
-import android.graphics.Path
 import android.graphics.PixelFormat
 import android.graphics.RectF
 import android.graphics.Typeface
@@ -29,6 +28,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.text.Editable
 import android.text.InputType
 import android.text.SpannableStringBuilder
@@ -136,7 +136,7 @@ class MainActivity : Activity() {
     companion object {
         private const val REQ_AUDIO_PERM_JOI = 2049
         private const val REQ_AUDIO_PERM_GUARD = 2050
-        private const val VOL_UP_HOLD_TRIGGER_MS = 1500L
+        private const val VOL_DOUBLE_CLICK_WINDOW_MS = 380L
     }
 
     private val uiScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
@@ -166,17 +166,17 @@ class MainActivity : Activity() {
     private var userDraggingSeekBar: Boolean = false
     private var lastSyncedActiveSignature: String = ""
 
-    // Obsługa przytrzymania Vol+ (1,5 sekundy) do wywołania Joi
-    private var volUpHoldTriggered: Boolean = false
-    private val volUpHoldRunnable = Runnable {
-        volUpHoldTriggered = true
-        runCatching {
-            window?.decorView?.performHapticFeedback(
-                HapticFeedbackConstants.LONG_PRESS,
-                HapticFeedbackConstants.FLAG_IGNORE_GLOBAL_SETTING
-            )
+    // Obsługa szybkiego dwukliku Vol+ lub Vol- do wywołania Joi przy aktywnym oknie aplikacji
+    private var pendingVolClickKeyCode: Int = 0
+    private var lastVolTapUpElapsedMs: Long = 0L
+    private var volHoldRepeating: Boolean = false
+    private val pendingSingleVolClickRunnable = Runnable {
+        val code = pendingVolClickKeyCode
+        pendingVolClickKeyCode = 0
+        lastVolTapUpElapsedMs = 0L
+        if (code == KeyEvent.KEYCODE_VOLUME_UP || code == KeyEvent.KEYCODE_VOLUME_DOWN) {
+            applySingleHardwareVolumeStep(code == KeyEvent.KEYCODE_VOLUME_UP)
         }
-        triggerJoiFromVolumeHold()
     }
 
     // Widoki głównego ekranu K-2049
@@ -299,19 +299,24 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        RadioCommander.isMainUiInForeground = true
         syncAllPlayerAndHudViews()
         refreshVisibleEpisodeCardsLive()
         syncSystemBackCallbackState()
     }
 
     override fun onPause() {
-        mainHandler.removeCallbacks(volUpHoldRunnable)
-        volUpHoldTriggered = false
+        RadioCommander.isMainUiInForeground = false
+        mainHandler.removeCallbacks(pendingSingleVolClickRunnable)
+        pendingVolClickKeyCode = 0
+        lastVolTapUpElapsedMs = 0L
+        volHoldRepeating = false
         super.onPause()
     }
 
     override fun onDestroy() {
-        mainHandler.removeCallbacks(volUpHoldRunnable)
+        RadioCommander.isMainUiInForeground = false
+        mainHandler.removeCallbacks(pendingSingleVolClickRunnable)
         MajsterOfflineStore.removeListener(offlineStoreListener)
         unregisterSystemBackNavigation()
         runCatching { unregisterReceiver(uiBroadcastReceiver) }
@@ -381,10 +386,6 @@ class MainActivity : Activity() {
         }
     }
 
-    /**
-     * Bezpośrednie otwarcie spisu odcinków podcastu z dowolnego miejsca aplikacji
-     * (katalogu, ulubionych, ostatnich, offline, mini-playera lub pełnego odtwarzacza).
-     */
     private fun navigateToPodcastEpisodeList(preset: PodcastPreset) {
         OnlineCatalogRepository.registerPodcast(preset)
         if (settingsModalVisible) setSettingsModalVisible(false)
@@ -425,11 +426,21 @@ class MainActivity : Activity() {
     }
 
     // =========================================================================
-    // WYWOŁANIE JOI PRZYTRZYMANIEM PRZYCISKU GŁOŚNOŚĆ+ (1,5 SEKUNDY)
+    // WYWOŁANIE JOI SZYBKIM DWUKLIKIEM PRZYCISKÓW VOL+ LUB VOL-
     // =========================================================================
 
-    private fun triggerJoiFromVolumeHold() {
-        if (JoiAssistant.isListening || JoiAssistant.isSpeaking) {
+    private fun applySingleHardwareVolumeStep(raise: Boolean) {
+        RadioCommander.internalVolumeChangeUntilMs = SystemClock.elapsedRealtime() + 500L
+        val am = getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+        am?.adjustStreamVolume(
+            AudioManager.STREAM_MUSIC,
+            if (raise) AudioManager.ADJUST_RAISE else AudioManager.ADJUST_LOWER,
+            AudioManager.FLAG_SHOW_UI
+        )
+    }
+
+    private fun triggerJoiFromVolumeDoubleClick() {
+        if (JoiAssistant.isSessionActive || JoiAssistant.isListening || JoiAssistant.isSpeaking) {
             JoiAssistant.cancelActiveSession(this)
             if (joiDrawerExpanded) setJoiDrawerExpanded(false)
             return
@@ -437,31 +448,61 @@ class MainActivity : Activity() {
         if (!fullPlayerVisible && !settingsModalVisible && !joiDrawerExpanded) {
             setJoiDrawerExpanded(true)
         }
-        startJoiListeningWithPermissionCheck()
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), REQ_AUDIO_PERM_JOI)
+            return
+        }
+        JoiAssistant.startVolumeHoldListen(this)
     }
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
-        if (event.keyCode == KeyEvent.KEYCODE_VOLUME_UP && !RadioCommander.isCarUiMode(this)) {
+        val code = event.keyCode
+        if ((code == KeyEvent.KEYCODE_VOLUME_UP || code == KeyEvent.KEYCODE_VOLUME_DOWN) &&
+            !RadioCommander.isCarUiMode(this)
+        ) {
             when (event.action) {
                 KeyEvent.ACTION_DOWN -> {
                     if (event.repeatCount == 0) {
-                        volUpHoldTriggered = false
-                        mainHandler.removeCallbacks(volUpHoldRunnable)
-                        mainHandler.postDelayed(volUpHoldRunnable, VOL_UP_HOLD_TRIGGER_MS)
+                        volHoldRepeating = false
+                    } else {
+                        // Przytrzymanie klawisza głośności płynnie podgłaśnia/ścisza
+                        if (!volHoldRepeating && pendingVolClickKeyCode != 0) {
+                            mainHandler.removeCallbacks(pendingSingleVolClickRunnable)
+                            val prevCode = pendingVolClickKeyCode
+                            pendingVolClickKeyCode = 0
+                            lastVolTapUpElapsedMs = 0L
+                            applySingleHardwareVolumeStep(prevCode == KeyEvent.KEYCODE_VOLUME_UP)
+                        }
+                        volHoldRepeating = true
+                        applySingleHardwareVolumeStep(code == KeyEvent.KEYCODE_VOLUME_UP)
                     }
                     return true
                 }
                 KeyEvent.ACTION_UP -> {
-                    mainHandler.removeCallbacks(volUpHoldRunnable)
-                    val wasHoldTriggered = volUpHoldTriggered
-                    volUpHoldTriggered = false
-                    if (!wasHoldTriggered && event.action == KeyEvent.ACTION_UP) {
-                        val am = getSystemService(Context.AUDIO_SERVICE) as? AudioManager
-                        am?.adjustStreamVolume(
-                            AudioManager.STREAM_MUSIC,
-                            AudioManager.ADJUST_RAISE,
-                            AudioManager.FLAG_SHOW_UI
-                        )
+                    if (volHoldRepeating) {
+                        volHoldRepeating = false
+                        return true
+                    }
+                    val now = SystemClock.elapsedRealtime()
+                    if (pendingVolClickKeyCode == code && (now - lastVolTapUpElapsedMs) <= VOL_DOUBLE_CLICK_WINDOW_MS) {
+                        mainHandler.removeCallbacks(pendingSingleVolClickRunnable)
+                        pendingVolClickKeyCode = 0
+                        lastVolTapUpElapsedMs = 0L
+                        runCatching {
+                            window?.decorView?.performHapticFeedback(
+                                HapticFeedbackConstants.LONG_PRESS,
+                                HapticFeedbackConstants.FLAG_IGNORE_GLOBAL_SETTING
+                            )
+                        }
+                        triggerJoiFromVolumeDoubleClick()
+                    } else {
+                        if (pendingVolClickKeyCode != 0 && pendingVolClickKeyCode != code) {
+                            mainHandler.removeCallbacks(pendingSingleVolClickRunnable)
+                            applySingleHardwareVolumeStep(pendingVolClickKeyCode == KeyEvent.KEYCODE_VOLUME_UP)
+                        }
+                        pendingVolClickKeyCode = code
+                        lastVolTapUpElapsedMs = now
+                        mainHandler.postDelayed(pendingSingleVolClickRunnable, VOL_DOUBLE_CLICK_WINDOW_MS)
                     }
                     return true
                 }
@@ -897,7 +938,7 @@ class MainActivity : Activity() {
             gravity = Gravity.CENTER_VERTICAL
         }
         joiStatusTv = TextView(this).apply {
-            text = "JOI GOTOWA • Powiedz, wpisz lub przytrzymaj Vol+ (1,5 s)"
+            text = "JOI GOTOWA • Powiedz „Joi”, kliknij 2× Vol+/Vol- lub 2× słuchawkę"
             setTextColor(Color.parseColor(K2049ClassicPalette.ACCENT_CYAN))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
             typeface = Typeface.DEFAULT_BOLD
@@ -1287,7 +1328,6 @@ class MainActivity : Activity() {
         }
         row.addView(textCol)
 
-        // Skrót 1-klikiem do spisu odcinków aktualnie odtwarzanego podcastu z dowolnego ekranu
         miniEpisodesBtn = TextView(this).apply {
             text = "☰"
             visibility = View.GONE
@@ -1643,7 +1683,6 @@ class MainActivity : Activity() {
         col.addView(fullTitleTv)
         col.addView(fullSubtitleTv)
 
-        // Pasek szybkich akcji podcastu w pełnym odtwarzaczu: Spis odcinków serii + Pobierz Offline
         fullPodcastQuickBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -2688,10 +2727,6 @@ class MainActivity : Activity() {
         }
     }
 
-    /**
-     * Bezpośrednia aktualizacja widocznych kart odcinków (paski postępu, pozostały czas,
-     * zielony znaczek „Ukończono ✓” oraz procent pobierania Offline) bez resetu przewijania.
-     */
     private fun refreshVisibleEpisodeCardsLive() {
         if (!::contentListView.isInitialized) return
         for (i in 0 until contentListView.childCount) {
@@ -2742,7 +2777,6 @@ class MainActivity : Activity() {
         val dlPct = MajsterOfflineStore.getDownloadProgress(ep.audioUrl) ?: 0
         val offlineEntry = if (isDownloaded) MajsterOfflineStore.getEntry(this, ep.audioUrl) else null
 
-        // Budowa tekstu metadanych w stylu z Twojego zrzutu ekranu ("Dzisiaj • pozostało: 2 godz. 8 min" / "Ukończono ✓")
         val sb = SpannableStringBuilder()
         if (ep.pubDate.isNotBlank()) {
             sb.append(formatShortPubDate(ep.pubDate))
@@ -2797,7 +2831,6 @@ class MainActivity : Activity() {
         if (sb.isEmpty()) sb.append("Podcast • Polska")
         holder.metaTv.text = sb
 
-        // Pasek postępu przesłuchania obok czasu pozostałego (ukrywany dla czystego "Ukończono ✓" lub nieodtwarzanych)
         if (!isCompleted && progressFraction > 0.005f) {
             holder.progressBar.visibility = View.VISIBLE
             holder.progressBar.setProgressFraction(
@@ -2808,7 +2841,6 @@ class MainActivity : Activity() {
             holder.progressBar.visibility = View.GONE
         }
 
-        // Przycisk Offline (+ Offline / ⬇ XX% / ✓ Offline)
         holder.offlineBtn.bindState(
             downloaded = isDownloaded,
             downloading = isDownloading,
@@ -2816,7 +2848,6 @@ class MainActivity : Activity() {
             classic = classic
         )
 
-        // Przycisk ręcznego oznaczenia jako odsłuchany (✓)
         if (isCompleted) {
             holder.markPlayedBtn.text = "✓ Odsłuchane"
             holder.markPlayedBtn.setTextColor(Color.parseColor("#4ADE80"))
@@ -3400,7 +3431,6 @@ class MainActivity : Activity() {
                 }
                 inner.addView(descTv)
 
-                // Wiersz statusu przesłuchania + pasek postępu (wzorowany na Spotify / Kryminatorium)
                 val statusProgressRow = LinearLayout(this@MainActivity).apply {
                     orientation = LinearLayout.HORIZONTAL
                     gravity = Gravity.CENTER_VERTICAL
@@ -3432,7 +3462,6 @@ class MainActivity : Activity() {
                 statusProgressRow.addView(progressBar)
                 inner.addView(statusProgressRow)
 
-                // Dolny pasek narzędzi odcinka: [+ Offline] [✓ Oznacz] [☰ Odcinki] ------> [▶ Play]
                 val actionsRow = LinearLayout(this@MainActivity).apply {
                     orientation = LinearLayout.HORIZONTAL
                     gravity = Gravity.CENTER_VERTICAL
@@ -4347,7 +4376,7 @@ class MainActivity : Activity() {
             return
         }
         if (requestCode == REQ_AUDIO_PERM_JOI) {
-            JoiAssistant.startManualListen(this)
+            JoiAssistant.startVolumeHoldListen(this)
         } else if (requestCode == REQ_AUDIO_PERM_GUARD) {
             startGuardForegroundServiceCompat()
         }
