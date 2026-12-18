@@ -1,7 +1,3 @@
-MajsterRadio (K-2049) — Poprawki Joi (Krok 2 z 3): MajsterCore.kt
-
-Wklej poniższą kompletną zawartość do pliku app/src/main/java/pl/majsterradio/MajsterCore.kt (Ctrl + A ➔ Delete ➔ Ctrl + V na GitHubie).
-
 package pl.majsterradio
 
 import android.app.Notification
