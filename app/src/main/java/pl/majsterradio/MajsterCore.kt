@@ -332,6 +332,10 @@ object RadioCommander {
     @Volatile private var lastCustomRadioQuery: String? = null
     private var networkCallbackRegistered: Boolean = false
 
+    @Volatile private var autoNextInFlight: Boolean = false
+    @Volatile private var lastEndedEpisodeUrl: String = ""
+    @Volatile private var lastEndedElapsedMs: Long = 0L
+
     private val episodesMemoryCache = ConcurrentHashMap<String, List<EpisodeItem>>()
     private val episodesFullyLoadedSet = ConcurrentHashMap.newKeySet<String>()
 
@@ -346,14 +350,25 @@ object RadioCommander {
             val pod = currentPodcastPreset
             val ep = currentEpisodeItem
             if (ctx != null && p != null && pod != null && ep != null) {
-                val pos = p.currentPosition
-                val dur = p.duration.coerceAtLeast(0L)
+                val pos = p.currentPosition.coerceAtLeast(0L)
+                val dur = p.duration.takeIf { it > 0L } ?: ep.durationMs.coerceAtLeast(0L)
                 if (p.isPlaying && pos > 4000L) {
+                    val wasCompletedBefore = PodcastHistoryStore.isEpisodeCompleted(ctx, ep.audioUrl, ep.title)
                     PodcastHistoryStore.save(ctx, SavedProgress(
-                        audioUrl = ep.audioUrl, podcastName = pod.name, episodeTitle = ep.title,
-                        positionMs = pos, durationMs = dur, accentHex = pod.accentHex,
-                        updatedAt = System.currentTimeMillis(), artworkUrl = ep.artworkUrl.ifBlank { pod.artworkUrl }
+                        audioUrl = ep.audioUrl,
+                        podcastName = pod.name,
+                        episodeTitle = ep.title,
+                        positionMs = pos,
+                        durationMs = dur,
+                        accentHex = pod.accentHex,
+                        updatedAt = System.currentTimeMillis(),
+                        artworkUrl = ep.artworkUrl.ifBlank { pod.artworkUrl }
                     ))
+                    val isCompletedNow = PodcastHistoryStore.isEpisodeCompleted(ctx, ep.audioUrl, ep.title)
+                    if (!wasCompletedBefore && isCompletedNow) {
+                        onAutoCatalogChanged?.invoke()
+                        notifyUiState(ctx)
+                    }
                 }
                 onProgressTick?.invoke(pos, dur)
             }
@@ -403,14 +418,24 @@ object RadioCommander {
         liveTrackHistory.clear()
     }
 
+    fun isCurrentEpisodeOffline(): Boolean {
+        val ctx = appContext ?: return false
+        val ep = currentEpisodeItem ?: return false
+        return MajsterOfflineStore.isDownloaded(ctx, ep.audioUrl)
+    }
+
     fun getCurrentStreamQualityLabel(): String {
-        if (currentPodcastPreset != null) return "Podcast RSS"
+        if (currentPodcastPreset != null) {
+            return if (isCurrentEpisodeOffline()) "Podcast • Pobrany Offline" else "Podcast RSS"
+        }
         val v = currentStreamVariants.getOrNull(currentStreamIndex) ?: return "128k LIVE"
         return if (currentStreamVariants.size > 1) "${v.label} (${currentStreamIndex + 1}/${currentStreamVariants.size})" else v.label
     }
 
     fun getCurrentStreamShortBadge(): String {
-        if (currentPodcastPreset != null) return "RSS"
+        if (currentPodcastPreset != null) {
+            return if (isCurrentEpisodeOffline()) "OFFLINE" else "RSS"
+        }
         return currentStreamVariants.getOrNull(currentStreamIndex)?.label ?: "128k MP3"
     }
 
@@ -436,7 +461,7 @@ object RadioCommander {
     fun selectStreamVariant(index: Int): String = selectStreamQualityIndex(index)
 
     fun cycleStreamQuality(): String {
-        if (currentPodcastPreset != null) return "Podcast"
+        if (currentPodcastPreset != null) return getCurrentStreamShortBadge()
         if (currentStreamVariants.size <= 1) {
             val stName = currentStationTitle
             scope.launch(Dispatchers.IO) {
@@ -542,7 +567,7 @@ object RadioCommander {
         }
     }
 
-    private fun hasActiveInternet(ctx: Context): Boolean = try {
+    fun hasActiveInternet(ctx: Context): Boolean = try {
         val cm = ctx.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
         val net = cm?.activeNetwork
         val caps = if (net != null) cm.getNetworkCapabilities(net) else null
@@ -724,6 +749,12 @@ object RadioCommander {
                 notifyUiState()
             }
 
+            override fun onPlaybackStateChanged(playbackState: Int) {
+                if (playbackState == Player.STATE_ENDED && currentPodcastPreset != null && currentEpisodeItem != null) {
+                    handlePodcastEpisodeEnded()
+                }
+            }
+
             override fun onMediaMetadataChanged(mediaMetadata: MediaMetadata) {
                 if (currentPodcastPreset == null) {
                     val liveTrack = mediaMetadata.title?.toString()?.trim().orEmpty()
@@ -742,6 +773,19 @@ object RadioCommander {
 
             override fun onPlayerError(error: PlaybackException) {
                 saveSnapshotNow()
+                val ctx = appContext
+                val pod = currentPodcastPreset
+                val ep = currentEpisodeItem
+                if (ctx != null && pod != null && ep != null && MajsterOfflineStore.isDownloaded(ctx, ep.audioUrl)) {
+                    val localUri = MajsterOfflineStore.resolvePlayableUriOrUrl(ctx, ep.audioUrl)
+                    val curUriStr = exo.currentMediaItem?.localConfiguration?.uri?.toString().orEmpty()
+                    if (!curUriStr.startsWith("file:")) {
+                        val resumePos = exo.currentPosition.coerceAtLeast(0L)
+                        frequencyTag = "PODCAST • OFFLINE"
+                        playUrlInternal(localUri, ep.title, pod.name, currentArtBytes, resumePos, currentArtUrl, ep.description, pod.name, true)
+                        return
+                    }
+                }
                 if (currentStreamIndex + 1 < currentStreamVariants.size) {
                     currentStreamIndex++
                     val fallback = currentStreamVariants.get(currentStreamIndex)
@@ -758,17 +802,176 @@ object RadioCommander {
         return exo
     }
 
+    /**
+     * Obsługa zakończenia odcinka podcastu:
+     * 1) Oznacza odcinek jako w 100% odsłuchany (✓ Ukończono).
+     * 2) Jeśli w ustawieniach włączono Auto-odtwarzanie, uruchamia kolejny odcinek chronologicznie
+     *    (np. odcinek 12 -> 13), a przy braku zasięgu — kolejny pobrany odcinek z pamięci Offline.
+     */
+    private fun handlePodcastEpisodeEnded() {
+        val ctx = appContext ?: return
+        val pod = currentPodcastPreset ?: return
+        val finishedEp = currentEpisodeItem ?: return
+
+        val nowElapsed = SystemClock.elapsedRealtime()
+        if (autoNextInFlight) return
+        if (lastEndedEpisodeUrl == finishedEp.audioUrl && (nowElapsed - lastEndedElapsedMs) < 3500L) return
+        lastEndedEpisodeUrl = finishedEp.audioUrl
+        lastEndedElapsedMs = nowElapsed
+
+        val realDur = player?.duration?.takeIf { it > 0L } ?: finishedEp.durationMs
+        val epWithDur = if (realDur > 0L && finishedEp.durationMs <= 0L) finishedEp.copy(durationMs = realDur) else finishedEp
+        PodcastHistoryStore.markEpisodeCompleted(
+            context = ctx,
+            podcastName = pod.name,
+            ep = epWithDur,
+            accentHex = pod.accentHex,
+            fallbackArtworkUrl = pod.artworkUrl
+        )
+        onProgressTick?.invoke(realDur.coerceAtLeast(0L), realDur.coerceAtLeast(0L))
+        onAutoCatalogChanged?.invoke()
+
+        if (!K2049ThemePrefs.isAutoPlayNextEpisodeEnabled(ctx)) {
+            isPlaying = false
+            statusDetail = "Ukończono odcinek ✓: ${finishedEp.title}"
+            notifyUiState(ctx)
+            return
+        }
+
+        playNextChronologicalPodcastEpisode(ctx, pod, finishedEp)
+    }
+
+    fun playNextChronologicalPodcastEpisode(
+        ctx: Context? = appContext,
+        basePodcast: PodcastPreset? = currentPodcastPreset,
+        finishedEp: EpisodeItem? = currentEpisodeItem
+    ): Boolean {
+        val c = ctx ?: appContext ?: return false
+        val pod = basePodcast ?: currentPodcastPreset ?: return false
+        val curEp = finishedEp ?: currentEpisodeItem ?: return false
+        if (autoNextInFlight) return false
+
+        autoNextInFlight = true
+        statusDetail = "Ukończono ✓ • Szukam kolejnego odcinka..."
+        notifyUiState(c)
+
+        scope.launch {
+            try {
+                val internetAvailable = hasActiveInternet(c)
+                var nextPair: Pair<PodcastPreset, EpisodeItem>? = null
+
+                if (!internetAvailable) {
+                    nextPair = withContext(Dispatchers.IO) {
+                        findNextOfflineEpisode(c, pod, curEp)
+                    }
+                } else {
+                    val eps = withContext(Dispatchers.IO) { fetchPodcastEpisodesList(pod, maxCount = 80) }
+                    if (eps.size >= 2) {
+                        val curNormTitle = normalizePl(curEp.title)
+                        val curIdx = eps.indexOfFirst {
+                            it.audioUrl == curEp.audioUrl ||
+                                (curNormTitle.length >= 5 && normalizePl(it.title) == curNormTitle)
+                        }
+
+                        var chosen: EpisodeItem? = null
+                        if (curIdx > 0) {
+                            // Lista RSS jest od najnowszych (0) do najstarszych (lastIndex).
+                            // Kolejny chronologicznie to wyższy numer odcinka, czyli indeks curIdx - 1 w górę.
+                            for (i in (curIdx - 1) downTo 0) {
+                                val cand = eps[i]
+                                if (!PodcastHistoryStore.isEpisodeCompleted(c, cand.audioUrl, cand.title)) {
+                                    chosen = cand
+                                    break
+                                }
+                            }
+                        }
+
+                        // Gdy słuchaliśmy najnowszego odcinka (curIdx == 0) lub nowsze są już ukończone —
+                        // wybierz pierwszy nieodsłuchany odcinek z listy tej samej serii.
+                        if (chosen == null) {
+                            chosen = eps.firstOrNull { cand ->
+                                cand.audioUrl != curEp.audioUrl &&
+                                    !PodcastHistoryStore.isEpisodeCompleted(c, cand.audioUrl, cand.title)
+                            }
+                        }
+
+                        if (chosen != null) {
+                            nextPair = pod to chosen
+                        }
+                    }
+
+                    if (nextPair == null) {
+                        nextPair = withContext(Dispatchers.IO) {
+                            findNextOfflineEpisode(c, pod, curEp)
+                        }
+                    }
+                }
+
+                val target = nextPair
+                if (target != null) {
+                    playPodcastEpisode(target.first, target.second, autoResume = true, speakConfirm = false)
+                } else {
+                    isPlaying = false
+                    statusDetail = "Ukończono ✓ • Brak kolejnych nieodsłuchanych odcinków"
+                    notifyUiState(c)
+                }
+            } finally {
+                autoNextInFlight = false
+            }
+        }
+        return true
+    }
+
+    private fun findNextOfflineEpisode(
+        ctx: Context,
+        pod: PodcastPreset,
+        finishedEp: EpisodeItem
+    ): Pair<PodcastPreset, EpisodeItem>? {
+        val samePodOffline = MajsterOfflineStore.getEntriesForPodcast(ctx, pod.name)
+            .sortedBy { it.downloadedAt }
+        val sameCandidate = samePodOffline.firstOrNull { entry ->
+            entry.audioUrl != finishedEp.audioUrl &&
+                !PodcastHistoryStore.isEpisodeCompleted(ctx, entry.audioUrl, entry.episodeTitle)
+        }
+        if (sameCandidate != null) {
+            return pod to sameCandidate.toEpisodeItem()
+        }
+
+        val anyOffline = MajsterOfflineStore.getAllEntries(ctx)
+            .firstOrNull { entry ->
+                entry.audioUrl != finishedEp.audioUrl &&
+                    !PodcastHistoryStore.isEpisodeCompleted(ctx, entry.audioUrl, entry.episodeTitle)
+            }
+        if (anyOffline != null) {
+            val resolvedPod = OnlineCatalogRepository.resolveOrBuildPodcastPreset(
+                context = ctx,
+                podcastName = anyOffline.podcastName,
+                fallbackArtworkUrl = anyOffline.artworkUrl,
+                fallbackRssUrl = anyOffline.rssUrl,
+                fallbackItunesId = anyOffline.itunesId
+            )
+            return resolvedPod to anyOffline.toEpisodeItem()
+        }
+        return null
+    }
+
     private fun saveSnapshotNow() {
         val ctx = appContext ?: return
         val p = player ?: return
         val pod = currentPodcastPreset ?: return
         val ep = currentEpisodeItem ?: return
         val pos = p.currentPosition
+        val dur = p.duration.takeIf { it > 0L } ?: ep.durationMs.coerceAtLeast(0L)
         if (pos > 4000L) {
             PodcastHistoryStore.save(ctx, SavedProgress(
-                audioUrl = ep.audioUrl, podcastName = pod.name, episodeTitle = ep.title,
-                positionMs = pos, durationMs = p.duration.coerceAtLeast(0L),
-                accentHex = pod.accentHex, updatedAt = System.currentTimeMillis(), artworkUrl = ep.artworkUrl.ifBlank { pod.artworkUrl }
+                audioUrl = ep.audioUrl,
+                podcastName = pod.name,
+                episodeTitle = ep.title,
+                positionMs = pos,
+                durationMs = dur,
+                accentHex = pod.accentHex,
+                updatedAt = System.currentTimeMillis(),
+                artworkUrl = ep.artworkUrl.ifBlank { pod.artworkUrl }
             ))
         }
     }
@@ -1078,7 +1281,8 @@ object RadioCommander {
 
     fun resumeLastPodcast(ctx: Context? = appContext, speakConfirm: Boolean = false): Boolean {
         val c = ctx ?: appContext ?: return false
-        val last = PodcastHistoryStore.getAll(c).firstOrNull() ?: return false
+        val all = PodcastHistoryStore.getAll(c)
+        val last = all.firstOrNull { !it.isCompleted } ?: all.firstOrNull() ?: return false
         resumeSavedPodcast(last, speakConfirm)
         return true
     }
@@ -1089,9 +1293,10 @@ object RadioCommander {
     fun resumeLastPodcast(ctx: Context?, query: String, speakConfirm: Boolean = false): Boolean {
         val c = ctx ?: appContext ?: return false
         val norm = normalizePl(query)
-        val match = PodcastHistoryStore.getAll(c).firstOrNull {
+        val candidates = PodcastHistoryStore.getAll(c).filter {
             norm.isBlank() || normalizePl(it.podcastName).contains(norm) || normalizePl(it.episodeTitle).contains(norm)
-        } ?: return false
+        }
+        val match = candidates.firstOrNull { !it.isCompleted } ?: candidates.firstOrNull() ?: return false
         resumeSavedPodcast(match, speakConfirm)
         return true
     }
@@ -1191,7 +1396,12 @@ object RadioCommander {
         val artUrl = ep.artworkUrl.ifBlank { preset.artworkUrl }
         val instantArtBytes = (if (ctx != null) OnlineArtworkCache.getCachedBytes(ctx, artUrl) else null)
             ?: CarArtGenerator.getPodcastLogoBytes(preset)
-        if (ctx != null && artUrl.startsWith("http")) OnlineArtworkCache.prefetchUrlsInBackground(ctx, listOf(artUrl))
+        if (ctx != null && artUrl.startsWith("http") && hasActiveInternet(ctx)) {
+            OnlineArtworkCache.prefetchUrlsInBackground(ctx, listOf(artUrl))
+        }
+
+        val isLocalOffline = ctx != null && MajsterOfflineStore.isDownloaded(ctx, ep.audioUrl)
+        val playableStreamUri = if (ctx != null) MajsterOfflineStore.resolvePlayableUriOrUrl(ctx, ep.audioUrl) else ep.audioUrl
 
         return withContext(Dispatchers.Main) {
             saveSnapshotNow()
@@ -1200,19 +1410,42 @@ object RadioCommander {
             currentEpisodeItem = ep
             currentOnlineRadioHit = null
             activeId = "P:${preset.name}"
-            frequencyTag = "PODCAST • RSS"
+            frequencyTag = if (isLocalOffline) "PODCAST • OFFLINE" else "PODCAST • RSS"
             channelTitle = preset.name
-            statusDetail = "ODCINEK: ${ep.title}"
-            currentStreamVariants = listOf(StreamVariant("Podcast Audio", ep.audioUrl, 128, "MP3"))
+            val offlineTag = if (isLocalOffline) " [OFFLINE]" else ""
+            statusDetail = "ODCINEK$offlineTag: ${ep.title}"
+            currentStreamVariants = listOf(
+                StreamVariant(
+                    if (isLocalOffline) "Offline Audio" else "Podcast Audio",
+                    playableStreamUri,
+                    128,
+                    if (isLocalOffline) "LOCAL" else "MP3"
+                )
+            )
             currentStreamIndex = 0
-            val saved = if (ctx != null) PodcastHistoryStore.getForUrl(ctx, ep.audioUrl) else null
-            val resumeMs = if (saved != null && (saved.durationMs == 0L || saved.positionMs < saved.durationMs - 15000L)) saved.positionMs else 0L
+            val saved = if (ctx != null) PodcastHistoryStore.getForEpisode(ctx, ep.audioUrl, ep.title) else null
+            val alreadyCompleted = saved != null && (saved.isCompleted || PodcastHistoryStore.isPositionConsideredCompleted(saved.positionMs, saved.durationMs))
+            val resumeMs = if (saved != null && !alreadyCompleted && (saved.durationMs == 0L || saved.positionMs < saved.durationMs - 15000L)) {
+                saved.positionMs
+            } else {
+                0L
+            }
+            if (saved != null && alreadyCompleted && ctx != null) {
+                PodcastHistoryStore.markEpisodeUnplayed(ctx, ep.audioUrl, ep.title)
+            }
             currentArtBytes = instantArtBytes
             currentArtUrl = artUrl
             notifyUiState()
             val item = buildPlayableMediaItem(
-                mediaId = "pod_url:${ep.audioUrl}", streamUrl = ep.audioUrl, title = ep.title, subtitle = preset.name,
-                artBytes = instantArtBytes, artUrl = artUrl, description = ep.description, stationOrShow = preset.name, isPodcast = true
+                mediaId = "pod_url:${ep.audioUrl}",
+                streamUrl = playableStreamUri,
+                title = ep.title,
+                subtitle = preset.name,
+                artBytes = instantArtBytes,
+                artUrl = artUrl,
+                description = ep.description,
+                stationOrShow = preset.name,
+                isPodcast = true
             )
             item to resumeMs
         }
@@ -1365,13 +1598,18 @@ object RadioCommander {
     fun fetchEpisodes(preset: PodcastPreset, maxCount: Int = 45): List<EpisodeItem> =
         fetchPodcastEpisodesList(preset, maxCount)
 
+    fun getCachedEpisodesInstant(presetName: String): List<EpisodeItem>? =
+        episodesMemoryCache[presetName]?.takeIf { it.isNotEmpty() }
+
     fun fetchPodcastEpisodesList(preset: PodcastPreset, maxCount: Int = 45): List<EpisodeItem> {
         OnlineCatalogRepository.registerPodcast(preset)
         val ctx = appContext
         val isFullyLoaded = episodesFullyLoadedSet.contains(preset.name)
         val cached = episodesMemoryCache.get(preset.name)
         if (cached != null && cached.isNotEmpty() && (isFullyLoaded || maxCount <= 45 || cached.size >= maxCount)) {
-            if (ctx != null) OnlineArtworkCache.prefetchUrlsInBackground(ctx, cached.take(28).map { it.artworkUrl.ifBlank { preset.artworkUrl } })
+            if (ctx != null && hasActiveInternet(ctx)) {
+                OnlineArtworkCache.prefetchUrlsInBackground(ctx, cached.take(28).map { it.artworkUrl.ifBlank { preset.artworkUrl } })
+            }
             return cached.take(maxCount)
         }
 
@@ -1379,33 +1617,48 @@ object RadioCommander {
             val diskEps = loadEpisodesFromDiskCache(ctx, preset.name, ttlMs = 3L * 60L * 60L * 1000L)
             if (diskEps.isNotEmpty() && (maxCount <= 45 || diskEps.size >= maxCount)) {
                 episodesMemoryCache.put(preset.name, diskEps)
-                OnlineArtworkCache.prefetchUrlsInBackground(ctx, diskEps.take(28).map { it.artworkUrl.ifBlank { preset.artworkUrl } })
+                if (hasActiveInternet(ctx)) {
+                    OnlineArtworkCache.prefetchUrlsInBackground(ctx, diskEps.take(28).map { it.artworkUrl.ifBlank { preset.artworkUrl } })
+                }
                 return diskEps.take(maxCount)
             }
         }
 
-        val feeds = LinkedHashSet<String>()
-        if (preset.itunesId.isNotBlank()) OnlineCatalogRepository.lookupFeedUrlByItunesId(preset.itunesId)?.let { feeds.add(it) }
-        preset.rssUrls.filter { it.startsWith("http") }.forEach { feeds.add(it) }
-        findFeedViaItunes(preset.itunesQuery.ifBlank { preset.name })?.let { feeds.add(it) }
+        if (ctx == null || hasActiveInternet(ctx)) {
+            val feeds = LinkedHashSet<String>()
+            if (preset.itunesId.isNotBlank()) OnlineCatalogRepository.lookupFeedUrlByItunesId(preset.itunesId)?.let { feeds.add(it) }
+            preset.rssUrls.filter { it.startsWith("http") }.forEach { feeds.add(it) }
+            findFeedViaItunes(preset.itunesQuery.ifBlank { preset.name })?.let { feeds.add(it) }
 
-        val targetLimit = maxCount.coerceAtLeast(60)
-        for (feed in feeds) {
-            val (parsed, reachedEnd) = parseAllEpisodesFromRssWithFlag(feed, maxCount = targetLimit)
-            if (parsed.isNotEmpty()) {
-                episodesMemoryCache.put(preset.name, parsed)
-                if (reachedEnd) episodesFullyLoadedSet.add(preset.name)
-                if (ctx != null) {
-                    saveEpisodesToDiskCache(ctx, preset.name, parsed)
-                    OnlineArtworkCache.prefetchUrlsInBackground(ctx, parsed.take(30).map { it.artworkUrl.ifBlank { preset.artworkUrl } })
+            val targetLimit = maxCount.coerceAtLeast(60)
+            for (feed in feeds) {
+                val (parsed, reachedEnd) = parseAllEpisodesFromRssWithFlag(feed, maxCount = targetLimit)
+                if (parsed.isNotEmpty()) {
+                    episodesMemoryCache.put(preset.name, parsed)
+                    if (reachedEnd) episodesFullyLoadedSet.add(preset.name)
+                    if (ctx != null) {
+                        saveEpisodesToDiskCache(ctx, preset.name, parsed)
+                        OnlineArtworkCache.prefetchUrlsInBackground(ctx, parsed.take(30).map { it.artworkUrl.ifBlank { preset.artworkUrl } })
+                    }
+                    return parsed.take(maxCount)
                 }
-                return parsed.take(maxCount)
             }
         }
 
         if (ctx != null) {
             val staleDisk = loadEpisodesFromDiskCache(ctx, preset.name, ttlMs = 30L * 24L * 60L * 60L * 1000L)
-            if (staleDisk.isNotEmpty()) return staleDisk.take(maxCount)
+            if (staleDisk.isNotEmpty()) {
+                val offlineUrls = MajsterOfflineStore.getEntriesForPodcast(ctx, preset.name).map { it.audioUrl }.toSet()
+                if (!hasActiveInternet(ctx) && offlineUrls.isNotEmpty()) {
+                    val prioritized = staleDisk.sortedByDescending { offlineUrls.contains(it.audioUrl) }
+                    return prioritized.take(maxCount)
+                }
+                return staleDisk.take(maxCount)
+            }
+
+            val offlineFallback = MajsterOfflineStore.getEntriesForPodcast(ctx, preset.name)
+                .map { it.toEpisodeItem() }
+            if (offlineFallback.isNotEmpty()) return offlineFallback.take(maxCount)
         }
         return emptyList()
     }
@@ -1460,23 +1713,46 @@ object RadioCommander {
         currentEpisodeItem = ep
         currentOnlineRadioHit = null
         activeId = "P:${preset.name}"
-        frequencyTag = "PODCAST • RSS"
 
-        val saved = if (autoResume) PodcastHistoryStore.getForUrl(ctx, ep.audioUrl) else null
-        val resumeMs = if (saved != null && (saved.durationMs == 0L || saved.positionMs < saved.durationMs - 15000L)) saved.positionMs else 0L
-        currentStreamVariants = listOf(StreamVariant("Podcast Audio", ep.audioUrl, 128, "MP3"))
+        val isLocalOffline = MajsterOfflineStore.isDownloaded(ctx, ep.audioUrl)
+        val playableStreamUri = MajsterOfflineStore.resolvePlayableUriOrUrl(ctx, ep.audioUrl)
+        frequencyTag = if (isLocalOffline) "PODCAST • OFFLINE" else "PODCAST • RSS"
+
+        val saved = if (autoResume) PodcastHistoryStore.getForEpisode(ctx, ep.audioUrl, ep.title) else null
+        val alreadyCompleted = saved != null && (saved.isCompleted || PodcastHistoryStore.isPositionConsideredCompleted(saved.positionMs, saved.durationMs))
+        val resumeMs = if (saved != null && !alreadyCompleted && (saved.durationMs == 0L || saved.positionMs < saved.durationMs - 15000L)) {
+            saved.positionMs
+        } else {
+            0L
+        }
+        if (saved != null && alreadyCompleted) {
+            PodcastHistoryStore.markEpisodeUnplayed(ctx, ep.audioUrl, ep.title)
+            onAutoCatalogChanged?.invoke()
+        }
+
+        currentStreamVariants = listOf(
+            StreamVariant(
+                if (isLocalOffline) "Offline Audio" else "Podcast Audio",
+                playableStreamUri,
+                128,
+                if (isLocalOffline) "LOCAL" else "MP3"
+            )
+        )
         currentStreamIndex = 0
         val artUrl = ep.artworkUrl.ifBlank { preset.artworkUrl }
         val art = OnlineArtworkCache.getCachedBytes(ctx, artUrl) ?: CarArtGenerator.getPodcastLogoBytes(preset)
         currentArtBytes = art
         currentArtUrl = artUrl
 
+        val offlinePrefix = if (isLocalOffline) "OFFLINE" else "ODCINEK"
         val resumeTag = if (resumeMs > 10000L) " (od ${resumeMs / 60000L} min)" else ""
-        updateStatus(preset.name, "ODCINEK$resumeTag: ${ep.title}")
+        updateStatus(preset.name, "$offlinePrefix$resumeTag: ${ep.title}")
         if (speakConfirm) speak("Odtwarzam ${preset.name}")
-        playUrlInternal(ep.audioUrl, ep.title, preset.name, art, resumeMs, artUrl, ep.description, preset.name, true)
+        playUrlInternal(playableStreamUri, ep.title, preset.name, art, resumeMs, artUrl, ep.description, preset.name, true)
 
-        if (artUrl.startsWith("http")) OnlineArtworkCache.prefetchUrlsInBackground(ctx, listOf(artUrl))
+        if (artUrl.startsWith("http") && hasActiveInternet(ctx)) {
+            OnlineArtworkCache.prefetchUrlsInBackground(ctx, listOf(artUrl))
+        }
     }
 
     fun playPodcastEpisode(ctx: Context?, preset: PodcastPreset, ep: EpisodeItem, autoResume: Boolean = true, speakConfirm: Boolean = false) {
@@ -1484,12 +1760,40 @@ object RadioCommander {
         playPodcastEpisode(preset, ep, autoResume, speakConfirm)
     }
 
+    fun playOfflineEntry(entry: OfflineEpisodeEntry, speakConfirm: Boolean = false) {
+        val ctx = appContext ?: return
+        val preset = OnlineCatalogRepository.resolveOrBuildPodcastPreset(
+            context = ctx,
+            podcastName = entry.podcastName,
+            fallbackArtworkUrl = entry.artworkUrl,
+            fallbackRssUrl = entry.rssUrl,
+            fallbackItunesId = entry.itunesId
+        )
+        playPodcastEpisode(preset, entry.toEpisodeItem(), autoResume = true, speakConfirm = speakConfirm)
+    }
+
     fun resumeSavedPodcast(saved: SavedProgress, speakConfirm: Boolean = false) {
         val ctx = appContext
-        val preset = (if (ctx != null) OnlineCatalogRepository.findPodcastByName(ctx, saved.podcastName) else null)
-            ?: OnlineCatalogRepository.buildDynamicPodcastPreset(saved.podcastName, "Kontynuacja odcinka", "", saved.artworkUrl)
+        val offEntry = if (ctx != null) MajsterOfflineStore.getEntry(ctx, saved.audioUrl) else null
+        val preset = if (ctx != null) {
+            OnlineCatalogRepository.resolveOrBuildPodcastPreset(
+                context = ctx,
+                podcastName = saved.podcastName,
+                fallbackArtworkUrl = saved.artworkUrl.ifBlank { offEntry?.artworkUrl.orEmpty() },
+                fallbackRssUrl = offEntry?.rssUrl.orEmpty(),
+                fallbackItunesId = offEntry?.itunesId.orEmpty()
+            )
+        } else {
+            OnlineCatalogRepository.buildDynamicPodcastPreset(saved.podcastName, "Kontynuacja odcinka", "", saved.artworkUrl)
+        }
         val cachedFullEp = episodesMemoryCache.get(preset.name)?.firstOrNull { it.audioUrl == saved.audioUrl }
-        val epToPlay = cachedFullEp ?: EpisodeItem(title = saved.episodeTitle, audioUrl = saved.audioUrl, durationMs = saved.durationMs, artworkUrl = saved.artworkUrl)
+            ?: offEntry?.toEpisodeItem()
+        val epToPlay = cachedFullEp ?: EpisodeItem(
+            title = saved.episodeTitle,
+            audioUrl = saved.audioUrl,
+            durationMs = saved.durationMs,
+            artworkUrl = saved.artworkUrl
+        )
         playPodcastEpisode(preset, epToPlay, autoResume = true, speakConfirm = speakConfirm)
     }
 
@@ -1501,8 +1805,17 @@ object RadioCommander {
         if (speakConfirm) speak("Włączam najnowszy odcinek ${preset.name}")
         scope.launch {
             val eps = withContext(Dispatchers.IO) { fetchPodcastEpisodesList(preset, maxCount = 45) }
-            if (eps.isNotEmpty()) playPodcastEpisode(preset, eps.first(), autoResume = true, speakConfirm = false)
-            else updateStatus(preset.name, "Nie udało się pobrać kanału RSS (${preset.name}).")
+            if (eps.isNotEmpty()) {
+                val ctx = appContext
+                val firstUnplayed = if (ctx != null) {
+                    eps.firstOrNull { !PodcastHistoryStore.isEpisodeCompleted(ctx, it.audioUrl, it.title) } ?: eps.first()
+                } else {
+                    eps.first()
+                }
+                playPodcastEpisode(preset, firstUnplayed, autoResume = true, speakConfirm = false)
+            } else {
+                updateStatus(preset.name, "Nie udało się pobrać kanału RSS (${preset.name}).")
+            }
         }
     }
 
@@ -1660,6 +1973,7 @@ class PlaybackService : MediaLibraryService() {
         private const val TAB_ALL_RADIOS = "tab_all_radios"
         private const val TAB_PODCASTS_ROOT = "tab_podcasts_root"
         private const val POD_SUB_FAVORITES = "pod_sub_favorites"
+        private const val POD_SUB_OFFLINE = "pod_sub_offline"
         private const val POD_SUB_RECENT = "pod_sub_recent"
         private const val POD_SUB_CATALOG = "pod_sub_catalog"
 
@@ -1676,6 +1990,10 @@ class PlaybackService : MediaLibraryService() {
         private const val STYLE_GRID = 2
     }
 
+    private val offlineCatalogListener: () -> Unit = {
+        updateFavoriteLayoutAndNotifyBrowsers()
+    }
+
     override fun onCreate() {
         super.onCreate()
         val rawPlayer = RadioCommander.ensurePlayer(this)
@@ -1684,6 +2002,8 @@ class PlaybackService : MediaLibraryService() {
         pocketVolUpObserver = K2049PocketVolUpHoldObserver(applicationContext) {
             JoiAssistant.startVolumeHoldListen(applicationContext)
         }.also { it.register() }
+
+        MajsterOfflineStore.addListener(offlineCatalogListener)
 
         val openAppIntent = PendingIntent.getActivity(
             this, 0, Intent(this, MainActivity::class.java),
@@ -1804,11 +2124,22 @@ class PlaybackService : MediaLibraryService() {
                         val out = mutableListOf<MediaItem>()
 
                         eps.take(40).forEachIndexed { idx, ep ->
-                            val saved = PodcastHistoryStore.getForUrl(this@PlaybackService, ep.audioUrl)
+                            val saved = PodcastHistoryStore.getForEpisode(this@PlaybackService, ep.audioUrl, ep.title)
+                            val isOffline = MajsterOfflineStore.isDownloaded(this@PlaybackService, ep.audioUrl)
+                            val isDone = saved != null && (saved.isCompleted || PodcastHistoryStore.isPositionConsideredCompleted(saved.positionMs, saved.durationMs))
                             val sub = buildString {
-                                if (saved != null && saved.positionMs > 10000L) append("↺ od ${saved.positionMs / 60000L} min • ")
+                                if (isOffline) append("⬇ Offline • ")
+                                when {
+                                    isDone -> append("✓ Ukończono • ")
+                                    saved != null && saved.positionMs > 10000L -> {
+                                        if (saved.remainingMs > 0L) append("${PodcastHistoryStore.formatRemainingTimePl(saved.remainingMs)} • ")
+                                        else append("↺ od ${saved.positionMs / 60000L} min • ")
+                                    }
+                                }
                                 append(ep.pubDate.take(16).ifBlank { "Odcinek #${idx + 1}" })
-                                if (ep.durationLabel.isNotBlank()) append(" • ${ep.durationLabel}")
+                                if (ep.durationLabel.isNotBlank() && (saved == null || saved.remainingMs <= 0L || isDone)) {
+                                    append(" • ${ep.durationLabel}")
+                                }
                             }
                             val epExtras = Bundle().apply {
                                 putBoolean("is_podcast", true)
@@ -1846,7 +2177,7 @@ class PlaybackService : MediaLibraryService() {
                         items.add(browsableTabOrFolder(TAB_FAV_RADIOS, "Ulubione", "Ulubione stacje radiowe", MediaMetadata.MEDIA_TYPE_FOLDER_RADIO_STATIONS, STYLE_GRID, STYLE_GRID, favIcon))
                         items.add(browsableTabOrFolder(TAB_RECENT_RADIOS, "Ostatnio", "Ostatnio słuchane stacje", MediaMetadata.MEDIA_TYPE_FOLDER_RADIO_STATIONS, STYLE_LIST, STYLE_LIST, recentIcon))
                         items.add(browsableTabOrFolder(TAB_ALL_RADIOS, "Radio", "Setki polskich stacji i kategorie", MediaMetadata.MEDIA_TYPE_FOLDER_RADIO_STATIONS, STYLE_LIST, STYLE_LIST, radioIcon))
-                        items.add(browsableTabOrFolder(TAB_PODCASTS_ROOT, "Podcasty", "Ulubione • Ostatnio • Kategorie", MediaMetadata.MEDIA_TYPE_FOLDER_PODCASTS, STYLE_LIST, STYLE_LIST, podIcon))
+                        items.add(browsableTabOrFolder(TAB_PODCASTS_ROOT, "Podcasty", "Ulubione • Offline • Ostatnio • Katalog", MediaMetadata.MEDIA_TYPE_FOLDER_PODCASTS, STYLE_LIST, STYLE_LIST, podIcon))
                     }
                     TAB_FAV_RADIOS -> {
                         FavoritesAndRecentsStore.getFavoriteRadios(this@PlaybackService).forEach { fav ->
@@ -1874,15 +2205,58 @@ class PlaybackService : MediaLibraryService() {
                     }
                     TAB_PODCASTS_ROOT -> {
                         val favIcon = CarArtGenerator.getTabIconPngBytes(CarArtGenerator.ICON_STAR)
+                        val offlineIcon = CarArtGenerator.getTabIconPngBytes(CarArtGenerator.ICON_OFFLINE)
                         val recentIcon = CarArtGenerator.getTabIconPngBytes(CarArtGenerator.ICON_RECENT)
                         val catalogIcon = CarArtGenerator.getTabIconPngBytes(CarArtGenerator.ICON_CATALOG)
                         val favCount = FavoritesAndRecentsStore.getFavoritePodcastsList(this@PlaybackService).size
+                        val offlineList = MajsterOfflineStore.getAllEntries(this@PlaybackService)
                         val savedCount = PodcastHistoryStore.getAll(this@PlaybackService).size
                         items.add(browsableTabOrFolder(POD_SUB_FAVORITES, "Ulubione", "Ulubione kanały podcastów ($favCount)", MediaMetadata.MEDIA_TYPE_FOLDER_PODCASTS, STYLE_GRID, STYLE_LIST, favIcon))
+                        items.add(browsableTabOrFolder(POD_SUB_OFFLINE, "Offline", if (offlineList.isNotEmpty()) "Pobrane bez internetu (${offlineList.size})" else "Brak pobranych odcinków", MediaMetadata.MEDIA_TYPE_FOLDER_PODCASTS, STYLE_LIST, STYLE_LIST, offlineIcon))
                         items.add(browsableTabOrFolder(POD_SUB_RECENT, "Ostatnio", if (savedCount > 0) "Wznów słuchane odcinki ($savedCount)" else "Ostatnio słuchane odcinki", MediaMetadata.MEDIA_TYPE_FOLDER_PODCASTS, STYLE_LIST, STYLE_LIST, recentIcon))
                         items.add(browsableTabOrFolder(POD_SUB_CATALOG, "Katalog", "Polskie rankingi i kategorie tematyczne", MediaMetadata.MEDIA_TYPE_FOLDER_PODCASTS, STYLE_LIST, STYLE_LIST, catalogIcon))
                     }
                     POD_SUB_FAVORITES -> FavoritesAndRecentsStore.getFavoritePodcastsList(this@PlaybackService).forEach { p -> items.add(buildPodcastChannelBrowsableItem(p)) }
+                    POD_SUB_OFFLINE -> {
+                        val offlineEntries = MajsterOfflineStore.getAllEntries(this@PlaybackService)
+                        offlineEntries.forEach { entry ->
+                            val saved = PodcastHistoryStore.getForEpisode(this@PlaybackService, entry.audioUrl, entry.episodeTitle)
+                            val isDone = saved != null && (saved.isCompleted || PodcastHistoryStore.isPositionConsideredCompleted(saved.positionMs, saved.durationMs))
+                            val sub = buildString {
+                                append(entry.podcastName)
+                                when {
+                                    isDone -> append(" • ✓ Ukończono")
+                                    saved != null && saved.positionMs > 10000L -> append(" • ↺ od ${saved.positionMs / 60000L} min")
+                                    entry.durationLabel.isNotBlank() -> append(" • ${entry.durationLabel}")
+                                }
+                                append(" • ${MajsterOfflineStore.formatSizeMb(entry.fileSizeBytes)}")
+                            }
+                            val cachedArt = OnlineArtworkCache.getCachedBytes(this@PlaybackService, entry.artworkUrl)
+                            val meta = MediaMetadata.Builder()
+                                .setTitle(entry.episodeTitle)
+                                .setArtist(entry.podcastName)
+                                .setSubtitle(sub)
+                                .setDescription(entry.description)
+                                .setExtras(Bundle().apply { putBoolean("is_podcast", true) })
+                                .setIsBrowsable(false)
+                                .setIsPlayable(true)
+                            if (cachedArt != null) {
+                                meta.setArtworkData(cachedArt, MediaMetadata.PICTURE_TYPE_FRONT_COVER)
+                            } else {
+                                val fallbackBytes = CarArtGenerator.getPngBytes(
+                                    "OFF_${entry.podcastName}",
+                                    entry.podcastName.take(8).uppercase(Locale.ROOT),
+                                    "OFFLINE",
+                                    "#1E293B",
+                                    "#0F172A",
+                                    entry.accentHex
+                                )
+                                meta.setArtworkData(fallbackBytes, MediaMetadata.PICTURE_TYPE_FRONT_COVER)
+                            }
+                            val encUrl = URLEncoder.encode(entry.audioUrl, "UTF-8")
+                            items.add(MediaItem.Builder().setMediaId("offline_ep:$encUrl").setMediaMetadata(meta.build()).build())
+                        }
+                    }
                     POD_SUB_RECENT -> {
                         val savedList = PodcastHistoryStore.getAll(this@PlaybackService).take(25)
                         if (savedList.isNotEmpty()) {
@@ -1891,8 +2265,9 @@ class PlaybackService : MediaLibraryService() {
                                 val matchedPod = OnlineCatalogRepository.findPodcastByName(this@PlaybackService, s.podcastName)
                                 val httpsArt = s.artworkUrl.ifBlank { matchedPod?.artworkUrl.orEmpty() }.takeIf { it.startsWith("https://") }
                                 val cachedSavedBytes = if (httpsArt != null) OnlineArtworkCache.getCachedBytes(this@PlaybackService, httpsArt) else null
+                                val stateTag = if (s.isCompleted) "✓ Ukończono" else "↺ od $min min"
                                 val meta = MediaMetadata.Builder()
-                                    .setTitle(s.episodeTitle).setArtist(s.podcastName).setSubtitle("${s.podcastName} • ↺ od $min min")
+                                    .setTitle(s.episodeTitle).setArtist(s.podcastName).setSubtitle("${s.podcastName} • $stateTag")
                                     .setExtras(Bundle().apply { putBoolean("is_podcast", true) })
                                     .setIsBrowsable(false).setIsPlayable(true)
                                 when {
@@ -2061,7 +2436,9 @@ class PlaybackService : MediaLibraryService() {
             s.setCustomLayout(buildFavoriteCommandLayout())
             s.notifyChildrenChanged(TAB_FAV_RADIOS, Int.MAX_VALUE, null)
             s.notifyChildrenChanged(TAB_RECENT_RADIOS, Int.MAX_VALUE, null)
+            s.notifyChildrenChanged(TAB_PODCASTS_ROOT, Int.MAX_VALUE, null)
             s.notifyChildrenChanged(POD_SUB_FAVORITES, Int.MAX_VALUE, null)
+            s.notifyChildrenChanged(POD_SUB_OFFLINE, Int.MAX_VALUE, null)
             s.notifyChildrenChanged(POD_SUB_RECENT, Int.MAX_VALUE, null)
         }
     }
@@ -2204,13 +2581,36 @@ class PlaybackService : MediaLibraryService() {
                     if (ep != null) RadioCommander.preparePodcastStateForAuto(preset, ep)
                     else withContext(Dispatchers.Main) { RadioCommander.prepareRadioStateForAuto(Catalog.radios.first()) to 0L }
                 }
+                id.startsWith("offline_ep:") -> {
+                    val rawUrl = URLDecoder.decode(id.removePrefix("offline_ep:"), "UTF-8")
+                    val entry = MajsterOfflineStore.getEntry(this@PlaybackService, rawUrl)
+                    if (entry != null) {
+                        val preset = OnlineCatalogRepository.resolveOrBuildPodcastPreset(
+                            context = this@PlaybackService,
+                            podcastName = entry.podcastName,
+                            fallbackArtworkUrl = entry.artworkUrl,
+                            fallbackRssUrl = entry.rssUrl,
+                            fallbackItunesId = entry.itunesId
+                        )
+                        RadioCommander.preparePodcastStateForAuto(preset, entry.toEpisodeItem())
+                    } else {
+                        withContext(Dispatchers.Main) { RadioCommander.prepareRadioStateForAuto(Catalog.radios.first()) to 0L }
+                    }
+                }
                 id.startsWith("saved:") -> {
                     val idx = id.removePrefix("saved:").toIntOrNull() ?: 0
                     val s = PodcastHistoryStore.getAll(this@PlaybackService).getOrNull(idx)
                     if (s != null) {
-                        val preset = OnlineCatalogRepository.findPodcastByName(this@PlaybackService, s.podcastName)
-                            ?: OnlineCatalogRepository.buildDynamicPodcastPreset(s.podcastName, "Kontynuacja", "", s.artworkUrl)
-                        RadioCommander.preparePodcastStateForAuto(preset, EpisodeItem(s.episodeTitle, s.audioUrl, artworkUrl = s.artworkUrl))
+                        val offEntry = MajsterOfflineStore.getEntry(this@PlaybackService, s.audioUrl)
+                        val preset = OnlineCatalogRepository.resolveOrBuildPodcastPreset(
+                            context = this@PlaybackService,
+                            podcastName = s.podcastName,
+                            fallbackArtworkUrl = s.artworkUrl.ifBlank { offEntry?.artworkUrl.orEmpty() },
+                            fallbackRssUrl = offEntry?.rssUrl.orEmpty(),
+                            fallbackItunesId = offEntry?.itunesId.orEmpty()
+                        )
+                        val ep = offEntry?.toEpisodeItem() ?: EpisodeItem(s.episodeTitle, s.audioUrl, durationMs = s.durationMs, artworkUrl = s.artworkUrl)
+                        RadioCommander.preparePodcastStateForAuto(preset, ep)
                     } else withContext(Dispatchers.Main) { RadioCommander.prepareRadioStateForAuto(Catalog.radios.first()) to 0L }
                 }
                 else -> withContext(Dispatchers.Main) { RadioCommander.prepareRadioStateForAuto(Catalog.radios.first()) to 0L }
@@ -2233,7 +2633,7 @@ class PlaybackService : MediaLibraryService() {
                 if (latestSaved != null) {
                     return RadioCommander.preparePodcastStateForAuto(
                         preset,
-                        EpisodeItem(title = latestSaved.episodeTitle, audioUrl = latestSaved.audioUrl, artworkUrl = latestSaved.artworkUrl)
+                        EpisodeItem(title = latestSaved.episodeTitle, audioUrl = latestSaved.audioUrl, durationMs = latestSaved.durationMs, artworkUrl = latestSaved.artworkUrl)
                     )
                 }
                 val eps = RadioCommander.fetchPodcastEpisodesList(preset)
@@ -2257,6 +2657,7 @@ class PlaybackService : MediaLibraryService() {
     override fun onGetSession(controllerInfo: MediaSession.ControllerInfo): MediaLibrarySession? = mediaLibrarySession
 
     override fun onDestroy() {
+        MajsterOfflineStore.removeListener(offlineCatalogListener)
         pocketVolUpObserver?.unregister()
         pocketVolUpObserver = null
         RadioCommander.onAutoCatalogChanged = null
