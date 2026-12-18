@@ -167,9 +167,21 @@ data class SavedProgress(
     val accentHex: String = "#FF8A00",
     val updatedAt: Long = System.currentTimeMillis(),
     val artworkUrl: String = "",
-    val episodeKey: String = audioUrl
+    val episodeKey: String = audioUrl,
+    val isCompleted: Boolean = false
 ) {
     val updatedAtMs: Long get() = updatedAt
+
+    val progressFraction: Float
+        get() = when {
+            isCompleted -> 1f
+            durationMs > 0L -> (positionMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f)
+            positionMs >= 10_000L -> 0.08f
+            else -> 0f
+        }
+
+    val remainingMs: Long
+        get() = if (isCompleted || durationMs <= 0L) 0L else (durationMs - positionMs).coerceAtLeast(0L)
 }
 
 data class SavedRadioItem(
@@ -382,7 +394,7 @@ object RadioEpgEngine {
             EpgSlot(0, 5, "Nocne pasmo podcastowe TOK FM", "Powtórki najlepszych rozmów i analiz dnia"),
             EpgSlot(5, 7, "Pierwsze Śniadanie w TOK-u", "Piotr Maślak • Przegląd prasy i poranne komentarze"),
             EpgSlot(7, 9, "Poranek Radia TOK FM", "Główne wywiady polityczne o 7:15 i 8:00 • Informacje co 20 min"),
-            EpgSlot(9, 12, "Przedpołudnie i OFF Czarek", "Karolina Lewicka / Cezary Łasiczka • Społ্থিত i nauka"),
+            EpgSlot(9, 12, "Przedpołudnie i OFF Czarek", "Karolina Lewicka / Cezary Łasiczka • Społeczeństwo i nauka"),
             EpgSlot(12, 15, "Połączenie i Mikrofon TOK FM", "Jakub Janiszewski • Sprawy międzynarodowe i głosy słuchaczy"),
             EpgSlot(15, 18, "Popołudnie Radia TOK FM i EKG", "Maciej Głogowski / Tomasz Setta • Gospodarka, prawo i wydarzenia dnia"),
             EpgSlot(18, 20, "Wywiad Polityczny i Kultura", "Analizy wieczorne, debaty ekspertów i magazyn kulturalny"),
@@ -784,15 +796,69 @@ object OnlineCatalogRepository {
 
     fun registerPodcast(preset: PodcastPreset) {
         podcastRegistry[preset.name.lowercase(Locale.ROOT)] = preset
+        val norm = normalizePl(preset.name)
+        if (norm.isNotBlank()) podcastRegistry[norm] = preset
     }
 
     fun findPodcastByName(context: Context, name: String): PodcastPreset? {
-        Catalog.podcasts.firstOrNull { it.name.equals(name, ignoreCase = true) }?.let { return it }
+        if (name.isBlank()) return null
+        val normTarget = normalizePl(name)
+
+        Catalog.podcasts.firstOrNull {
+            it.name.equals(name, ignoreCase = true) || normalizePl(it.name) == normTarget
+        }?.let { return it }
+
         podcastRegistry[name.lowercase(Locale.ROOT)]?.let { return it }
+        if (normTarget.isNotBlank()) {
+            podcastRegistry[normTarget]?.let { return it }
+        }
+
         FavoritesAndRecentsStore.getFavoritePodcastsList(context)
-            .firstOrNull { it.name.equals(name, ignoreCase = true) }
+            .firstOrNull { it.name.equals(name, ignoreCase = true) || normalizePl(it.name) == normTarget }
             ?.let { registerPodcast(it); return it }
+
+        for (cat in podcastCategories) {
+            val cached = podcastMemCache[cat.id] ?: loadPodcastListFromPrefs(context, cat.id)
+            cached.firstOrNull { it.name.equals(name, ignoreCase = true) || normalizePl(it.name) == normTarget }
+                ?.let { registerPodcast(it); return it }
+        }
+
+        MajsterOfflineStore.getEntriesForPodcast(context, name).firstOrNull()?.let { off ->
+            val built = buildDynamicPodcastPreset(
+                name = off.podcastName.ifBlank { name },
+                subtitle = "Podcast • Polska",
+                rssUrl = off.rssUrl,
+                artworkUrl = off.artworkUrl,
+                itunesId = off.itunesId
+            )
+            registerPodcast(built)
+            return built
+        }
+
         return null
+    }
+
+    fun resolveOrBuildPodcastPreset(
+        context: Context,
+        podcastName: String,
+        fallbackArtworkUrl: String = "",
+        fallbackRssUrl: String = "",
+        fallbackItunesId: String = ""
+    ): PodcastPreset {
+        findPodcastByName(context, podcastName)?.let { existing ->
+            return if (existing.artworkUrl.isBlank() && fallbackArtworkUrl.isNotBlank()) {
+                existing.copy(artworkUrl = fallbackArtworkUrl).also { registerPodcast(it) }
+            } else {
+                existing
+            }
+        }
+        return buildDynamicPodcastPreset(
+            name = podcastName.ifBlank { "Podcast" },
+            subtitle = "Polski Podcast",
+            rssUrl = fallbackRssUrl,
+            artworkUrl = fallbackArtworkUrl,
+            itunesId = fallbackItunesId
+        ).also { registerPodcast(it) }
     }
 
     fun getAllKnownRadiosMerged(context: Context): List<OnlineRadioHit> {
@@ -824,7 +890,7 @@ object OnlineCatalogRepository {
         }
         podcastRegistry.values.forEach { p ->
             val key = normalizePl(p.name)
-            if (!out.containsKey(key)) out[key] = p
+            if (key.isNotBlank() && !out.containsKey(key)) out[key] = p
         }
         val cachedTop = podcastMemCache["p_top_pl"] ?: loadPodcastListFromPrefs(context, "p_top_pl")
         cachedTop.forEach { p ->
@@ -1444,58 +1510,213 @@ object FavoritesAndRecentsStore {
 object PodcastHistoryStore {
     private const val PREF_NAME = "k2049_podcast_history"
     private const val KEY_JSON = "saved_episodes_v2"
+    private const val MAX_HISTORY_ITEMS = 300
 
-    fun save(context: Context, item: SavedProgress) {
-        if (item.positionMs < 4000L) return
-        val prefs = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
-        val existing = getAll(context).toMutableList()
-        existing.removeAll { it.audioUrl == item.audioUrl || it.episodeTitle == item.episodeTitle }
-        existing.add(0, item)
-        val arr = JSONArray()
-        existing.take(40).forEach { s ->
-            arr.put(JSONObject().apply {
-                put("audioUrl", s.audioUrl); put("podcastName", s.podcastName); put("episodeTitle", s.episodeTitle)
-                put("positionMs", s.positionMs); put("durationMs", s.durationMs); put("accentHex", s.accentHex)
-                put("updatedAt", s.updatedAt); put("artworkUrl", s.artworkUrl)
-            })
-        }
-        prefs.edit().putString(KEY_JSON, arr.toString()).apply()
+    @Volatile private var memCachedList: List<SavedProgress>? = null
+
+    fun isPositionConsideredCompleted(positionMs: Long, durationMs: Long): Boolean {
+        if (durationMs <= 0L || positionMs <= 0L) return false
+        val ratio = positionMs.toDouble() / durationMs.toDouble()
+        val remaining = durationMs - positionMs
+        return ratio >= 0.95 || (durationMs >= 90_000L && remaining <= 30_000L)
     }
 
-    fun getForUrl(context: Context, audioUrl: String): SavedProgress? =
-        getAll(context).firstOrNull { it.audioUrl == audioUrl }
+    @Synchronized
+    fun save(context: Context, item: SavedProgress) {
+        if (!item.isCompleted && item.positionMs < 4000L) return
+        val existing = getAll(context).toMutableList()
+        val prev = existing.firstOrNull {
+            it.audioUrl == item.audioUrl || (item.episodeTitle.isNotBlank() && it.episodeTitle == item.episodeTitle)
+        }
+        val effectiveDuration = if (item.durationMs > 0L) item.durationMs else (prev?.durationMs ?: 0L)
+        val autoCompleted = item.isCompleted || isPositionConsideredCompleted(item.positionMs, effectiveDuration)
+        val finalPos = if (autoCompleted && effectiveDuration > 0L) {
+            max(item.positionMs, effectiveDuration)
+        } else {
+            item.positionMs
+        }
+
+        val normalizedItem = item.copy(
+            positionMs = finalPos,
+            durationMs = effectiveDuration,
+            artworkUrl = item.artworkUrl.ifBlank { prev?.artworkUrl.orEmpty() },
+            isCompleted = autoCompleted,
+            updatedAt = System.currentTimeMillis()
+        )
+
+        existing.removeAll {
+            it.audioUrl == normalizedItem.audioUrl ||
+                (normalizedItem.episodeTitle.isNotBlank() && it.episodeTitle == normalizedItem.episodeTitle)
+        }
+        existing.add(0, normalizedItem)
+        persistList(context, existing)
+    }
+
+    @Synchronized
+    fun markEpisodeCompleted(
+        context: Context,
+        podcastName: String,
+        ep: EpisodeItem,
+        accentHex: String = "#34D399",
+        fallbackArtworkUrl: String = ""
+    ) {
+        val existing = getAll(context).toMutableList()
+        val prev = existing.firstOrNull {
+            it.audioUrl == ep.audioUrl || (ep.title.isNotBlank() && it.episodeTitle == ep.title)
+        }
+        val dur = when {
+            ep.durationMs > 0L -> ep.durationMs
+            (prev?.durationMs ?: 0L) > 0L -> prev!!.durationMs
+            else -> max(prev?.positionMs ?: 0L, 60_000L)
+        }
+        val completedItem = SavedProgress(
+            audioUrl = ep.audioUrl,
+            podcastName = podcastName,
+            episodeTitle = ep.title,
+            positionMs = dur,
+            durationMs = dur,
+            accentHex = accentHex,
+            updatedAt = System.currentTimeMillis(),
+            artworkUrl = ep.artworkUrl.ifBlank { fallbackArtworkUrl.ifBlank { prev?.artworkUrl.orEmpty() } },
+            isCompleted = true
+        )
+        existing.removeAll {
+            it.audioUrl == ep.audioUrl || (ep.title.isNotBlank() && it.episodeTitle == ep.title)
+        }
+        existing.add(0, completedItem)
+        persistList(context, existing)
+    }
+
+    @Synchronized
+    fun markEpisodeUnplayed(context: Context, audioUrl: String, episodeTitle: String = "") {
+        val existing = getAll(context).toMutableList()
+        val changed = existing.removeAll {
+            (audioUrl.isNotBlank() && it.audioUrl == audioUrl) ||
+                (episodeTitle.isNotBlank() && it.episodeTitle == episodeTitle)
+        }
+        if (changed) {
+            persistList(context, existing)
+        }
+    }
+
+    @Synchronized
+    fun toggleEpisodeCompleted(
+        context: Context,
+        podcastName: String,
+        ep: EpisodeItem,
+        accentHex: String = "#34D399",
+        fallbackArtworkUrl: String = ""
+    ): Boolean {
+        return if (isEpisodeCompleted(context, ep.audioUrl, ep.title)) {
+            markEpisodeUnplayed(context, ep.audioUrl, ep.title)
+            false
+        } else {
+            markEpisodeCompleted(context, podcastName, ep, accentHex, fallbackArtworkUrl)
+            true
+        }
+    }
+
+    fun getForUrl(context: Context, audioUrl: String): SavedProgress? {
+        if (audioUrl.isBlank()) return null
+        return getAll(context).firstOrNull { it.audioUrl == audioUrl }
+    }
+
+    fun getForEpisode(context: Context, audioUrl: String, episodeTitle: String = ""): SavedProgress? {
+        val all = getAll(context)
+        if (audioUrl.isNotBlank()) {
+            all.firstOrNull { it.audioUrl == audioUrl }?.let { return it }
+        }
+        if (episodeTitle.isNotBlank()) {
+            val normTitle = normalizePl(episodeTitle)
+            if (normTitle.length >= 5) {
+                all.firstOrNull { normalizePl(it.episodeTitle) == normTitle }?.let { return it }
+            }
+        }
+        return null
+    }
+
+    fun isEpisodeCompleted(context: Context, audioUrl: String, episodeTitle: String = ""): Boolean {
+        val saved = getForEpisode(context, audioUrl, episodeTitle) ?: return false
+        return saved.isCompleted || isPositionConsideredCompleted(saved.positionMs, saved.durationMs)
+    }
 
     fun getLatestForPodcast(context: Context, podcastName: String): SavedProgress? {
         val targetNorm = normalizePl(podcastName)
         if (targetNorm.isBlank()) return null
         return getAll(context).firstOrNull { saved ->
             val savedNorm = normalizePl(saved.podcastName)
-            val notFinished = saved.durationMs <= 0L || saved.positionMs < (saved.durationMs - 45_000L)
-            notFinished && saved.positionMs >= 8_000L &&
+            val completed = saved.isCompleted || isPositionConsideredCompleted(saved.positionMs, saved.durationMs)
+            !completed && saved.positionMs >= 8_000L &&
                 (savedNorm == targetNorm || savedNorm.contains(targetNorm) || targetNorm.contains(savedNorm))
         }
     }
 
+    fun formatRemainingTimePl(remainingMs: Long): String {
+        val totalMins = (remainingMs / 60_000L).coerceAtLeast(1L)
+        val hours = totalMins / 60L
+        val mins = totalMins % 60L
+        return if (hours > 0L) {
+            if (mins > 0L) "pozostało: $hours godz. $mins min" else "pozostało: $hours godz."
+        } else {
+            "pozostało: $mins min"
+        }
+    }
+
+    @Synchronized
     fun getAll(context: Context): List<SavedProgress> {
-        val raw = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE).getString(KEY_JSON, null) ?: return emptyList()
+        memCachedList?.let { return it }
+        val raw = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE).getString(KEY_JSON, null)
+        if (raw.isNullOrBlank()) {
+            memCachedList = emptyList()
+            return emptyList()
+        }
         val out = mutableListOf<SavedProgress>()
         try {
             val arr = JSONArray(raw)
             for (i in 0 until arr.length()) {
                 val o = arr.getJSONObject(i)
+                val pos = o.optLong("positionMs", 0L)
+                val dur = o.optLong("durationMs", 0L)
+                val storedDone = o.optBoolean("isCompleted", false)
                 out.add(SavedProgress(
                     audioUrl = o.optString("audioUrl"),
                     podcastName = o.optString("podcastName"),
                     episodeTitle = o.optString("episodeTitle"),
-                    positionMs = o.optLong("positionMs", 0L),
-                    durationMs = o.optLong("durationMs", 0L),
+                    positionMs = pos,
+                    durationMs = dur,
                     accentHex = o.optString("accentHex", "#FF8A00"),
                     updatedAt = o.optLong("updatedAt", 0L),
-                    artworkUrl = o.optString("artworkUrl", "")
+                    artworkUrl = o.optString("artworkUrl", ""),
+                    isCompleted = storedDone || isPositionConsideredCompleted(pos, dur)
                 ))
             }
         } catch (_: Exception) {}
-        return out.sortedByDescending { it.updatedAt }
+        val sorted = out.sortedByDescending { it.updatedAt }
+        memCachedList = sorted
+        return sorted
+    }
+
+    private fun persistList(context: Context, list: List<SavedProgress>) {
+        val trimmed = list.sortedByDescending { it.updatedAt }.take(MAX_HISTORY_ITEMS)
+        memCachedList = trimmed
+        val arr = JSONArray()
+        trimmed.forEach { s ->
+            arr.put(JSONObject().apply {
+                put("audioUrl", s.audioUrl)
+                put("podcastName", s.podcastName)
+                put("episodeTitle", s.episodeTitle)
+                put("positionMs", s.positionMs)
+                put("durationMs", s.durationMs)
+                put("accentHex", s.accentHex)
+                put("updatedAt", s.updatedAt)
+                put("artworkUrl", s.artworkUrl)
+                put("isCompleted", s.isCompleted)
+            })
+        }
+        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putString(KEY_JSON, arr.toString())
+            .apply()
     }
 }
 
@@ -1509,6 +1730,7 @@ object CarArtGenerator {
     const val ICON_CATALOG = "ICON_CATALOG"
     const val ICON_TOP = "ICON_TOP"
     const val ICON_QUALITY = "ICON_QUALITY"
+    const val ICON_OFFLINE = "ICON_OFFLINE"
 
     fun getTabIconPngBytes(iconType: String): ByteArray {
         val cacheKey = "TAB_ICON_V5_$iconType"
@@ -1559,6 +1781,12 @@ object CarArtGenerator {
                 c.drawArc(RectF(f * 0.29f, f * 0.28f, f * 0.71f, f * 0.64f), 0f, 180f, false, stroke)
                 c.drawLine(f * 0.5f, f * 0.64f, f * 0.5f, f * 0.80f, stroke)
                 c.drawLine(f * 0.36f, f * 0.80f, f * 0.64f, f * 0.80f, stroke)
+            }
+            ICON_OFFLINE -> {
+                c.drawLine(f * 0.5f, f * 0.20f, f * 0.5f, f * 0.64f, stroke)
+                c.drawLine(f * 0.32f, f * 0.47f, f * 0.5f, f * 0.66f, stroke)
+                c.drawLine(f * 0.68f, f * 0.47f, f * 0.5f, f * 0.66f, stroke)
+                c.drawLine(f * 0.22f, f * 0.80f, f * 0.78f, f * 0.80f, stroke)
             }
             ICON_TOP, ICON_QUALITY -> {
                 c.drawLine(f * 0.24f, f * 0.78f, f * 0.24f, f * 0.54f, stroke)
