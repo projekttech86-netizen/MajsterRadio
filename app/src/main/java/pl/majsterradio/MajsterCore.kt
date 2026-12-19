@@ -5,13 +5,10 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
-import android.content.BroadcastReceiver
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
-import android.content.IntentFilter
 import android.content.res.Configuration
-import android.database.ContentObserver
 import android.media.AudioDeviceCallback
 import android.media.AudioDeviceInfo
 import android.media.AudioFormat
@@ -31,10 +28,6 @@ import android.os.IBinder
 import android.os.Looper
 import android.os.PowerManager
 import android.os.SystemClock
-import android.os.VibrationEffect
-import android.os.Vibrator
-import android.os.VibratorManager
-import android.provider.Settings
 import android.util.Xml
 import android.view.KeyEvent
 import androidx.annotation.OptIn
@@ -93,10 +86,10 @@ import kotlin.math.sqrt
 
 /**
  * Odtwarzacz przekierowujący dla Android Auto i słuchawek Bluetooth TWS:
- * - 1× klik w słuchawkę (PLAY/PAUSE): standardowe Play/Pause (lub przerwanie sesji Joi, gdy aktywna)
- * - 2× klik w słuchawkę (wysyłany przez firmware słuchawek TWS jako NEXT): wybudza Joi, gdy podłączone
- *   są słuchawki z mikrofonem poza Android Auto (w Android Auto lub na głośniku BT działa normalnie jako Następny)
- * - 3× klik w słuchawkę (PREVIOUS): poprzednia stacja / cofnięcie o 15 s
+ * - 1× klik w słuchawkę z mikrofonem (PLAY/PAUSE/HEADSETHOOK w PlaybackService.onMediaButtonEvent):
+ *   wybudza Joi (poza Android Auto), a gdy Joi słucha lub mówi — natychmiast anuluje sesję Joi.
+ * - 2× klik w słuchawkę (NEXT): następna stacja radiowa / skok +30 s w podcaście.
+ * - 3× klik w słuchawkę (PREVIOUS): poprzednia stacja radiowa / cofnięcie o 15 s w podcaście.
  */
 @OptIn(UnstableApi::class)
 class MajsterAutoForwardingPlayer(
@@ -105,10 +98,8 @@ class MajsterAutoForwardingPlayer(
     @Suppress("UNUSED_PARAMETER") private val sessionProvider: () -> MediaLibraryService.MediaLibrarySession?
 ) : ForwardingPlayer(exoPlayer) {
 
-    @Volatile private var lastHeadsetTriggerElapsedMs: Long = 0L
-
     override fun play() {
-        if (JoiAssistant.isSessionActive) {
+        if (JoiAssistant.isSessionActive || JoiAssistant.isListening || JoiAssistant.isSpeaking) {
             JoiAssistant.cancelActiveSession(appContext)
             return
         }
@@ -116,7 +107,7 @@ class MajsterAutoForwardingPlayer(
     }
 
     override fun pause() {
-        if (JoiAssistant.isSessionActive) {
+        if (JoiAssistant.isSessionActive || JoiAssistant.isListening || JoiAssistant.isSpeaking) {
             JoiAssistant.cancelActiveSession(appContext)
             return
         }
@@ -145,192 +136,21 @@ class MajsterAutoForwardingPlayer(
     override fun seekToPreviousMediaItem() = handlePrevAction()
 
     private fun handleNextAction() {
-        val now = SystemClock.elapsedRealtime()
-        // Gdy podłączone są słuchawki z mikrofonem (poza Android Auto), dwuklik słuchawki TWS (NEXT) wywołuje Joi
-        if (!RadioCommander.isCarUiMode(appContext) && JoiHeadsetDetector.isHeadsetWithMicConnected(appContext)) {
-            if (now - lastHeadsetTriggerElapsedMs > 700L) {
-                lastHeadsetTriggerElapsedMs = now
-                JoiAssistant.triggerHeadsetTouchListen(appContext)
-            }
+        if (JoiAssistant.isSessionActive || JoiAssistant.isListening || JoiAssistant.isSpeaking) {
+            JoiAssistant.cancelActiveSession(appContext)
             return
         }
-
         if (RadioCommander.isCurrentPodcastPlaying()) RadioCommander.seekRelativeMs(30_000L)
         else RadioCommander.nextRadioPreset(speakConfirm = false)
     }
 
     private fun handlePrevAction() {
+        if (JoiAssistant.isSessionActive || JoiAssistant.isListening || JoiAssistant.isSpeaking) {
+            JoiAssistant.cancelActiveSession(appContext)
+            return
+        }
         if (RadioCommander.isCurrentPodcastPlaying()) RadioCommander.seekRelativeMs(-15_000L)
         else RadioCommander.prevRadioPreset(speakConfirm = false)
-    }
-}
-
-/**
- * Globalny detektor szybkiego dwukliku klawiszy Vol+ lub Vol- działający w tle oraz
- * przy wygaszonym ekranie w kieszeni na OnePlus 15R (OxygenOS 16 / Android 16).
- * Aktywuje Joi wyłącznie wtedy, gdy podłączone są słuchawki z mikrofonem (ignoruje głośniki BT bez mikrofonu).
- */
-class K2049PocketVolumeDoubleClickObserver(
-    private val appContext: Context,
-    private val onTriggerJoiDoubleClick: () -> Unit
-) : ContentObserver(Handler(Looper.getMainLooper())) {
-
-    companion object {
-        private const val MIN_CLICK_GAP_MS = 55L
-        private const val MAX_CLICK_GAP_MS = 520L
-        private const val COOLDOWN_AFTER_TRIGGER_MS = 1600L
-    }
-
-    private val audioManager = appContext.getSystemService(Context.AUDIO_SERVICE) as AudioManager
-    private val powerManager = appContext.getSystemService(Context.POWER_SERVICE) as? PowerManager
-
-    private var lastObservedVolume: Int = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
-    private var firstStepDirection: Int = 0
-    private var firstStepElapsedMs: Long = 0L
-    private var volumeBeforeFirstStep: Int = lastObservedVolume
-    private var lastTriggeredElapsedMs: Long = 0L
-    private var lastRawEventElapsedMs: Long = 0L
-    private var receiverRegistered: Boolean = false
-
-    private val volumeBroadcastReceiver = object : BroadcastReceiver() {
-        override fun onReceive(context: Context?, intent: Intent?) {
-            if (intent?.action != "android.media.VOLUME_CHANGED_ACTION") return
-            val streamType = intent.getIntExtra("android.media.EXTRA_VOLUME_STREAM_TYPE", -1)
-            if (streamType == -1 ||
-                streamType == AudioManager.STREAM_MUSIC ||
-                streamType == 6
-            ) {
-                val newVol = intent.getIntExtra("android.media.EXTRA_VOLUME_STREAM_VALUE", -1)
-                val oldVol = intent.getIntExtra("android.media.EXTRA_PREV_VOLUME_STREAM_VALUE", -1)
-                evaluateVolumeEvent(explicitNewVol = newVol, explicitOldVol = oldVol)
-            }
-        }
-    }
-
-    fun register() {
-        lastObservedVolume = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
-        runCatching {
-            appContext.contentResolver.registerContentObserver(Settings.System.CONTENT_URI, true, this)
-        }
-        if (!receiverRegistered) {
-            runCatching {
-                val filter = IntentFilter("android.media.VOLUME_CHANGED_ACTION")
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                    appContext.registerReceiver(volumeBroadcastReceiver, filter, Context.RECEIVER_EXPORTED)
-                } else {
-                    @Suppress("UnspecifiedRegisterReceiverFlag")
-                    appContext.registerReceiver(volumeBroadcastReceiver, filter)
-                }
-                receiverRegistered = true
-            }
-        }
-    }
-
-    fun unregister() {
-        runCatching { appContext.contentResolver.unregisterContentObserver(this) }
-        if (receiverRegistered) {
-            runCatching { appContext.unregisterReceiver(volumeBroadcastReceiver) }
-            receiverRegistered = false
-        }
-    }
-
-    override fun onChange(selfChange: Boolean) {
-        super.onChange(selfChange)
-        evaluateVolumeEvent(explicitNewVol = -1, explicitOldVol = -1)
-    }
-
-    private fun isAllowedByHeadsetPolicy(): Boolean {
-        if (RadioCommander.isCarUiMode(appContext)) return false
-        val headsetOnly = appContext
-            .getSharedPreferences("k2049_ui_prefs_v1", Context.MODE_PRIVATE)
-            .getBoolean("double_click_headset_only", true)
-        return if (headsetOnly) {
-            JoiHeadsetDetector.isHeadsetWithMicConnected(appContext)
-        } else {
-            !JoiHeadsetDetector.isBluetoothSpeakerWithoutMicConnected(appContext)
-        }
-    }
-
-    private fun evaluateVolumeEvent(explicitNewVol: Int, explicitOldVol: Int) {
-        val now = SystemClock.elapsedRealtime()
-        if (now - lastRawEventElapsedMs < 35L) return
-
-        val curVol = if (explicitNewVol >= 0) explicitNewVol else audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
-        val prevVol = if (explicitOldVol >= 0) explicitOldVol else lastObservedVolume
-
-        val screenInteractive = runCatching { powerManager?.isInteractive == true }.getOrDefault(true)
-        // Gdy MainActivity jest aktywna na włączonym ekranie, klawisze przechwytuje bezpośrednio dispatchKeyEvent
-        if (screenInteractive && RadioCommander.isMainUiInForeground) {
-            lastObservedVolume = curVol
-            firstStepDirection = 0
-            return
-        }
-
-        if (!isAllowedByHeadsetPolicy()) {
-            lastObservedVolume = curVol
-            firstStepDirection = 0
-            return
-        }
-
-        if (now - lastTriggeredElapsedMs < COOLDOWN_AFTER_TRIGGER_MS) {
-            lastObservedVolume = curVol
-            firstStepDirection = 0
-            return
-        }
-
-        val maxVol = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
-        val delta = curVol - prevVol
-        val dir = when {
-            delta > 0 -> 1
-            delta < 0 -> -1
-            explicitNewVol >= maxVol && prevVol >= maxVol -> 1
-            explicitNewVol == 0 && prevVol == 0 -> -1
-            else -> return
-        }
-
-        lastRawEventElapsedMs = now
-        lastObservedVolume = curVol
-
-        // Nie przerywamy ciągłego trzymania klawisza (gdy skok wynosi >2 stopnie naraz)
-        if (abs(delta) > 2) {
-            firstStepDirection = 0
-            return
-        }
-
-        val gap = now - firstStepElapsedMs
-        if (firstStepDirection == dir && gap in MIN_CLICK_GAP_MS..MAX_CLICK_GAP_MS) {
-            lastTriggeredElapsedMs = now
-            firstStepDirection = 0
-            val restoreVol = volumeBeforeFirstStep.coerceIn(0, maxVol)
-            runCatching {
-                audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, restoreVol, 0)
-            }
-            lastObservedVolume = restoreVol
-            vibrateConfirmation()
-            onTriggerJoiDoubleClick()
-        } else {
-            firstStepDirection = dir
-            firstStepElapsedMs = now
-            volumeBeforeFirstStep = prevVol.coerceIn(0, maxVol)
-        }
-    }
-
-    private fun vibrateConfirmation() {
-        runCatching {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                val vm = appContext.getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as? VibratorManager
-                vm?.defaultVibrator?.vibrate(VibrationEffect.createOneShot(60L, VibrationEffect.DEFAULT_AMPLITUDE))
-            } else {
-                @Suppress("DEPRECATION")
-                val v = appContext.getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                    v?.vibrate(VibrationEffect.createOneShot(60L, VibrationEffect.DEFAULT_AMPLITUDE))
-                } else {
-                    @Suppress("DEPRECATION")
-                    v?.vibrate(60L)
-                }
-            }
-        }
     }
 }
 
@@ -355,7 +175,6 @@ object RadioCommander {
     var appContext: Context? = null
     var player: ExoPlayer? = null
     private var sessionControllerFuture: ListenableFuture<MediaController>? = null
-    private var globalVolumeObserver: K2049PocketVolumeDoubleClickObserver? = null
 
     @Volatile var isMainUiInForeground: Boolean = false
 
@@ -465,13 +284,6 @@ object RadioCommander {
             registerForestNetworkRecoveryWatcher(app)
             OnlineCatalogRepository.warmUpInBackground(app)
             JoiAssistant.init(app)
-
-            if (globalVolumeObserver == null) {
-                globalVolumeObserver = K2049PocketVolumeDoubleClickObserver(app) {
-                    JoiAssistant.triggerHeadsetTouchListen(app)
-                }.also { it.register() }
-            }
-
             ensurePlaybackServiceRunning()
             mainHandler.postDelayed(progressSaveRunnable, 2000L)
         }
@@ -2004,8 +1816,7 @@ class PlaybackService : MediaLibraryService() {
     private val mainHandler = Handler(Looper.getMainLooper())
     private val searchResultsCache = ConcurrentHashMap<String, List<MediaItem>>()
 
-    private var pendingHeadsetSingleTapRunnable: Runnable? = null
-    private var lastHeadsetPlayTapElapsedMs: Long = 0L
+    @Volatile private var lastHeadsetSingleTapElapsedMs: Long = 0L
 
     companion object {
         private const val ROOT_ID = "root_majster_auto"
@@ -2099,45 +1910,28 @@ class PlaybackService : MediaLibraryService() {
 
                 if (ke == null) return super.onMediaButtonEvent(session, controllerInfo, intent)
 
-                // 1. Słuchawki TWS wysyłające przy 2× dotknięciu komendę KEYCODE_MEDIA_NEXT -> wywołaj Joi!
-                if (ke.keyCode == KeyEvent.KEYCODE_MEDIA_NEXT && JoiHeadsetDetector.isHeadsetWithMicConnected(this@PlaybackService)) {
-                    if (ke.action == KeyEvent.ACTION_DOWN && ke.repeatCount == 0) {
-                        JoiAssistant.triggerHeadsetTouchListen(applicationContext)
-                    }
-                    return true
-                }
-
-                // 2. Słuchawki przewodowe / jednoprzyciskowe wysyłające 1× lub 2× KEYCODE_HEADSETHOOK / PLAY_PAUSE
-                val isTapKey = ke.keyCode == KeyEvent.KEYCODE_HEADSETHOOK ||
+                // 1× klik słuchawki (PLAY_PAUSE / HEADSETHOOK / PLAY / PAUSE) na słuchawkach z mikrofonem:
+                // - gdy Joi nieaktywna -> natychmiast wywołuje Joi („Tak, słucham?”)
+                // - gdy Joi aktywna (słucha lub mówi) -> natychmiast anuluje sesję Joi
+                val isSingleTapKey = ke.keyCode == KeyEvent.KEYCODE_HEADSETHOOK ||
                     ke.keyCode == KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE ||
                     ke.keyCode == KeyEvent.KEYCODE_MEDIA_PLAY ||
                     ke.keyCode == KeyEvent.KEYCODE_MEDIA_PAUSE
 
-                if (isTapKey && JoiHeadsetDetector.isHeadsetWithMicConnected(this@PlaybackService)) {
+                val singleTapJoiAllowed = JoiHeadsetDetector.isHeadsetWithMicConnected(this@PlaybackService) &&
+                    K2049ThemePrefs.isHeadsetSingleTapJoiEnabled(this@PlaybackService)
+
+                if (isSingleTapKey && singleTapJoiAllowed) {
                     if (ke.action != KeyEvent.ACTION_DOWN || ke.repeatCount > 0) return true
 
-                    if (JoiAssistant.isSessionActive) {
-                        pendingHeadsetSingleTapRunnable?.let { mainHandler.removeCallbacks(it) }
-                        pendingHeadsetSingleTapRunnable = null
-                        JoiAssistant.cancelActiveSession(applicationContext)
-                        return true
-                    }
-
                     val now = SystemClock.elapsedRealtime()
-                    if (now - lastHeadsetPlayTapElapsedMs <= 390L) {
-                        lastHeadsetPlayTapElapsedMs = 0L
-                        pendingHeadsetSingleTapRunnable?.let { mainHandler.removeCallbacks(it) }
-                        pendingHeadsetSingleTapRunnable = null
-                        JoiAssistant.triggerHeadsetTouchListen(applicationContext)
+                    if (now - lastHeadsetSingleTapElapsedMs < 350L) return true
+                    lastHeadsetSingleTapElapsedMs = now
+
+                    if (JoiAssistant.isSessionActive || JoiAssistant.isListening || JoiAssistant.isSpeaking) {
+                        JoiAssistant.cancelActiveSession(applicationContext)
                     } else {
-                        lastHeadsetPlayTapElapsedMs = now
-                        pendingHeadsetSingleTapRunnable?.let { mainHandler.removeCallbacks(it) }
-                        val singleAction = Runnable {
-                            pendingHeadsetSingleTapRunnable = null
-                            RadioCommander.togglePlayPause(applicationContext)
-                        }
-                        pendingHeadsetSingleTapRunnable = singleAction
-                        mainHandler.postDelayed(singleAction, 395L)
+                        JoiAssistant.triggerHeadsetTouchListen(applicationContext)
                     }
                     return true
                 }
@@ -2727,8 +2521,6 @@ class PlaybackService : MediaLibraryService() {
     override fun onGetSession(controllerInfo: MediaSession.ControllerInfo): MediaLibrarySession? = mediaLibrarySession
 
     override fun onDestroy() {
-        pendingHeadsetSingleTapRunnable?.let { mainHandler.removeCallbacks(it) }
-        pendingHeadsetSingleTapRunnable = null
         RadioCommander.onAutoCatalogChanged = null
         mediaLibrarySession?.run { release(); mediaLibrarySession = null }
         super.onDestroy()
@@ -2834,7 +2626,7 @@ class VoiceGuardService : Service() {
         val pi = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE)
         val notif: Notification = NotificationCompat.Builder(this, chId)
             .setContentTitle("K-2049 • Joi czuwa w tle")
-            .setContentText("Powiedz „Joi” lub kliknij 2× w słuchawkę / Vol±")
+            .setContentText("Powiedz „Joi” lub kliknij 1× w słuchawkę")
             .setSmallIcon(android.R.drawable.ic_btn_speak_now)
             .setContentIntent(pi)
             .setOngoing(true)
