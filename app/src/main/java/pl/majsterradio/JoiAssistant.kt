@@ -68,6 +68,9 @@ object JoiAssistant {
     @Volatile var lastTranscript: String = ""
         private set
 
+    @Volatile var lastLoggedEntryId: String? = null
+        private set
+
     var onStateChanged: (() -> Unit)? = null
     var onTranscriptChanged: ((String) -> Unit)? = null
     var onVisualizerLevel: ((Float, Boolean) -> Unit)? = null
@@ -79,6 +82,7 @@ object JoiAssistant {
     @Volatile private var sessionToken: Long = 0L
     @Volatile private var peakRmsDbInTurn: Float = -10f
     @Volatile private var wakeConfirmedInPartial: Boolean = false
+    @Volatile private var sessionFromBackgroundGuard: Boolean = false
     @Volatile private var btHeadsetMicRouted: Boolean = false
     @Volatile private var lastBtScoClosedElapsedMs: Long = 0L
 
@@ -146,6 +150,47 @@ object JoiAssistant {
         visualizerPulseJob?.cancel()
         visualizerPulseJob = null
         if (!isListening) emitVisualizer(0f, false)
+    }
+
+    /**
+     * Określa aktualną trasę wejścia audio na potrzeby logów diagnostycznych JoiLearningLogger.
+     */
+    private fun resolveCurrentAudioRoute(ctx: Context): JoiAudioRoute = when {
+        RadioCommander.isCarUiMode(ctx) -> JoiAudioRoute.ANDROID_AUTO
+        btHeadsetMicRouted || isBluetoothHeadsetWithMicActive(ctx) -> JoiAudioRoute.BT_HEADSET_MIC
+        sessionFromBackgroundGuard -> JoiAudioRoute.VOICE_GUARD_BG
+        else -> JoiAudioRoute.PHONE_MIC
+    }
+
+    /**
+     * Buduje zwięzły opis stanu odtwarzacza w momencie wypowiedzenia komendy.
+     */
+    private fun buildPlayerContextSummary(): String {
+        val playState = if (RadioCommander.isPlaying || RadioCommander.pausedForActiveJoi) "GRA" else "PAUZA"
+        return if (RadioCommander.isPodcastMode) {
+            val pod = RadioCommander.currentPodcastPreset?.name ?: RadioCommander.channelTitle
+            val ep = RadioCommander.currentEpisodeItem?.title ?: ""
+            val posMin = RadioCommander.getPositionMs() / 60_000L
+            "Podcast [$playState]: $pod — „$ep” (${posMin} min)"
+        } else {
+            val st = RadioCommander.currentStationTitle
+            val rds = RadioCommander.liveRdsTrack
+            if (rds.isNotBlank()) "Radio [$playState]: $st (RDS: $rds)"
+            else "Radio [$playState]: $st"
+        }
+    }
+
+    private fun describeSpeechError(error: Int): String = when (error) {
+        SpeechRecognizer.ERROR_NETWORK_TIMEOUT -> "ERROR_NETWORK_TIMEOUT (1) — przekroczono czas sieci STT"
+        SpeechRecognizer.ERROR_NETWORK -> "ERROR_NETWORK (2) — błąd połączenia sieciowego STT"
+        SpeechRecognizer.ERROR_AUDIO -> "ERROR_AUDIO (3) — błąd zapisu strumienia audio/BT"
+        SpeechRecognizer.ERROR_SERVER -> "ERROR_SERVER (4) — błąd serwera rozpoznawania mowy"
+        SpeechRecognizer.ERROR_CLIENT -> "ERROR_CLIENT (5) — przerwano po stronie klienta"
+        SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> "ERROR_SPEECH_TIMEOUT (6) — cisza / nie wykryto mowy"
+        SpeechRecognizer.ERROR_NO_MATCH -> "ERROR_NO_MATCH (7) — brak dopasowania słów"
+        SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> "ERROR_RECOGNIZER_BUSY (8) — usługa STT zajęta"
+        SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> "ERROR_INSUFFICIENT_PERMISSIONS (9) — brak uprawnienia RECORD_AUDIO"
+        else -> "ERROR_UNKNOWN ($error) — nieznany kod błędu SpeechRecognizer"
     }
 
     /**
@@ -340,6 +385,7 @@ object JoiAssistant {
                 cancelActiveSession(app)
                 return@post
             }
+            sessionFromBackgroundGuard = false
             autoCloseDrawerAfterTurn = autoCloseOnCommand && !JoiLearningStore.isLearningModeEnabled(app)
             val btHeadset = isBluetoothHeadsetWithMicActive(app)
             val speakPrompt = btHeadset && !RadioCommander.ttsMuted && ttsReady
@@ -358,9 +404,10 @@ object JoiAssistant {
     }
 
     /**
-     * Wywołanie Joi ze słuchawek Bluetooth (2x klik = NEXT) lub z dwukliku klawiszy Vol+/Vol-:
-     * 1. Najpierw na aktywnym kanale A2DP (stereo) gra wyraźny podwójny sygnał + „Tak, słucham?”
+     * Wywołanie Joi przez 1× kliknięcie słuchawki z mikrofonem (PLAY_PAUSE / HEADSETHOOK):
+     * 1. Najpierw na aktywnym kanale A2DP (stereo) gra wyraźny sygnał + „Tak, słucham?”
      * 2. Dopiero po wybrzmieniu „Tak, słucham?” przełącza wejście na mikrofon słuchawek BT.
+     * Gdy sesja jest już aktywna, ponowny 1× klik natychmiast ją anuluje.
      */
     fun startVolumeHoldListen(context: Context) {
         val app = context.applicationContext
@@ -371,6 +418,7 @@ object JoiAssistant {
                 cancelActiveSession(app)
                 return@post
             }
+            sessionFromBackgroundGuard = false
             autoCloseDrawerAfterTurn = !JoiLearningStore.isLearningModeEnabled(app)
             val shouldSpeakPrompt = !RadioCommander.ttsMuted && ttsReady
             beginSessionInternal(
@@ -396,6 +444,7 @@ object JoiAssistant {
         init(app)
         mainHandler.post {
             if (isSessionActive || !VoiceGuardService.guardEnabled) return@post
+            sessionFromBackgroundGuard = true
             autoCloseDrawerAfterTurn = false
             beginSessionInternal(
                 ctx = app,
@@ -412,6 +461,7 @@ object JoiAssistant {
         init(app)
         val trimmed = rawText.trim()
         if (trimmed.isBlank()) return
+        val playerSnap = buildPlayerContextSummary()
         updateTranscript("Ty: „$trimmed”")
         scope.launch {
             ensureNormalMediaAudioMode(app)
@@ -423,6 +473,16 @@ object JoiAssistant {
                 heardRaw = trimmed,
                 executedCommand = outcome.executedActionSummary,
                 joiReply = outcome.spokenReply
+            )
+            lastLoggedEntryId = JoiLearningLogger.logSession(
+                context = app,
+                allSttCandidates = listOf(trimmed),
+                audioRoute = JoiAudioRoute.PHONE_MIC,
+                playerContext = "$playerSnap (wpisano ręcznie)",
+                matchedIntent = outcome.matchedIntent,
+                nluDiagnostic = outcome.nluDiagnostic,
+                joiReply = outcome.spokenReply,
+                executedAction = outcome.executedActionSummary
             )
             if (outcome.spokenReply.isNotBlank()) {
                 updateTranscript(outcome.spokenReply)
@@ -438,7 +498,8 @@ object JoiAssistant {
 
     /**
      * Wywoływane z UI Trybu Nauki („✕ Źle — popraw Joi”):
-     * Zapisuje regułę korekty na stałe w JoiLearningStore i natychmiast wykonuje poprawną komendę.
+     * Zapisuje regułę korekty na stałe w JoiLearningStore, dopisuje notatkę użytkownika
+     * do ostatniego wpisu w JoiLearningLogger i natychmiast wykonuje poprawną komendę.
      */
     fun applyUserCorrectionAndExecute(context: Context, heardRaw: String, correctCommandRaw: String) {
         val app = context.applicationContext
@@ -447,6 +508,28 @@ object JoiAssistant {
         if (cleanTarget.isBlank()) return
 
         JoiLearningStore.saveCorrectionRule(app, heardRaw, cleanTarget)
+        val noteText = "Powinno wykonać: „$cleanTarget” (usłyszano: „${heardRaw.trim()}”)"
+        val targetId = lastLoggedEntryId
+        val attached = if (!targetId.isNullOrBlank()) {
+            JoiLearningLogger.attachUserNoteById(app, targetId, noteText)
+        } else {
+            JoiLearningLogger.attachUserNoteToLast(app, noteText)
+        }
+        if (!attached && heardRaw.isNotBlank()) {
+            lastLoggedEntryId = JoiLearningLogger.logSession(
+                context = app,
+                allSttCandidates = listOf(heardRaw.trim()),
+                audioRoute = resolveCurrentAudioRoute(app),
+                playerContext = buildPlayerContextSummary(),
+                matchedIntent = "USER_CORRECTION",
+                nluDiagnostic = "Ręcznie dodana korekta Trybu Nauki",
+                joiReply = "",
+                executedAction = cleanTarget,
+                userNote = noteText,
+                forceEvenIfDisabled = true
+            )
+        }
+
         updateTranscript("Nauczono: „$heardRaw” ➔ „$cleanTarget”")
 
         scope.launch {
@@ -596,10 +679,18 @@ object JoiAssistant {
 
     private fun startSpeechRecognizerOnMain(ctx: Context, mode: ListenMode, token: Long) {
         destroyRecognizerOnMain()
+        val capturedRoute = resolveCurrentAudioRoute(ctx)
+
         if (!SpeechRecognizer.isRecognitionAvailable(ctx)) {
             isListening = false
             ensureNormalMediaAudioMode(ctx)
             if (mode != ListenMode.WAKE_VERIFY) {
+                JoiLearningLogger.logSttError(
+                    context = ctx,
+                    audioRoute = capturedRoute,
+                    errorDescription = "SpeechRecognizer.isRecognitionAvailable == false",
+                    playerContext = buildPlayerContextSummary()
+                )
                 updateTranscript("Brak usługi rozpoznawania mowy Google")
                 RadioCommander.updateStatus("Brak usługi rozpoznawania mowy Google")
             }
@@ -673,6 +764,7 @@ object JoiAssistant {
                     } else if (!wakeConfirmedInPartial) {
                         val wordCount = rawPart.normalizePl().split(" ").count { it.length >= 2 }
                         if (wordCount >= 4) {
+                            VoiceGuardService.noteBackgroundWakeRejected()
                             destroyRecognizerOnMain()
                             finishAndRestoreMedia(ctx, forceNoResume = false)
                         }
@@ -689,7 +781,7 @@ object JoiAssistant {
                 destroyRecognizerOnMain()
                 ensureNormalMediaAudioMode(ctx)
                 val candidates = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION).orEmpty()
-                handleRecognitionCandidates(ctx, mode, candidates, token)
+                handleRecognitionCandidates(ctx, mode, candidates, capturedRoute, token)
             }
 
             override fun onError(error: Int) {
@@ -698,7 +790,7 @@ object JoiAssistant {
                 emitVisualizer(0f, false)
                 destroyRecognizerOnMain()
                 ensureNormalMediaAudioMode(ctx)
-                handleRecognitionError(ctx, mode, token)
+                handleRecognitionError(ctx, mode, error, capturedRoute, token)
             }
 
             override fun onEvent(eventType: Int, params: Bundle?) {}
@@ -720,15 +812,24 @@ object JoiAssistant {
             }
         }
 
-        runCatching { sr.startListening(intent) }.onFailure {
+        runCatching { sr.startListening(intent) }.onFailure { err ->
             isListening = false
             destroyRecognizerOnMain()
             ensureNormalMediaAudioMode(ctx)
+            if (mode != ListenMode.WAKE_VERIFY) {
+                JoiLearningLogger.logSttError(
+                    context = ctx,
+                    audioRoute = capturedRoute,
+                    errorDescription = "Wyjątek startListening: ${err.localizedMessage ?: err.javaClass.simpleName}",
+                    playerContext = buildPlayerContextSummary()
+                )
+            }
             finishAndRestoreMedia(ctx, forceNoResume = false)
         }
     }
 
     private fun promptWakeAcknowledgementAndListen(ctx: Context, token: Long) {
+        VoiceGuardService.resetRejectedWakes()
         pauseMediaSafelyForJoi()
         listenMode = ListenMode.ACTIVE_COMMAND
         updateTranscript("Tak, słucham?")
@@ -757,6 +858,7 @@ object JoiAssistant {
         ctx: Context,
         mode: ListenMode,
         candidates: List<String>,
+        capturedRoute: JoiAudioRoute,
         token: Long
     ) {
         val rawBest = candidates.firstOrNull { it.isNotBlank() }?.trim().orEmpty()
@@ -764,6 +866,14 @@ object JoiAssistant {
             if (mode == ListenMode.WAKE_VERIFY && wakeConfirmedInPartial) {
                 promptWakeAcknowledgementAndListen(ctx, token)
             } else {
+                if (mode != ListenMode.WAKE_VERIFY) {
+                    lastLoggedEntryId = JoiLearningLogger.logSttError(
+                        context = ctx,
+                        audioRoute = capturedRoute,
+                        errorDescription = "Pusta lista wyników STT (brak rozpoznanych słów)",
+                        playerContext = buildPlayerContextSummary()
+                    )
+                }
                 finishAndRestoreMedia(ctx, forceNoResume = false)
             }
             return
@@ -781,16 +891,19 @@ object JoiAssistant {
                 if (wakeConfirmedInPartial) {
                     promptWakeAcknowledgementAndListen(ctx, token)
                 } else {
+                    VoiceGuardService.noteBackgroundWakeRejected()
                     finishAndRestoreMedia(ctx, forceNoResume = false)
                 }
                 return
             }
 
             if (peakRmsDbInTurn > -9f && peakRmsDbInTurn < minWakeRms && sens <= 2 && !wakeConfirmedInPartial) {
+                VoiceGuardService.noteBackgroundWakeRejected()
                 finishAndRestoreMedia(ctx, forceNoResume = false)
                 return
             }
 
+            VoiceGuardService.resetRejectedWakes()
             val stripped = stripWakePrefix(matchedCandidate)
             if (stripped.length < 3) {
                 promptWakeAcknowledgementAndListen(ctx, token)
@@ -798,16 +911,24 @@ object JoiAssistant {
             }
 
             pauseMediaSafelyForJoi()
-            executeRecognizedCommand(ctx, stripped, token)
+            val reordered = listOf(matchedCandidate) + candidates.filterNot { it == matchedCandidate }
+            executeRecognizedCommand(ctx, stripped, reordered, capturedRoute, token)
             return
         }
 
         val cleaned = stripWakePrefix(rawBest).ifBlank { rawBest }
-        executeRecognizedCommand(ctx, cleaned, token)
+        executeRecognizedCommand(ctx, cleaned, candidates, capturedRoute, token)
     }
 
-    private fun executeRecognizedCommand(ctx: Context, commandText: String, token: Long) {
+    private fun executeRecognizedCommand(
+        ctx: Context,
+        commandText: String,
+        allCandidates: List<String>,
+        capturedRoute: JoiAudioRoute,
+        token: Long
+    ) {
         armWatchdog(ctx, token, 24_000L)
+        val playerSnapshot = buildPlayerContextSummary()
         updateTranscript("„$commandText”")
         RadioCommander.updateStatus("Joi: „$commandText”")
 
@@ -822,6 +943,17 @@ object JoiAssistant {
                 resumeMediaAfterSession = false
                 RadioCommander.pausedForActiveJoi = false
             }
+
+            lastLoggedEntryId = JoiLearningLogger.logSession(
+                context = ctx,
+                allSttCandidates = allCandidates.ifEmpty { listOf(commandText) },
+                audioRoute = capturedRoute,
+                playerContext = playerSnapshot,
+                matchedIntent = outcome.matchedIntent,
+                nluDiagnostic = outcome.nluDiagnostic,
+                joiReply = outcome.spokenReply,
+                executedAction = outcome.executedActionSummary
+            )
 
             if (!outcome.expectFollowUpAnswer) {
                 JoiLearningStore.recordTurnForFeedback(
@@ -863,7 +995,13 @@ object JoiAssistant {
         }
     }
 
-    private fun handleRecognitionError(ctx: Context, mode: ListenMode, token: Long) {
+    private fun handleRecognitionError(
+        ctx: Context,
+        mode: ListenMode,
+        errorCode: Int,
+        capturedRoute: JoiAudioRoute,
+        token: Long
+    ) {
         if (mode == ListenMode.WAKE_VERIFY) {
             if (wakeConfirmedInPartial) {
                 promptWakeAcknowledgementAndListen(ctx, token)
@@ -875,6 +1013,12 @@ object JoiAssistant {
         if (mode == ListenMode.DIALOG_FOLLOW_UP) {
             JoiEmbeddedNlu.clearFollowUp()
         }
+        lastLoggedEntryId = JoiLearningLogger.logSttError(
+            context = ctx,
+            audioRoute = capturedRoute,
+            errorDescription = "${describeSpeechError(errorCode)} (tryb: ${mode.name})",
+            playerContext = buildPlayerContextSummary()
+        )
         val errReply = "Nie usłyszałam komendy."
         updateTranscript(errReply)
         if (isBluetoothHeadsetWithMicActive(ctx) && !RadioCommander.ttsMuted && ttsReady) {
@@ -990,6 +1134,7 @@ object JoiAssistant {
         val prevMode = listenMode
         val wasWakeConfirmed = wakeConfirmedInPartial
         wakeConfirmedInPartial = false
+        sessionFromBackgroundGuard = false
         isListening = false
         isSpeaking = false
         stopSpeakingVisualizerLoop()
@@ -1122,6 +1267,8 @@ private object JoiEmbeddedNlu {
     data class Outcome(
         val spokenReply: String,
         val executedActionSummary: String = spokenReply,
+        val matchedIntent: String = JoiIntentKey.UNKNOWN.name,
+        val nluDiagnostic: String = "",
         val expectFollowUpAnswer: Boolean = false,
         val startedNewMedia: Boolean = false,
         val explicitStopOrPause: Boolean = false
@@ -1175,7 +1322,13 @@ private object JoiEmbeddedNlu {
         allowLearnedLookup: Boolean = true
     ): Outcome {
         val norm = rawInput.normalizePl()
-        if (norm.isBlank()) return Outcome("")
+        if (norm.isBlank()) {
+            return Outcome(
+                spokenReply = "",
+                matchedIntent = JoiIntentKey.UNKNOWN.name,
+                nluDiagnostic = "Puste wejście po normalizacji"
+            )
+        }
 
         pendingChoice?.let { state ->
             if (SystemClock.elapsedRealtime() - state.createdAtMs < 45_000L) {
@@ -1191,7 +1344,8 @@ private object JoiEmbeddedNlu {
             if (matchedRule != null) {
                 val delegated = parseAndExecute(ctx, matchedRule.targetCommandRaw, allowLearnedLookup = false)
                 return delegated.copy(
-                    executedActionSummary = "Reguła nauki: „${matchedRule.targetCommandRaw}”"
+                    executedActionSummary = "Reguła nauki: „${matchedRule.targetCommandRaw}” (${delegated.executedActionSummary})",
+                    nluDiagnostic = "Dopasowano regułę z JoiLearningStore: „${matchedRule.heardPhraseRaw}” -> „${matchedRule.targetCommandRaw}”"
                 )
             }
         }
@@ -1204,11 +1358,23 @@ private object JoiEmbeddedNlu {
 
         if (norm in listOf("stop", "pauza", "zatrzymaj", "wstrzymaj", "wylacz radio", "wylacz granie", "cisza")) {
             RadioCommander.pause(ctx)
-            return Outcome("Zatrzymałam odtwarzanie.", executedActionSummary = "Pauza", explicitStopOrPause = true)
+            return Outcome(
+                spokenReply = "Zatrzymałam odtwarzanie.",
+                executedActionSummary = "Pauza",
+                matchedIntent = JoiIntentKey.PAUSE_STOP.name,
+                nluDiagnostic = "Bezpośrednia komenda zatrzymania: $norm",
+                explicitStopOrPause = true
+            )
         }
         if (norm in listOf("graj", "wznow", "kontynuuj", "odtwarzaj dalej", "wlacz z powrotem")) {
             RadioCommander.resume(ctx)
-            return Outcome("Wznawiam.", executedActionSummary = "Wznowienie", startedNewMedia = true)
+            return Outcome(
+                spokenReply = "Wznawiam.",
+                executedActionSummary = "Wznowienie odtwarzania",
+                matchedIntent = JoiIntentKey.PLAY_RESUME.name,
+                nluDiagnostic = "Bezpośrednia komenda wznowienia: $norm",
+                startedNewMedia = true
+            )
         }
 
         if (norm.contains("nastepna stac") || norm.contains("kolejna stac") || norm == "nastepne radio") {
@@ -1216,6 +1382,8 @@ private object JoiEmbeddedNlu {
             return Outcome(
                 spokenReply = "Przełączam na ${RadioCommander.currentStationTitle}.",
                 executedActionSummary = "Następna stacja: ${RadioCommander.currentStationTitle}",
+                matchedIntent = JoiIntentKey.RADIO_NEXT.name,
+                nluDiagnostic = "Przełączenie stacji w przód",
                 startedNewMedia = true
             )
         }
@@ -1224,6 +1392,8 @@ private object JoiEmbeddedNlu {
             return Outcome(
                 spokenReply = "Wracam do ${RadioCommander.currentStationTitle}.",
                 executedActionSummary = "Poprzednia stacja: ${RadioCommander.currentStationTitle}",
+                matchedIntent = JoiIntentKey.RADIO_PREV.name,
+                nluDiagnostic = "Przełączenie stacji wstecz",
                 startedNewMedia = true
             )
         }
@@ -1239,14 +1409,24 @@ private object JoiEmbeddedNlu {
             }
             RadioCommander.seekRelativeMs(if (backward) -deltaMs else deltaMs)
             val label = if (deltaMs >= 60_000L) "${deltaMs / 60_000L} min" else "${deltaMs / 1000L} s"
-            return Outcome(if (backward) "Cofam o $label." else "Przewijam o $label.")
+            return Outcome(
+                spokenReply = if (backward) "Cofam o $label." else "Przewijam o $label.",
+                executedActionSummary = if (backward) "Skok -$label" else "Skok +$label",
+                matchedIntent = if (backward) JoiIntentKey.SEEK_RELATIVE_BACKWARD.name else JoiIntentKey.SEEK_RELATIVE_FORWARD.name,
+                nluDiagnostic = "deltaMs=${if (backward) -deltaMs else deltaMs}"
+            )
         }
 
         if (norm.contains("czulosc") && (norm.contains("tla") || norm.contains("tlo") || norm.contains("nasluch"))) {
             val lvl = Regex("[1-5]").find(norm)?.value?.toIntOrNull() ?: parseSpokenNumber(norm)?.coerceIn(1, 5)
             if (lvl != null) {
                 val applied = RadioCommander.setGuardSensitivity(ctx, lvl)
-                return Outcome("Ustawiłam czułość nasłuchu w tle na poziom $applied z pięciu.")
+                return Outcome(
+                    spokenReply = "Ustawiłam czułość nasłuchu w tle na poziom $applied z pięciu.",
+                    executedActionSummary = "Czułość VoiceGuard = $applied/5",
+                    matchedIntent = JoiIntentKey.SET_GUARD_SENSITIVITY.name,
+                    nluDiagnostic = "level=$applied"
+                )
             }
         }
 
@@ -1257,7 +1437,12 @@ private object JoiEmbeddedNlu {
                 delay(mins.coerceAtLeast(1) * 60_000L)
                 RadioCommander.pause(ctx)
             }
-            return Outcome("Dobrze, wyłączę odtwarzanie za $mins minut.")
+            return Outcome(
+                spokenReply = "Dobrze, wyłączę odtwarzanie za $mins minut.",
+                executedActionSummary = "Sleep Timer: $mins min",
+                matchedIntent = JoiIntentKey.SLEEP_TIMER_SET.name,
+                nluDiagnostic = "minutes=$mins"
+            )
         }
 
         if (norm.contains("co teraz gra") || norm.contains("jaka to stacja") || norm.contains("co jest grane")) {
@@ -1267,16 +1452,25 @@ private object JoiEmbeddedNlu {
             } else {
                 "Gra stacja ${RadioCommander.currentStationTitle}. ${RadioCommander.currentLiveTrackTitle}"
             }
-            return Outcome(info)
+            return Outcome(
+                spokenReply = info,
+                executedActionSummary = "Odczyt aktualnego utworu/audycji",
+                matchedIntent = JoiIntentKey.RADIO_WHAT_IS_PLAYING.name,
+                nluDiagnostic = "Zapytanie o bieżące odtwarzanie"
+            )
         }
 
         if (norm.contains("dodaj do ulubion") || norm.contains("usun z ulubion")) {
             val nowFav = RadioCommander.toggleCurrentItemFavorite(ctx)
-            return Outcome(if (nowFav) "Dodałam do ulubionych." else "Usunęłam z ulubionych.")
+            return Outcome(
+                spokenReply = if (nowFav) "Dodałam do ulubionych." else "Usunęłam z ulubionych.",
+                executedActionSummary = if (nowFav) "Dodano do ulubionych" else "Usunięto z ulubionych",
+                matchedIntent = if (nowFav) JoiIntentKey.RADIO_FAVORITE_ADD.name else JoiIntentKey.RADIO_FAVORITE_REMOVE.name
+            )
         }
 
         val expandedNorm = applySavedAliases(ctx, norm)
-        return handlePlayMediaIntent(ctx, expandedNorm)
+        return handlePlayMediaIntent(ctx, expandedNorm, norm)
     }
 
     private fun handleVolumeCommand(ctx: Context, norm: String): Outcome? {
@@ -1284,14 +1478,22 @@ private object JoiEmbeddedNlu {
 
         if (norm == "wycisz" || norm == "mute" || norm.contains("wycisz dzwiek")) {
             RadioCommander.mutePlaybackAudio()
-            return Outcome("Wyciszono.")
+            return Outcome(
+                spokenReply = "Wyciszono.",
+                executedActionSummary = "Wyciszenie (0%)",
+                matchedIntent = JoiIntentKey.VOLUME_MUTE.name
+            )
         }
         if (norm == "odcisz" || norm.contains("przywroc glos") || norm.contains("wlacz dzwiek")) {
             val pct = RadioCommander.unmutePlaybackAudio()
-            return Outcome("Przywracam głośność na $pct procent.")
+            return Outcome(
+                spokenReply = "Przywracam głośność na $pct procent.",
+                executedActionSummary = "Odciszenie ($pct%)",
+                matchedIntent = JoiIntentKey.VOLUME_UNMUTE.name
+            )
         }
 
-        val isDown = norm.contains("scisz") || norm.contains("ciszej") || norm.contains("zmniejsz glos")
+        val isDown = norm.contains("scisz") || norm.contains("ciszej") || norm.contains("zmniejsz glos") || norm.contains("przykrec")
         val isUp = norm.contains("podglos") || norm.contains("glosniej") || norm.contains("zwieksz glos") || norm.contains("poglos")
         val isAbsolute = norm.contains("glosnosc na ") || norm.contains("ustaw glosnosc ")
 
@@ -1299,15 +1501,21 @@ private object JoiEmbeddedNlu {
 
         if (norm.contains("na maksa") || norm.contains("maksymaln") || norm.contains("pelna glosnosc")) {
             RadioCommander.adjustVolumePercent(100)
-            return Outcome("Głośność na sto procent.")
+            return Outcome(
+                spokenReply = "Głośność na sto procent.",
+                executedActionSummary = "Głośność 100%",
+                matchedIntent = JoiIntentKey.VOLUME_MAX.name
+            )
         }
 
         val pctNumber = Regex("(\\d{1,3})\\s*(%|procent)?").find(norm)?.groupValues?.get(1)?.toIntOrNull()
             ?: parseSpokenNumber(norm)
 
+        val isHalf = norm.contains("o polowe") || norm.contains("na polowe") || norm.contains("polowe")
+        val isQuarter = norm.contains("o cwierc") || norm.contains("jedna czwarta")
         val fractionPct = when {
-            norm.contains("o polowe") || norm.contains("na polowe") || norm.contains("polowe") -> 50
-            norm.contains("o cwierc") || norm.contains("jedna czwarta") -> 25
+            isHalf -> 50
+            isQuarter -> 25
             norm.contains("jedna trzecia") -> 33
             else -> null
         }
@@ -1315,7 +1523,12 @@ private object JoiEmbeddedNlu {
         if (isAbsolute && (pctNumber != null || fractionPct != null)) {
             val target = (pctNumber ?: fractionPct ?: 50).coerceIn(5, 100)
             RadioCommander.adjustVolumePercent(target)
-            return Outcome("Głośność ustawiona na $target procent.")
+            return Outcome(
+                spokenReply = "Głośność ustawiona na $target procent.",
+                executedActionSummary = "Głośność ustawiona na $target%",
+                matchedIntent = JoiIntentKey.VOLUME_SET_PERCENT.name,
+                nluDiagnostic = "targetPct=$target"
+            )
         }
 
         val relPct = fractionPct ?: if (norm.contains("procent") || norm.contains("%") || norm.contains(" o ")) pctNumber else null
@@ -1328,19 +1541,37 @@ private object JoiEmbeddedNlu {
                 ((base * (100 + relPct.coerceIn(5, 100))) / 100.0).roundToInt().coerceIn(5, 100)
             }
             RadioCommander.adjustVolumePercent(newPct)
-            return Outcome("Głośność $newPct procent.")
+            val intentKey = when {
+                isDown && isHalf -> JoiIntentKey.VOLUME_HALF_DOWN.name
+                isDown && isQuarter -> JoiIntentKey.VOLUME_QUARTER_DOWN.name
+                else -> JoiIntentKey.VOLUME_DELTA_PERCENT.name
+            }
+            return Outcome(
+                spokenReply = "Głośność $newPct procent.",
+                executedActionSummary = "Zmiana głośności z $curPct% na $newPct%",
+                matchedIntent = intentKey,
+                nluDiagnostic = "relPct=$relPct, down=$isDown"
+            )
         }
 
         if (pctNumber != null && !isDown && !isUp) {
             val target = pctNumber.coerceIn(5, 100)
             RadioCommander.adjustVolumePercent(target)
-            return Outcome("Głośność $target procent.")
+            return Outcome(
+                spokenReply = "Głośność $target procent.",
+                executedActionSummary = "Głośność $target%",
+                matchedIntent = JoiIntentKey.VOLUME_SET_PERCENT.name
+            )
         }
 
         val curPct = getSystemVolumePct(am)
         val stepped = if (isUp) (curPct + 18).coerceAtMost(100) else (curPct - 18).coerceAtLeast(6)
         RadioCommander.adjustVolumePercent(stepped)
-        return Outcome("Głośność $stepped procent.")
+        return Outcome(
+            spokenReply = "Głośność $stepped procent.",
+            executedActionSummary = "Krok głośności: $curPct% -> $stepped%",
+            matchedIntent = if (isUp) JoiIntentKey.VOLUME_UP.name else JoiIntentKey.VOLUME_DOWN.name
+        )
     }
 
     private fun getSystemVolumePct(am: AudioManager): Int {
@@ -1372,7 +1603,11 @@ private object JoiEmbeddedNlu {
         }
 
         if (aliasKey.length < 2 || targetVal.length < 2) {
-            return Outcome("Powiedz na przykład: zapamiętaj Majcher to podcast Cyprian Majcher.")
+            return Outcome(
+                spokenReply = "Powiedz na przykład: zapamiętaj Majcher to podcast Cyprian Majcher.",
+                matchedIntent = JoiIntentKey.LEARN_ALIAS.name,
+                nluDiagnostic = "Niepełna składnia aliasu: $body"
+            )
         }
 
         val resolvedTarget = withContext(Dispatchers.IO) {
@@ -1390,31 +1625,58 @@ private object JoiEmbeddedNlu {
 
         saveAlias(ctx, aliasKey, resolvedTarget)
         val cleanSpoken = resolvedTarget.removePrefix("podcast ").removePrefix("radio ")
-        return Outcome("Zapamiętałam: $aliasKey to $cleanSpoken. Z czego wyszukać dla Ciebie odcinek w $cleanSpoken?")
+        return Outcome(
+            spokenReply = "Zapamiętałam: $aliasKey to $cleanSpoken. Z czego wyszukać dla Ciebie odcinek w $cleanSpoken?",
+            executedActionSummary = "Zapisano alias: $aliasKey -> $resolvedTarget",
+            matchedIntent = JoiIntentKey.LEARN_ALIAS.name,
+            nluDiagnostic = "alias=$aliasKey, target=$resolvedTarget"
+        )
     }
 
-    private suspend fun handlePlayMediaIntent(ctx: Context, norm: String): Outcome {
+    private suspend fun handlePlayMediaIntent(ctx: Context, norm: String, rawNormBeforeAlias: String): Outcome {
         val clean = norm
             .removePrefix("wlacz ")
             .removePrefix("odtworz ")
             .removePrefix("pusc ")
+            .removePrefix("odpal ")
+            .removePrefix("wrzuc ")
+            .removePrefix("daj ")
+            .removePrefix("przelacz na ")
             .removePrefix("uruchom ")
             .removePrefix("posluchajmy ")
             .removePrefix("znajdz ")
             .trim()
 
-        if (clean.isBlank()) return Outcome("Powiedz nazwę stacji radiowej lub podcastu.")
+        if (clean.isBlank()) {
+            return Outcome(
+                spokenReply = "Powiedz nazwę stacji radiowej lub podcastu.",
+                matchedIntent = JoiIntentKey.UNKNOWN.name,
+                nluDiagnostic = "Brak nazwy medium po czasowniku: $rawNormBeforeAlias"
+            )
+        }
 
-        if (clean == "ostatni podcast" || clean == "podcast") {
+        if (clean == "ostatni podcast" || clean == "podcast" || clean == "dokoncz ostatni podcast") {
             if (RadioCommander.resumeLastPodcast(ctx, speakConfirm = false)) {
-                return Outcome("Wznawiam podcast ${RadioCommander.channelTitle}.", startedNewMedia = true)
+                return Outcome(
+                    spokenReply = "Wznawiam podcast ${RadioCommander.channelTitle}.",
+                    executedActionSummary = "Wznowiono ostatni podcast: ${RadioCommander.channelTitle}",
+                    matchedIntent = JoiIntentKey.PODCAST_RESUME_LAST.name,
+                    startedNewMedia = true
+                )
             }
+        }
+
+        // Szybkie sprawdzenie słownika polskich skrótów/przekręceń stacji z JoiPolishGrammarCatalog
+        val aliasStation = JoiPolishGrammarCatalog.stationAliases[clean]
+            ?: JoiPolishGrammarCatalog.stationAliases[clean.removePrefix("radio ").trim()]
+        if (aliasStation != null && !clean.contains("podcast") && !clean.contains("odcinek")) {
+            return playBestRadioMatch(ctx, aliasStation, diagnosticHint = "Alias katalogu stacji: „$clean” -> „$aliasStation”")
         }
 
         val explicitRadio = clean.startsWith("radio ") && !clean.startsWith("radio naukowe")
         if (explicitRadio) {
             val stationQuery = clean.removePrefix("radio ").trim()
-            return playBestRadioMatch(ctx, stationQuery)
+            return playBestRadioMatch(ctx, stationQuery, diagnosticHint = "Jawny prefiks radio: $stationQuery")
         }
 
         val dateRange = extractDateRangeMs(clean)
@@ -1433,16 +1695,30 @@ private object JoiEmbeddedNlu {
                     ts in dateRange.first..dateRange.second
                 }
                 if (inRange.isEmpty()) {
-                    return Outcome("W podanym zakresie dat nie znalazłam odcinków w ${matchedPodcast.name}.")
+                    return Outcome(
+                        spokenReply = "W podanym zakresie dat nie znalazłam odcinków w ${matchedPodcast.name}.",
+                        matchedIntent = JoiIntentKey.PODCAST_PLAY_BY_DATE.name,
+                        nluDiagnostic = "Brak odcinków w zakresie dat dla ${matchedPodcast.name}"
+                    )
                 }
                 if (inRange.size == 1) {
                     RadioCommander.playPodcastEpisode(matchedPodcast, inRange.first(), autoResume = true, speakConfirm = false)
-                    return Outcome("Włączam odcinek ${inRange.first().title}.", startedNewMedia = true)
+                    return Outcome(
+                        spokenReply = "Włączam odcinek ${inRange.first().title}.",
+                        executedActionSummary = "Podcast z daty: ${matchedPodcast.name} — ${inRange.first().title}",
+                        matchedIntent = JoiIntentKey.PODCAST_PLAY_BY_DATE.name,
+                        startedNewMedia = true
+                    )
                 }
                 val topChoices = inRange.take(4)
                 pendingChoice = PendingChoiceState(matchedPodcast, topChoices)
                 val listed = topChoices.mapIndexed { i, ep -> "numer ${i + 1}: ${ep.title.take(55)}" }.joinToString(", ")
-                return Outcome("Znalazłam ${inRange.size} odcinki w ${matchedPodcast.name}: $listed. Który wybierasz?", expectFollowUpAnswer = true)
+                return Outcome(
+                    spokenReply = "Znalazłam ${inRange.size} odcinki w ${matchedPodcast.name}: $listed. Który wybierasz?",
+                    executedActionSummary = "Lista wyboru odcinków z daty (${topChoices.size} propozycje)",
+                    matchedIntent = JoiIntentKey.PODCAST_PLAY_BY_DATE.name,
+                    expectFollowUpAnswer = true
+                )
             }
 
             if (episodeNum != null) {
@@ -1450,9 +1726,19 @@ private object JoiEmbeddedNlu {
                 val byNum = findEpisodeByNumber(eps, episodeNum)
                 if (byNum != null) {
                     RadioCommander.playPodcastEpisode(matchedPodcast, byNum, autoResume = true, speakConfirm = false)
-                    return Outcome("Włączam ${matchedPodcast.name}: ${byNum.title}.", startedNewMedia = true)
+                    return Outcome(
+                        spokenReply = "Włączam ${matchedPodcast.name}: ${byNum.title}.",
+                        executedActionSummary = "Podcast #${episodeNum}: ${matchedPodcast.name} — ${byNum.title}",
+                        matchedIntent = JoiIntentKey.PODCAST_PLAY_BY_NUMBER.name,
+                        nluDiagnostic = "episodeNum=$episodeNum",
+                        startedNewMedia = true
+                    )
                 }
-                return Outcome("Nie znalazłam odcinka numer $episodeNum w kanale ${matchedPodcast.name}.")
+                return Outcome(
+                    spokenReply = "Nie znalazłam odcinka numer $episodeNum w kanale ${matchedPodcast.name}.",
+                    matchedIntent = JoiIntentKey.PODCAST_PLAY_BY_NUMBER.name,
+                    nluDiagnostic = "Nie znaleziono odcinka #$episodeNum w ${eps.size} pobranych z RSS"
+                )
             }
 
             if (topicHint.length >= 3) {
@@ -1460,36 +1746,61 @@ private object JoiEmbeddedNlu {
                 val byTopic = findEpisodeByTopic(eps, topicHint)
                 if (byTopic != null) {
                     RadioCommander.playPodcastEpisode(matchedPodcast, byTopic, autoResume = true, speakConfirm = false)
-                    return Outcome("Włączam odcinek: ${byTopic.title}.", startedNewMedia = true)
+                    return Outcome(
+                        spokenReply = "Włączam odcinek: ${byTopic.title}.",
+                        executedActionSummary = "Podcast po temacie ($topicHint): ${byTopic.title}",
+                        matchedIntent = JoiIntentKey.PODCAST_PLAY.name,
+                        nluDiagnostic = "topicHint=$topicHint",
+                        startedNewMedia = true
+                    )
                 }
             }
 
             if (!wantsLatestExplicit) {
                 val saved = PodcastHistoryStore.getLatestForPodcast(ctx, matchedPodcast.name)
-                if (saved != null) {
+                if (saved != null && !saved.isCompleted) {
                     RadioCommander.resumeSavedPodcast(saved, speakConfirm = false)
                     val min = (saved.positionMs / 60_000L).coerceAtLeast(1L)
-                    return Outcome("Wznawiam ${matchedPodcast.name} od $min minuty.", startedNewMedia = true)
+                    return Outcome(
+                        spokenReply = "Wznawiam ${matchedPodcast.name} od $min minuty.",
+                        executedActionSummary = "Wznowiono ${matchedPodcast.name} (${saved.episodeTitle}, od $min min)",
+                        matchedIntent = JoiIntentKey.PODCAST_PLAY.name,
+                        startedNewMedia = true
+                    )
                 }
             }
 
             val eps = withContext(Dispatchers.IO) { RadioCommander.fetchPodcastEpisodesList(matchedPodcast, maxCount = 30) }
             if (eps.isNotEmpty()) {
                 RadioCommander.playPodcastEpisode(matchedPodcast, eps.first(), autoResume = true, speakConfirm = false)
-                return Outcome("Włączam najnowszy odcinek ${matchedPodcast.name}: ${eps.first().title}.", startedNewMedia = true)
+                return Outcome(
+                    spokenReply = "Włączam najnowszy odcinek ${matchedPodcast.name}: ${eps.first().title}.",
+                    executedActionSummary = "Najnowszy odcinek: ${matchedPodcast.name} — ${eps.first().title}",
+                    matchedIntent = JoiIntentKey.PODCAST_PLAY_LATEST.name,
+                    startedNewMedia = true
+                )
             }
         }
 
-        return playBestRadioMatch(ctx, clean)
+        return playBestRadioMatch(ctx, clean, diagnosticHint = "Fallback wyszukiwania radia dla frazy: „$clean”")
     }
 
     private fun handleFollowUpSelection(ctx: Context, norm: String, state: PendingChoiceState): Outcome? {
-        if (norm.contains("anuluj") || norm.contains("zaden") || norm.contains("nic")) {
+        if (norm.contains("anuluj") || norm.contains("zaden") || norm.contains("nic") || norm.contains("niewazne")) {
             pendingChoice = null
-            return Outcome("Dobrze, anulowałam wybór.")
+            return Outcome(
+                spokenReply = "Dobrze, anulowałam wybór.",
+                executedActionSummary = "Anulowano dialog wyboru",
+                matchedIntent = JoiIntentKey.DIALOG_CANCEL.name
+            )
         }
-        val num = Regex("\\b([1-5])\\b").find(norm)?.groupValues?.get(1)?.toIntOrNull()
-            ?: parseSpokenNumber(norm)?.takeIf { it in 1..state.episodes.size }
+        val catalogSel = JoiPolishGrammarCatalog.matchDialogSelection(norm)
+        val num = when {
+            catalogSel == -1 -> state.episodes.size
+            catalogSel != null && catalogSel in 1..state.episodes.size -> catalogSel
+            else -> Regex("\\b([1-5])\\b").find(norm)?.groupValues?.get(1)?.toIntOrNull()
+                ?: parseSpokenNumber(norm)?.takeIf { it in 1..state.episodes.size }
+        }
 
         val chosen = if (num != null && num in 1..state.episodes.size) {
             state.episodes[num - 1]
@@ -1499,17 +1810,28 @@ private object JoiEmbeddedNlu {
 
         pendingChoice = null
         RadioCommander.playPodcastEpisode(state.preset, chosen, autoResume = true, speakConfirm = false)
-        return Outcome("Już włączam: ${chosen.title}.", startedNewMedia = true)
+        return Outcome(
+            spokenReply = "Już włączam: ${chosen.title}.",
+            executedActionSummary = "Wybrano z listy: ${chosen.title}",
+            matchedIntent = JoiIntentKey.DIALOG_SELECT_INDEX.name,
+            startedNewMedia = true
+        )
     }
 
-    private suspend fun playBestRadioMatch(ctx: Context, query: String): Outcome {
+    private suspend fun playBestRadioMatch(ctx: Context, query: String, diagnosticHint: String = ""): Outcome {
         val qNorm = query.normalizePl()
         val preset = Catalog.radios.firstOrNull { r ->
             r.name.normalizePl() == qNorm || r.name.normalizePl().contains(qNorm) || r.keywords.any { qNorm.contains(it) }
         }
         if (preset != null) {
             RadioCommander.playRadioPreset(preset, speakConfirm = false)
-            return Outcome("Włączam ${preset.name}.", startedNewMedia = true)
+            return Outcome(
+                spokenReply = "Włączam ${preset.name}.",
+                executedActionSummary = "Włączono stację z katalogu: ${preset.name}",
+                matchedIntent = JoiIntentKey.RADIO_PLAY_STATION.name,
+                nluDiagnostic = diagnosticHint.ifBlank { "Dopasowano preset radia: ${preset.name}" },
+                startedNewMedia = true
+            )
         }
 
         val knownOnline = OnlineCatalogRepository.getAllKnownRadiosMerged(ctx).firstOrNull {
@@ -1517,22 +1839,46 @@ private object JoiEmbeddedNlu {
         }
         if (knownOnline != null) {
             RadioCommander.playOnlineRadioByName(knownOnline.name, speakConfirm = false)
-            return Outcome("Włączam ${knownOnline.name}.", startedNewMedia = true)
+            return Outcome(
+                spokenReply = "Włączam ${knownOnline.name}.",
+                executedActionSummary = "Włączono stację online: ${knownOnline.name}",
+                matchedIntent = JoiIntentKey.RADIO_PLAY_STATION.name,
+                nluDiagnostic = diagnosticHint.ifBlank { "Dopasowano znaną stację online: ${knownOnline.name}" },
+                startedNewMedia = true
+            )
         }
 
         val podFallback = withContext(Dispatchers.IO) { resolvePodcastChannel(ctx, query) }
         if (podFallback != null) {
             val saved = PodcastHistoryStore.getLatestForPodcast(ctx, podFallback.name)
-            if (saved != null) {
+            if (saved != null && !saved.isCompleted) {
                 RadioCommander.resumeSavedPodcast(saved, speakConfirm = false)
-                return Outcome("Wznawiam ${podFallback.name}.", startedNewMedia = true)
+                return Outcome(
+                    spokenReply = "Wznawiam ${podFallback.name}.",
+                    executedActionSummary = "Wznowiono podcast: ${podFallback.name}",
+                    matchedIntent = JoiIntentKey.PODCAST_PLAY.name,
+                    nluDiagnostic = "Fallback z radia na podcast: ${podFallback.name}",
+                    startedNewMedia = true
+                )
             }
             RadioCommander.playPodcastLatest(podFallback, speakConfirm = false)
-            return Outcome("Włączam podcast ${podFallback.name}.", startedNewMedia = true)
+            return Outcome(
+                spokenReply = "Włączam podcast ${podFallback.name}.",
+                executedActionSummary = "Włączono najnowszy podcast: ${podFallback.name}",
+                matchedIntent = JoiIntentKey.PODCAST_PLAY_LATEST.name,
+                nluDiagnostic = "Fallback z radia na podcast: ${podFallback.name}",
+                startedNewMedia = true
+            )
         }
 
         RadioCommander.playOnlineRadioByName(query, speakConfirm = false)
-        return Outcome("Szukam i włączam stację $query.", startedNewMedia = true)
+        return Outcome(
+            spokenReply = "Szukam i włączam stację $query.",
+            executedActionSummary = "Wyszukiwanie online RadioBrowser: „$query”",
+            matchedIntent = JoiIntentKey.RADIO_PLAY_STATION.name,
+            nluDiagnostic = "Brak lokalnego dopasowania — wysłano zapytanie RadioBrowser dla: „$query”",
+            startedNewMedia = true
+        )
     }
 
     private fun resolvePodcastChannel(ctx: Context, rawCandidate: String): PodcastPreset? {
@@ -1556,7 +1902,7 @@ private object JoiEmbeddedNlu {
             }?.let { return it }
         }
 
-        return OnlineCatalogRepository.searchItunesPodcastsOnline(cand, limit = 5, strictPolishOnly = false).firstOrNull { p ->
+        return OnlineCatalogRepository.searchItunesPodcastsOnline(cand, limit = 5, strictPolishOnly = true).firstOrNull { p ->
             val pn = p.name.normalizePl()
             candStems.any { st -> pn.contains(st) }
         }?.also { OnlineCatalogRepository.registerPodcast(it) }
