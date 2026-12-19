@@ -28,6 +28,7 @@ import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
+import android.widget.Toast
 import java.util.Locale
 import kotlin.math.PI
 import kotlin.math.cos
@@ -38,6 +39,7 @@ object K2049ThemePrefs {
     private const val PREFS_NAME = "k2049_ui_prefs_v1"
     private const val KEY_UI_THEME = "selected_ui_theme"
     private const val KEY_AUTO_PLAY_NEXT_EP = "auto_play_next_podcast_ep"
+    private const val KEY_HEADSET_SINGLE_TAP_JOI = "headset_single_tap_joi_enabled"
     private const val KEY_DBL_CLICK_HEADSET_ONLY = "vol_dbl_click_headset_only"
     private const val KEY_VOICE_ID_ONLY = "joi_voice_id_only_enabled"
     private const val KEY_JOI_LEARNING_MODE = "joi_learning_mode_enabled"
@@ -66,37 +68,55 @@ object K2049ThemePrefs {
             .apply()
     }
 
-    fun isDoubleClickHeadsetOnly(context: Context): Boolean =
+    /**
+     * Czy pojedyncze kliknięcie w słuchawkę z mikrofonem (Play/Pause) ma wywoływać Joi
+     * (poza trybem Android Auto). Domyślnie WŁĄCZONE.
+     */
+    fun isHeadsetSingleTapJoiEnabled(context: Context): Boolean =
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            .getBoolean(KEY_DBL_CLICK_HEADSET_ONLY, true)
+            .getBoolean(KEY_HEADSET_SINGLE_TAP_JOI, true)
 
-    fun setDoubleClickHeadsetOnly(context: Context, enabled: Boolean) {
+    fun setHeadsetSingleTapJoiEnabled(context: Context, enabled: Boolean) {
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .edit()
-            .putBoolean(KEY_DBL_CLICK_HEADSET_ONLY, enabled)
+            .putBoolean(KEY_HEADSET_SINGLE_TAP_JOI, enabled)
             .apply()
     }
 
-    fun isVoiceIdOnlyEnabled(context: Context): Boolean =
-        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    // Aliasy zachowane dla pełnej kompatybilności wstecznej
+    fun isDoubleClickHeadsetOnly(context: Context): Boolean = isHeadsetSingleTapJoiEnabled(context)
+
+    fun setDoubleClickHeadsetOnly(context: Context, enabled: Boolean) =
+        setHeadsetSingleTapJoiEnabled(context, enabled)
+
+    fun isVoiceIdOnlyEnabled(context: Context): Boolean {
+        if (JoiVoiceIdManager.hasEnrolledProfile(context)) {
+            return JoiVoiceIdManager.isVoiceIdRestricted(context)
+        }
+        return context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .getBoolean(KEY_VOICE_ID_ONLY, true)
+    }
 
     fun setVoiceIdOnlyEnabled(context: Context, enabled: Boolean) {
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .edit()
             .putBoolean(KEY_VOICE_ID_ONLY, enabled)
             .apply()
+        JoiVoiceIdManager.setVoiceIdRestricted(context, enabled)
     }
 
     fun isJoiLearningModeEnabled(context: Context): Boolean =
-        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            .getBoolean(KEY_JOI_LEARNING_MODE, false)
+        JoiLearningStore.isLearningModeEnabled(context)
 
     fun setJoiLearningModeEnabled(context: Context, enabled: Boolean) {
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .edit()
             .putBoolean(KEY_JOI_LEARNING_MODE, enabled)
             .apply()
+        JoiLearningStore.setLearningModeEnabled(context, enabled)
+        if (enabled) {
+            JoiLearningLogger.setEnabled(context, true)
+        }
     }
 }
 
@@ -107,8 +127,8 @@ data class K2049AudioRouteSnapshot(
 )
 
 /**
- * Mostek łączący okno ustawień (MajsterThemeClassic) z modułem głosu i nauki Joi,
- * z wbudowaną detekcją sprzętową słuchawek vs głośnika Bluetooth na Androidzie 16.
+ * Bezpośredni, silnie typowany mostek łączący okno ustawień z modułem VoiceID,
+ * detektorem słuchawek oraz rejestratorem logów Trybu Nauki (zero refleksji Class.forName).
  */
 object K2049JoiSettingsBridge {
     const val REQUIRED_VOICE_SAMPLES = 3
@@ -121,99 +141,89 @@ object K2049JoiSettingsBridge {
     var learnedRulesCountProvider: ((Context) -> Int)? = null
     var clearLearnedRulesHandler: ((Context) -> Unit)? = null
 
+    var requestRecordAudioPermissionHandler: (() -> Unit)? = null
     var onVoiceIdFilterToggled: ((Context, Boolean) -> Unit)? = null
     var onLearningModeToggled: ((Context, Boolean) -> Unit)? = null
-
-    private val speakerNameHints = listOf(
-        "speaker", "glosnik", "głośnik", "soundbar", "boombox",
-        "flip ", "charge ", "xtreme", "partybox", "megaboom", "wonderboom", "soundlink"
-    )
 
     fun inspectAudioRoute(context: Context): K2049AudioRouteSnapshot {
         audioRouteInspector?.let { custom ->
             runCatching { return custom(context) }
         }
+        if (RadioCommander.isCarUiMode(context)) {
+            return K2049AudioRouteSnapshot(
+                hasHeadsetWithMic = false,
+                isBluetoothSpeakerOnly = false,
+                deviceLabel = "Android Auto"
+            )
+        }
+
+        val hasHeadsetMic = JoiHeadsetDetector.isHeadsetWithMicConnected(context)
+        val isBtSpeakerNoMic = JoiHeadsetDetector.isBluetoothSpeakerWithoutMicConnected(context)
+        val label = resolveConnectedAudioDeviceLabel(context, hasHeadsetMic, isBtSpeakerNoMic)
+
+        return K2049AudioRouteSnapshot(
+            hasHeadsetWithMic = hasHeadsetMic,
+            isBluetoothSpeakerOnly = isBtSpeakerNoMic,
+            deviceLabel = label
+        )
+    }
+
+    private fun resolveConnectedAudioDeviceLabel(
+        context: Context,
+        hasHeadsetMic: Boolean,
+        isBtSpeakerNoMic: Boolean
+    ): String {
         return try {
             val am = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
-                ?: return K2049AudioRouteSnapshot(false, false, "Głośnik telefonu")
-
+                ?: return "Głośnik wbudowany telefonu"
             val outputs = am.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
-            val inputs = am.getDevices(AudioManager.GET_DEVICES_INPUTS)
 
-            val wiredHeadsetOut = outputs.firstOrNull {
-                it.type == AudioDeviceInfo.TYPE_WIRED_HEADSET ||
-                    it.type == AudioDeviceInfo.TYPE_USB_HEADSET
-            }
-            if (wiredHeadsetOut != null) {
-                val name = wiredHeadsetOut.productName?.toString()?.trim().orEmpty().ifBlank { "Słuchawki przewodowe" }
-                return K2049AudioRouteSnapshot(
-                    hasHeadsetWithMic = true,
-                    isBluetoothSpeakerOnly = false,
-                    deviceLabel = name
-                )
-            }
-
-            val btOut = outputs.firstOrNull { dev ->
+            val btDev = outputs.firstOrNull { dev ->
                 dev.type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP ||
                     dev.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
                     (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
                         (dev.type == AudioDeviceInfo.TYPE_BLE_HEADSET || dev.type == AudioDeviceInfo.TYPE_BLE_SPEAKER))
             }
-
-            if (btOut != null) {
-                val rawName = btOut.productName?.toString()?.trim().orEmpty().ifBlank { "Urządzenie Bluetooth" }
-                val lowName = rawName.lowercase(Locale.ROOT)
-                val looksLikeSpeakerByName = speakerNameHints.any { lowName.contains(it) }
-                val isExplicitBleSpeaker = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
-                    btOut.type == AudioDeviceInfo.TYPE_BLE_SPEAKER
-
-                val hasBtMicInput = inputs.any { inDev ->
-                    inDev.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
-                        (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && inDev.type == AudioDeviceInfo.TYPE_BLE_HEADSET)
-                }
-
-                return if (hasBtMicInput && !isExplicitBleSpeaker && !looksLikeSpeakerByName) {
-                    K2049AudioRouteSnapshot(
-                        hasHeadsetWithMic = true,
-                        isBluetoothSpeakerOnly = false,
-                        deviceLabel = rawName
-                    )
-                } else {
-                    K2049AudioRouteSnapshot(
-                        hasHeadsetWithMic = false,
-                        isBluetoothSpeakerOnly = true,
-                        deviceLabel = rawName
-                    )
-                }
+            if (btDev != null) {
+                val name = btDev.productName?.toString()?.trim().orEmpty()
+                if (name.isNotBlank()) return name
+                return if (hasHeadsetMic) "Słuchawki Bluetooth" else "Głośnik Bluetooth"
             }
 
-            val wiredNoMic = outputs.firstOrNull { it.type == AudioDeviceInfo.TYPE_WIRED_HEADPHONES }
-            if (wiredNoMic != null) {
-                return K2049AudioRouteSnapshot(
-                    hasHeadsetWithMic = true,
-                    isBluetoothSpeakerOnly = false,
-                    deviceLabel = "Słuchawki (mikrofon telefonu)"
-                )
+            val wiredDev = outputs.firstOrNull { dev ->
+                dev.type == AudioDeviceInfo.TYPE_WIRED_HEADSET ||
+                    dev.type == AudioDeviceInfo.TYPE_USB_HEADSET ||
+                    dev.type == AudioDeviceInfo.TYPE_WIRED_HEADPHONES
+            }
+            if (wiredDev != null) {
+                val name = wiredDev.productName?.toString()?.trim().orEmpty()
+                return name.ifBlank { "Słuchawki przewodowe" }
             }
 
-            K2049AudioRouteSnapshot(
-                hasHeadsetWithMic = false,
-                isBluetoothSpeakerOnly = false,
-                deviceLabel = "Głośnik wbudowany telefonu"
-            )
+            when {
+                hasHeadsetMic -> "Zestaw słuchawkowy z mikrofonem"
+                isBtSpeakerNoMic -> "Głośnik Bluetooth"
+                else -> "Głośnik wbudowany telefonu"
+            }
         } catch (_: Throwable) {
-            K2049AudioRouteSnapshot(false, false, "Głośnik telefonu")
+            "Głośnik wbudowany telefonu"
         }
     }
 
-    fun getEnrolledSamplesCount(context: Context): Int =
-        runCatching { voiceSamplesCountProvider?.invoke(context) ?: 0 }.getOrDefault(0).coerceIn(0, REQUIRED_VOICE_SAMPLES)
+    fun getEnrolledSamplesCount(context: Context): Int {
+        val stepsInProgress = JoiVoiceIdManager.getCollectedEnrollmentSteps()
+        return when {
+            stepsInProgress > 0 -> stepsInProgress.coerceIn(0, REQUIRED_VOICE_SAMPLES)
+            JoiVoiceIdManager.hasEnrolledProfile(context) -> REQUIRED_VOICE_SAMPLES
+            else -> 0
+        }
+    }
 
     fun isVoiceProfileReady(context: Context): Boolean =
-        getEnrolledSamplesCount(context) >= REQUIRED_VOICE_SAMPLES
+        JoiVoiceIdManager.hasEnrolledProfile(context) && JoiVoiceIdManager.getCollectedEnrollmentSteps() == 0
 
     fun getLearnedRulesCount(context: Context): Int =
-        runCatching { learnedRulesCountProvider?.invoke(context) ?: 0 }.getOrDefault(0).coerceAtLeast(0)
+        JoiLearningStore.getAllRules(context).size
 }
 
 object K2049ClassicPalette {
@@ -349,7 +359,7 @@ class K2049GearButtonView(
             val x2 = cx + (rOut * cos(a2)).toFloat()
             val y2 = cy + (rOut * sin(a2)).toFloat()
             val x3 = cx + (rOut * cos(a3)).toFloat()
-            val y3 = cy + (rOut * cos(a3)).toFloat()
+            val y3 = cy + (rOut * sin(a3)).toFloat()
             val x4 = cx + (rIn * cos(a4)).toFloat()
             val y4 = cy + (rIn * sin(a4)).toFloat()
 
@@ -396,6 +406,7 @@ class K2049SettingsModalView(
     private var confirmClearOfflineArmed: Boolean = false
     private var confirmClearVoiceArmed: Boolean = false
     private var confirmClearLearnedArmed: Boolean = false
+    private var confirmClearLogsArmed: Boolean = false
     private var voiceRecordingInProgress: Boolean = false
     private var voiceCalibrationStatusMsg: String = ""
 
@@ -404,7 +415,9 @@ class K2049SettingsModalView(
         isClickable = true
         isFocusable = true
         setOnClickListener {
-            if (!voiceRecordingInProgress) onClose()
+            if (!voiceRecordingInProgress && !JoiVoiceIdManager.isEnrollingNow) {
+                onClose()
+            }
         }
 
         outerScroll = ScrollView(context).apply {
@@ -435,6 +448,68 @@ class K2049SettingsModalView(
         outerScroll.addView(cardHost)
         addView(outerScroll)
         rebuildModalContent(currentTheme)
+    }
+
+    /**
+     * Pozwala automatycznie rozpocząć nagrywanie próbki głosu z poziomu MainActivity
+     * natychmiast po przyznaniu uprawnienia RECORD_AUDIO w oknie systemowym.
+     */
+    fun triggerVoiceSampleRecording() {
+        startVoiceSampleRecordingInternal()
+    }
+
+    private fun startVoiceSampleRecordingInternal() {
+        if (voiceRecordingInProgress || JoiVoiceIdManager.isEnrollingNow) return
+
+        if (context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            val permRequester = K2049JoiSettingsBridge.requestRecordAudioPermissionHandler
+            if (permRequester != null) {
+                voiceCalibrationStatusMsg = "Zezwól na dostęp do mikrofonu w oknie systemowym, aby nagrać próbkę głosu..."
+                rebuildModalContent(currentTheme)
+                permRequester.invoke()
+            } else {
+                voiceCalibrationStatusMsg = "Brak uprawnienia mikrofonu — zezwól aplikacji na dostęp do mikrofonu."
+                rebuildModalContent(currentTheme)
+            }
+            return
+        }
+
+        // Gdy profil był już zapisany (3/3) i zaczynamy nową kalibrację, czyścimy bufor pośredni
+        if (JoiVoiceIdManager.getCollectedEnrollmentSteps() == 0 && JoiVoiceIdManager.hasEnrolledProfile(context)) {
+            JoiVoiceIdManager.resetEnrollmentSteps()
+        }
+
+        val stepIdx = JoiVoiceIdManager.getCollectedEnrollmentSteps().coerceIn(0, 2)
+        val promptHint = JoiVoiceIdManager.ENROLLMENT_PROMPTS.getOrElse(stepIdx) {
+            "Mów teraz wyraźnie przez ok. 2,5 sekundy..."
+        }
+
+        confirmClearVoiceArmed = false
+        voiceRecordingInProgress = true
+        voiceCalibrationStatusMsg = "🎙 Przygotowuję mikrofon • $promptHint"
+        rebuildModalContent(currentTheme)
+
+        JoiVoiceIdManager.recordNextEnrollmentSample(
+            context = context,
+            onProgressStatus = { liveStatus ->
+                mainHandler.post {
+                    voiceRecordingInProgress = true
+                    voiceCalibrationStatusMsg = "$liveStatus\n$promptHint"
+                    rebuildModalContent(currentTheme)
+                }
+            },
+            onFinishedStep = { ok, _, message ->
+                mainHandler.post {
+                    voiceRecordingInProgress = false
+                    voiceCalibrationStatusMsg = message
+                    if (ok && JoiVoiceIdManager.hasEnrolledProfile(context) && JoiVoiceIdManager.getCollectedEnrollmentSteps() == 0) {
+                        K2049ThemePrefs.setVoiceIdOnlyEnabled(context, true)
+                        K2049JoiSettingsBridge.onVoiceIdFilterToggled?.invoke(context, true)
+                    }
+                    rebuildModalContent(currentTheme)
+                }
+            }
+        )
     }
 
     fun rebuildModalContent(activeTheme: K2049UiTheme) {
@@ -519,7 +594,9 @@ class K2049SettingsModalView(
                 K2049ClassicPalette.dp(context, 4)
             )
             setOnClickListener {
-                if (!voiceRecordingInProgress) onClose()
+                if (!voiceRecordingInProgress && !JoiVoiceIdManager.isEnrollingNow) {
+                    onClose()
+                }
             }
         }
         headerRow.addView(closeBtn)
@@ -550,17 +627,17 @@ class K2049SettingsModalView(
             }
         )
 
-        // 3. Sekcja: Słuchawki vs Głośnik Bluetooth + Dwuklik głośności
-        cardHost.addView(buildSectionLabel("WYBUDZANIE JOI • SŁUCHAWKI I KLAWISZE VOL", classic, topMarginDp = 8))
-        cardHost.addView(buildHeadsetAndVolumeDoubleClickPanel(classic))
+        // 3. Sekcja: Słuchawki Bluetooth (1× kliknięcie -> Joi)
+        cardHost.addView(buildSectionLabel("WYBUDZANIE JOI • SŁUCHAWKI (1× KLIK)", classic, topMarginDp = 8))
+        cardHost.addView(buildHeadsetSingleTapPanel(classic))
 
         // 4. Sekcja: Konfiguracja Twojego głosu (VoiceID)
         cardHost.addView(buildSectionLabel("PROFIL TWOJEGO GŁOSU (JOI VOICE ID)", classic, topMarginDp = 12))
         cardHost.addView(buildVoiceIdEnrollmentPanel(classic))
 
-        // 5. Sekcja: Tryb Nauki Joi (uczenie głosu + korekta komend)
-        cardHost.addView(buildSectionLabel("TRYB NAUKI JOI (KOMENDY I GŁOS)", classic, topMarginDp = 12))
-        cardHost.addView(buildJoiLearningModePanel(classic))
+        // 5. Sekcja: Tryb Nauki Joi + Logi diagnostyczne dla AI
+        cardHost.addView(buildSectionLabel("TRYB NAUKI JOI I LOGI DIAGNOSTYCZNE", classic, topMarginDp = 12))
+        cardHost.addView(buildJoiLearningAndLogsPanel(classic))
 
         // 6. Sekcja: Czułość nasłuchu w tle (1–5)
         cardHost.addView(buildSectionLabel("CZUŁOŚĆ NASŁUCHU W TLE (JOI)", classic, topMarginDp = 12))
@@ -621,10 +698,10 @@ class K2049SettingsModalView(
             )
         }
 
-    private fun buildHeadsetAndVolumeDoubleClickPanel(classicModal: Boolean): View {
-        val headsetOnly = K2049ThemePrefs.isDoubleClickHeadsetOnly(context)
+    private fun buildHeadsetSingleTapPanel(classicModal: Boolean): View {
+        val singleTapEnabled = K2049ThemePrefs.isHeadsetSingleTapJoiEnabled(context)
         val route = K2049JoiSettingsBridge.inspectAudioRoute(context)
-        val box = buildPanelBox(classicModal, highlightedAmber = false)
+        val box = buildPanelBox(classicModal, highlightedAmber = route.hasHeadsetWithMic && singleTapEnabled)
 
         val routeBadgeText: String
         val routeColorHex: String
@@ -662,7 +739,7 @@ class K2049SettingsModalView(
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             setOnClickListener {
-                K2049ThemePrefs.setDoubleClickHeadsetOnly(context, !headsetOnly)
+                K2049ThemePrefs.setHeadsetSingleTapJoiEnabled(context, !singleTapEnabled)
                 rebuildModalContent(currentTheme)
             }
         }
@@ -675,13 +752,13 @@ class K2049SettingsModalView(
         }
 
         val titleTv = TextView(context).apply {
-            text = "Dwuklik Vol+ / Vol- tylko na słuchawkach"
+            text = "1× kliknięcie słuchawki wywołuje Joi"
             setTextColor(Color.parseColor(K2049ClassicPalette.TEXT_PRIMARY))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f)
             typeface = Typeface.DEFAULT_BOLD
         }
         val descTv = TextView(context).apply {
-            text = "Działa również przy zgaszonym ekranie w kieszeni, ale automatycznie ignoruje głośniki Bluetooth bez mikrofonu oraz sam telefon. Na słuchawkach działa też 2× dotknięcie słuchawki."
+            text = "Działa wyłącznie wtedy, gdy podłączone są słuchawki z mikrofonem (poza Android Auto). Gdy Joi słucha lub mówi, 1× klik anuluje sesję. 2× klik przełącza stację / przewija podcast, a klawisze Vol+ / Vol- zawsze sterują głośnością natywnie."
             setTextColor(Color.parseColor(K2049ClassicPalette.TEXT_SECONDARY))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             setLineSpacing(K2049ClassicPalette.dpF(context, 1.5f), 1.04f)
@@ -695,7 +772,7 @@ class K2049SettingsModalView(
         textCol.addView(titleTv)
         textCol.addView(descTv)
 
-        val badgeTv = buildTogglePillBadge(enabled = headsetOnly, classicModal = classicModal)
+        val badgeTv = buildTogglePillBadge(enabled = singleTapEnabled, classicModal = classicModal)
         toggleRow.addView(textCol)
         toggleRow.addView(badgeTv)
         box.addView(toggleRow)
@@ -704,10 +781,18 @@ class K2049SettingsModalView(
     }
 
     private fun buildVoiceIdEnrollmentPanel(classicModal: Boolean): View {
-        val samplesCount = K2049JoiSettingsBridge.getEnrolledSamplesCount(context)
         val totalReq = K2049JoiSettingsBridge.REQUIRED_VOICE_SAMPLES
-        val profileReady = samplesCount >= totalReq
+        val stepsInProgress = JoiVoiceIdManager.getCollectedEnrollmentSteps()
+        val hasSavedProfile = JoiVoiceIdManager.hasEnrolledProfile(context)
+        val savedProfile = JoiVoiceIdManager.getProfile(context)
+        val samplesCount = when {
+            stepsInProgress > 0 -> stepsInProgress.coerceIn(0, totalReq)
+            hasSavedProfile -> totalReq
+            else -> 0
+        }
+        val profileReady = hasSavedProfile && stepsInProgress == 0
         val voiceOnlyEnabled = K2049ThemePrefs.isVoiceIdOnlyEnabled(context)
+        val busyNow = voiceRecordingInProgress || JoiVoiceIdManager.isEnrollingNow
 
         val box = buildPanelBox(classicModal, highlightedAmber = profileReady && voiceOnlyEnabled)
 
@@ -716,10 +801,11 @@ class K2049SettingsModalView(
             gravity = Gravity.CENTER_VERTICAL
         }
 
+        val f0Tag = if (savedProfile != null) " • ~${savedProfile.f0MeanHz.toInt()} Hz" else ""
         val statusTitle = when {
-            voiceRecordingInProgress -> "🎙 Trwa nagrywanie próbki głosu..."
-            profileReady -> "✓ Twój głos zapisany ($samplesCount/$totalReq próbki)"
-            samplesCount > 0 -> "Kalibracja w toku ($samplesCount/$totalReq próbki)"
+            busyNow -> "🎙 Trwa nagrywanie próbki głosu (${(stepsInProgress + 1).coerceIn(1, totalReq)}/$totalReq)..."
+            profileReady -> "✓ Twój głos zapisany (3/$totalReq$f0Tag)"
+            stepsInProgress > 0 -> "Kalibracja w toku ($stepsInProgress/$totalReq próbki)"
             else -> "Brak zapisanego profilu głosu (0/$totalReq)"
         }
 
@@ -728,8 +814,9 @@ class K2049SettingsModalView(
             setTextColor(
                 Color.parseColor(
                     when {
-                        voiceRecordingInProgress -> "#FFB74D"
+                        busyNow -> "#FFB74D"
                         profileReady -> "#4ADE80"
+                        stepsInProgress > 0 -> K2049ClassicPalette.ACCENT_CYAN
                         else -> K2049ClassicPalette.TEXT_PRIMARY
                     }
                 )
@@ -741,20 +828,26 @@ class K2049SettingsModalView(
         topRow.addView(statusTv)
         box.addView(topRow)
 
-        val helperText = if (voiceCalibrationStatusMsg.isNotBlank()) {
-            voiceCalibrationStatusMsg
-        } else if (profileReady) {
-            "Joi porównuje barwę i ton podstawowy (F0) z Twoim głosem, odrzucając telewizor, radio i obce osoby w tle."
-        } else {
-            "Nagraj 3 krótkie próbki (np. powiedz normalnym głosem: „Hej Joi, włącz radio”), aby Tryb Tło reagował wyłącznie na Twój głos."
+        val defaultNextPrompt = JoiVoiceIdManager.ENROLLMENT_PROMPTS.getOrElse(stepsInProgress.coerceIn(0, 2)) {
+            JoiVoiceIdManager.ENROLLMENT_PROMPTS.first()
+        }
+
+        val helperText = when {
+            voiceCalibrationStatusMsg.isNotBlank() -> voiceCalibrationStatusMsg
+            profileReady -> "Joi porównuje 8 pasm barwy głosu i wysokość krtani (F0) z Twoim profilem, odrzucając telewizor, radio i obce osoby w tle."
+            stepsInProgress > 0 -> "Kolejny krok -> $defaultNextPrompt"
+            else -> "Nagraj 3 krótkie próbki (~2,4 s każda), aby Tryb Tło reagował wyłącznie na Twój głos.\n$defaultNextPrompt"
         }
 
         val descTv = TextView(context).apply {
             text = helperText
             setTextColor(
                 Color.parseColor(
-                    if (voiceCalibrationStatusMsg.isNotBlank()) K2049ClassicPalette.ACCENT_CYAN
-                    else K2049ClassicPalette.TEXT_SECONDARY
+                    when {
+                        busyNow -> "#FFB74D"
+                        voiceCalibrationStatusMsg.isNotBlank() -> K2049ClassicPalette.ACCENT_CYAN
+                        else -> K2049ClassicPalette.TEXT_SECONDARY
+                    }
                 )
             )
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
@@ -817,7 +910,7 @@ class K2049SettingsModalView(
             }
         }
         val filterLabel = TextView(context).apply {
-            text = if (profileReady) {
+            text = if (hasSavedProfile) {
                 "Reaguj w Trybie Tło tylko na mój głos"
             } else {
                 "Reaguj tylko na mój głos (aktywuje się po nagraniu 3/3)"
@@ -838,10 +931,10 @@ class K2049SettingsModalView(
             gravity = Gravity.CENTER_VERTICAL
         }
 
-        val nextSampleIndex = (samplesCount + 1).coerceAtMost(totalReq)
+        val nextSampleIndex = (stepsInProgress + 1).coerceIn(1, totalReq)
         val recordBtnLabel = when {
-            voiceRecordingInProgress -> "🎙 MÓW TERAZ: „HEJ JOI, WŁĄCZ RADIO”..."
-            profileReady -> "🎙 DOUCZ KOLEJNĄ PRÓBKĘ GŁOSU"
+            busyNow -> "🎙 SŁUCHAM PRÓBKI $nextSampleIndex/$totalReq — MÓW TERAZ..."
+            profileReady -> "🎙 NAGRAJ PROFIL GŁOSU OD NOWA (1/3)"
             else -> "🎙 NAGRAJ PRÓBKĘ GŁOSU ($nextSampleIndex/$totalReq)"
         }
 
@@ -852,7 +945,7 @@ class K2049SettingsModalView(
             typeface = Typeface.create(if (classicModal) "sans-serif" else "sans-serif-condensed", Typeface.BOLD)
             setTextColor(
                 Color.parseColor(
-                    if (voiceRecordingInProgress) "#0B0F17"
+                    if (busyNow) "#0B0F17"
                     else if (classicModal) "#081018"
                     else "#E0F7FA"
                 )
@@ -863,7 +956,7 @@ class K2049SettingsModalView(
                 K2049ClassicPalette.dp(context, 12),
                 K2049ClassicPalette.dp(context, 10)
             )
-            background = if (voiceRecordingInProgress) {
+            background = if (busyNow) {
                 K2049ClassicPalette.roundedShape(context, K2049ClassicPalette.ACCENT_AMBER_BRIGHT, radiusDp = 12f)
             } else if (classicModal) {
                 K2049ClassicPalette.roundedShape(context, K2049ClassicPalette.ACCENT_CYAN, radiusDp = 12f)
@@ -882,37 +975,12 @@ class K2049SettingsModalView(
             }
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
             setOnClickListener {
-                if (voiceRecordingInProgress) return@setOnClickListener
-                if (context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
-                    voiceCalibrationStatusMsg = "Brak uprawnienia mikrofonu — dotknij ikony Joi na górze ekranu i zezwól na mikrofon."
-                    rebuildModalContent(currentTheme)
-                    return@setOnClickListener
-                }
-                val handler = K2049JoiSettingsBridge.recordVoiceSampleHandler
-                if (handler == null) {
-                    voiceCalibrationStatusMsg = "Moduł VoiceID zostanie aktywowany po wgraniu kompletu plików Joi 2.0."
-                    rebuildModalContent(currentTheme)
-                    return@setOnClickListener
-                }
-                confirmClearVoiceArmed = false
-                voiceRecordingInProgress = true
-                voiceCalibrationStatusMsg = "Mów teraz normalnym głosem przez ok. 2.5 sekundy: „Hej Joi, włącz moje ulubione radio”..."
-                rebuildModalContent(currentTheme)
-
-                handler.invoke(context, nextSampleIndex) { ok, message ->
-                    mainHandler.post {
-                        voiceRecordingInProgress = false
-                        voiceCalibrationStatusMsg = message.ifBlank {
-                            if (ok) "Próbka głosu zapisana pomyślnie!" else "Zbyt cicho lub hałas w tle — spróbuj jeszcze raz."
-                        }
-                        rebuildModalContent(currentTheme)
-                    }
-                }
+                startVoiceSampleRecordingInternal()
             }
         }
         btnRow.addView(recordBtn)
 
-        if (samplesCount > 0 && !voiceRecordingInProgress) {
+        if ((samplesCount > 0 || hasSavedProfile) && !busyNow) {
             val resetVoiceBtn = TextView(context).apply {
                 text = if (confirmClearVoiceArmed) "POTWIERDŹ" else "USUŃ"
                 gravity = Gravity.CENTER
@@ -944,7 +1012,8 @@ class K2049SettingsModalView(
                         rebuildModalContent(currentTheme)
                     } else {
                         confirmClearVoiceArmed = false
-                        voiceCalibrationStatusMsg = "Profil głosu został wyczyszczony."
+                        voiceCalibrationStatusMsg = "Profil głosu oraz próbki zostały wyczyszczone."
+                        JoiVoiceIdManager.clearProfile(context)
                         K2049JoiSettingsBridge.clearVoiceProfileHandler?.invoke(context)
                         rebuildModalContent(currentTheme)
                     }
@@ -957,12 +1026,15 @@ class K2049SettingsModalView(
         return box
     }
 
-    private fun buildJoiLearningModePanel(classicModal: Boolean): View {
+    private fun buildJoiLearningAndLogsPanel(classicModal: Boolean): View {
         val learningEnabled = K2049ThemePrefs.isJoiLearningModeEnabled(context)
+        val loggingEnabled = JoiLearningLogger.isEnabled(context)
         val learnedCount = K2049JoiSettingsBridge.getLearnedRulesCount(context)
+        val logsCount = JoiLearningLogger.getCount(context)
 
         val box = buildPanelBox(classicModal, highlightedAmber = learningEnabled)
 
+        // 1) Przełącznik Trybu Nauki (szuflada korekty + douczanie VoiceID)
         val toggleRow = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -982,14 +1054,14 @@ class K2049SettingsModalView(
         }
 
         val titleTv = TextView(context).apply {
-            text = "Tryb Nauki Joi (uczenie głosu i komend)"
+            text = "Tryb Nauki Joi (ocena komend i notatki)"
             setTextColor(Color.parseColor(if (learningEnabled) "#FFB74D" else K2049ClassicPalette.TEXT_PRIMARY))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f)
             typeface = Typeface.DEFAULT_BOLD
         }
 
         val descTv = TextView(context).apply {
-            text = "Gdy włączony: po każdej komendzie głosowej w szufladzie Joi zobaczysz przyciski „✓ Dobrze” oraz „✕ Źle — popraw Joi”. Gdy Joi pomyli komendę, wpisujesz co powinna zrobić, a ona zapamięta to na stałe i douczy swój wzorzec Twojego głosu."
+            text = "Po każdej wypowiedzi w szufladzie Joi możesz kliknąć „✓ Dobrze” lub dopisać co powinno się wydarzyć („✕ Źle — popraw Joi”). Każda uwaga trafia też prosto do logów diagnostycznych."
             setTextColor(Color.parseColor(K2049ClassicPalette.TEXT_SECONDARY))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             setLineSpacing(K2049ClassicPalette.dpF(context, 1.5f), 1.04f)
@@ -1007,14 +1079,14 @@ class K2049SettingsModalView(
         toggleRow.addView(buildTogglePillBadge(enabled = learningEnabled, classicModal = classicModal))
         box.addView(toggleRow)
 
-        val footerRow = LinearLayout(context).apply {
+        val rulesRow = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
             ).apply {
-                topMargin = K2049ClassicPalette.dp(context, 10)
+                topMargin = K2049ClassicPalette.dp(context, 9)
             }
         }
 
@@ -1025,7 +1097,7 @@ class K2049SettingsModalView(
             typeface = Typeface.DEFAULT_BOLD
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         }
-        footerRow.addView(statsTv)
+        rulesRow.addView(statsTv)
 
         if (learnedCount > 0) {
             val clearRulesBtn = TextView(context).apply {
@@ -1052,15 +1124,221 @@ class K2049SettingsModalView(
                         rebuildModalContent(currentTheme)
                     } else {
                         confirmClearLearnedArmed = false
+                        JoiLearningStore.clearAllRules(context)
                         K2049JoiSettingsBridge.clearLearnedRulesHandler?.invoke(context)
                         rebuildModalContent(currentTheme)
                     }
                 }
             }
-            footerRow.addView(clearRulesBtn)
+            rulesRow.addView(clearRulesBtn)
+        }
+        box.addView(rulesRow)
+
+        // Separator przed sekcją logów diagnostycznych STT/NLU
+        box.addView(
+            View(context).apply {
+                setBackgroundColor(Color.parseColor("#1A2B3E"))
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    K2049ClassicPalette.dp(context, 1)
+                ).apply {
+                    topMargin = K2049ClassicPalette.dp(context, 11)
+                    bottomMargin = K2049ClassicPalette.dp(context, 10)
+                }
+            }
+        )
+
+        // 2) Przełącznik nagrywania logów sesji głosowych + licznik
+        val logToggleRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setOnClickListener {
+                JoiLearningLogger.setEnabled(context, !loggingEnabled)
+                rebuildModalContent(currentTheme)
+            }
+        }
+        val logTitleCol = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                rightMargin = K2049ClassicPalette.dp(context, 8)
+            }
+        }
+        logTitleCol.addView(
+            TextView(context).apply {
+                text = "Logi sesji głosowych dla AI ($logsCount wpisów)"
+                setTextColor(Color.parseColor(if (logsCount > 0) "#4ADE80" else K2049ClassicPalette.TEXT_PRIMARY))
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
+                typeface = Typeface.DEFAULT_BOLD
+            }
+        )
+        logTitleCol.addView(
+            TextView(context).apply {
+                text = "Zapisuje warianty Google STT, trasę audio, dopasowaną intencję NLU, odpowiedź Joi oraz Twoje uwagi."
+                setTextColor(Color.parseColor(K2049ClassicPalette.TEXT_SECONDARY))
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply {
+                    topMargin = K2049ClassicPalette.dp(context, 2)
+                }
+            }
+        )
+        logToggleRow.addView(logTitleCol)
+        logToggleRow.addView(buildTogglePillBadge(enabled = loggingEnabled, classicModal = classicModal))
+        box.addView(logToggleRow)
+
+        // Przycisk główny: Kopiuj logi dla AI
+        val copyAiBtn = TextView(context).apply {
+            text = "📋 KOPIUJ LOGI DLA AI ($logsCount)"
+            gravity = Gravity.CENTER
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            typeface = Typeface.create(if (classicModal) "sans-serif" else "sans-serif-condensed", Typeface.BOLD)
+            setTextColor(Color.parseColor(if (classicModal) "#081018" else "#E0F7FA"))
+            setPadding(
+                K2049ClassicPalette.dp(context, 12),
+                K2049ClassicPalette.dp(context, 9),
+                K2049ClassicPalette.dp(context, 12),
+                K2049ClassicPalette.dp(context, 9)
+            )
+            background = if (classicModal) {
+                K2049ClassicPalette.roundedShape(context, K2049ClassicPalette.ACCENT_CYAN, radiusDp = 11f)
+            } else {
+                K2049HudPalette.frame(
+                    context,
+                    fillTopHex = "#0E3347",
+                    fillBottomHex = "#081F2D",
+                    strokeHex = "#00DCEB",
+                    glowHex = K2049HudPalette.ACCENT_CYAN,
+                    bracketHex = "#7DD3FC",
+                    cutDp = 7f,
+                    insetDp = 2f,
+                    glowStrength = 0.55f
+                )
+            }
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply {
+                topMargin = K2049ClassicPalette.dp(context, 10)
+            }
+            setOnClickListener {
+                val ok = JoiLearningLogger.copyLogsForAiToClipboard(context)
+                val msg = if (ok) {
+                    "✓ Skopiowano raport logów dla AI ($logsCount sesji) — możesz wkleić na czat!"
+                } else {
+                    "Nie udało się skopiować logów do schowka."
+                }
+                Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+            }
+        }
+        box.addView(copyAiBtn)
+
+        // Wiersz udostępniania pliku (.txt / .json) oraz czyszczenia logów
+        val shareClearRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply {
+                topMargin = K2049ClassicPalette.dp(context, 7)
+            }
         }
 
-        box.addView(footerRow)
+        val shareTxtBtn = TextView(context).apply {
+            text = "📤 PLIK .TXT"
+            gravity = Gravity.CENTER
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.8f)
+            typeface = Typeface.create("sans-serif-condensed", Typeface.BOLD)
+            setTextColor(Color.parseColor("#FFB74D"))
+            setPadding(
+                K2049ClassicPalette.dp(context, 8),
+                K2049ClassicPalette.dp(context, 8),
+                K2049ClassicPalette.dp(context, 8),
+                K2049ClassicPalette.dp(context, 8)
+            )
+            background = K2049ClassicPalette.roundedShape(
+                context,
+                fillHex = "#241709",
+                strokeHex = K2049ClassicPalette.ACCENT_AMBER,
+                strokeWidthDp = 1f,
+                radiusDp = 10f
+            )
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                rightMargin = K2049ClassicPalette.dp(context, 6)
+            }
+            setOnClickListener {
+                JoiLearningLogger.shareLogsFile(context, asJson = false)
+            }
+        }
+
+        val shareJsonBtn = TextView(context).apply {
+            text = "📤 PLIK .JSON"
+            gravity = Gravity.CENTER
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.8f)
+            typeface = Typeface.create("sans-serif-condensed", Typeface.BOLD)
+            setTextColor(Color.parseColor("#7DD3FC"))
+            setPadding(
+                K2049ClassicPalette.dp(context, 8),
+                K2049ClassicPalette.dp(context, 8),
+                K2049ClassicPalette.dp(context, 8),
+                K2049ClassicPalette.dp(context, 8)
+            )
+            background = K2049ClassicPalette.roundedShape(
+                context,
+                fillHex = "#0B1B2B",
+                strokeHex = "#1E5273",
+                strokeWidthDp = 1f,
+                radiusDp = 10f
+            )
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                if (logsCount > 0) rightMargin = K2049ClassicPalette.dp(context, 6)
+            }
+            setOnClickListener {
+                JoiLearningLogger.shareLogsFile(context, asJson = true)
+            }
+        }
+
+        shareClearRow.addView(shareTxtBtn)
+        shareClearRow.addView(shareJsonBtn)
+
+        if (logsCount > 0) {
+            val clearLogsBtn = TextView(context).apply {
+                text = if (confirmClearLogsArmed) "POTWIERDŹ" else "WYCZYŚĆ LOGI"
+                gravity = Gravity.CENTER
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
+                typeface = Typeface.create("sans-serif-condensed", Typeface.BOLD)
+                setTextColor(Color.parseColor(if (confirmClearLogsArmed) "#FCA5A5" else K2049ClassicPalette.TEXT_SECONDARY))
+                setPadding(
+                    K2049ClassicPalette.dp(context, 10),
+                    K2049ClassicPalette.dp(context, 8),
+                    K2049ClassicPalette.dp(context, 10),
+                    K2049ClassicPalette.dp(context, 8)
+                )
+                background = K2049ClassicPalette.roundedShape(
+                    context,
+                    fillHex = if (confirmClearLogsArmed) "#3B1016" else "#0C1420",
+                    strokeHex = if (confirmClearLogsArmed) "#EF4444" else K2049ClassicPalette.BORDER_SUBTLE,
+                    strokeWidthDp = 1f,
+                    radiusDp = 10f
+                )
+                setOnClickListener {
+                    if (!confirmClearLogsArmed) {
+                        confirmClearLogsArmed = true
+                        rebuildModalContent(currentTheme)
+                    } else {
+                        confirmClearLogsArmed = false
+                        JoiLearningLogger.clearLogs(context)
+                        Toast.makeText(context, "Wyczyszczono logi sesji Joi.", Toast.LENGTH_SHORT).show()
+                        rebuildModalContent(currentTheme)
+                    }
+                }
+            }
+            shareClearRow.addView(clearLogsBtn)
+        }
+
+        box.addView(shareClearRow)
         return box
     }
 
