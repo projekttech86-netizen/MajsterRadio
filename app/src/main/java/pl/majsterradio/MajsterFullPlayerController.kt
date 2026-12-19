@@ -1,14 +1,13 @@
 package pl.majsterradio
 
 import android.app.AlertDialog
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.DialogInterface
 import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.Typeface
-import android.graphics.drawable.ClipDrawable
-import android.graphics.drawable.GradientDrawable
-import android.graphics.drawable.LayerDrawable
 import android.text.TextUtils
 import android.util.TypedValue
 import android.view.Gravity
@@ -31,6 +30,8 @@ import kotlin.math.abs
 /**
  * Kontroler pełnoekranowego odtwarzacza MajsterRadio (K-2049):
  * - buduje widok Overlay dla motywu CRT HUD oraz Klasycznego,
+ * - prezentuje na żywo dane RDS (Tytuł utworu, Artystę, nazwę stacji, okładkę singla/albumu
+ *   oraz historię ostatnio granych utworów),
  * - obsługuje oś czasu (SeekBar), wyłącznik snu (Sleep Timer), wybór jakości / prędkości,
  * - wyświetla kartę ramówki EPG dla radia lub pełny opis i szybkie akcje Offline dla podcastu.
  */
@@ -65,6 +66,7 @@ class MajsterFullPlayerController(
     private lateinit var fullArtIv: ImageView
     private lateinit var fullTitleTv: TextView
     private lateinit var fullSubtitleTv: TextView
+    private lateinit var fullRdsHistoryTv: TextView
     private lateinit var fullPodcastQuickBar: LinearLayout
     private lateinit var fullOpenSeriesBtn: TextView
     private lateinit var fullOfflineToggleBtn: TextView
@@ -252,6 +254,10 @@ class MajsterFullPlayerController(
             ).apply {
                 bottomMargin = dp(4)
             }
+            setOnLongClickListener {
+                copyCurrentTrackToClipboardIfAvailable()
+                true
+            }
         }
         fullSubtitleTv = TextView(context).apply {
             text = "Polska • Na żywo"
@@ -267,16 +273,34 @@ class MajsterFullPlayerController(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
             ).apply {
-                bottomMargin = dp(10)
+                bottomMargin = dp(6)
             }
             setOnClickListener {
                 if (RadioCommander.isPodcastMode) {
                     onOpenCurrentPodcastSeries()
+                } else {
+                    copyCurrentTrackToClipboardIfAvailable()
                 }
             }
         }
+
+        fullRdsHistoryTv = TextView(context).apply {
+            visibility = View.GONE
+            setTextColor(Color.parseColor(K2049ClassicPalette.TEXT_SECONDARY))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            maxLines = 2
+            ellipsize = TextUtils.TruncateAt.END
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply {
+                bottomMargin = dp(10)
+            }
+        }
+
         col.addView(fullTitleTv)
         col.addView(fullSubtitleTv)
+        col.addView(fullRdsHistoryTv)
 
         fullPodcastQuickBar = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -370,7 +394,7 @@ class MajsterFullPlayerController(
             max = 1000
             progress = 1000
             if (!classic) {
-                applyHudSeekBarStyling(this)
+                MajsterHudSeekBarStyler.applyHudSeekBarStyling(context, this)
             }
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
@@ -382,7 +406,7 @@ class MajsterFullPlayerController(
                         val dur = RadioCommander.getDurationMs()
                         if (dur > 0L) {
                             val pos = (dur * progress) / 1000L
-                            fullElapsedTv.text = formatClockMsLocal(pos)
+                            fullElapsedTv.text = MajsterUiUtils.formatClockMs(pos)
                         }
                     }
                 }
@@ -675,7 +699,7 @@ class MajsterFullPlayerController(
             val ep = RadioCommander.currentEpisode
             val podName = pod?.name ?: RadioCommander.currentStationTitle
             val epTitle = ep?.title ?: RadioCommander.statusDetail
-            val isOfflineNow = RadioCommander.isCurrentEpisodeOffline(context)
+            val isOfflineNow = MajsterUiUtils.isCurrentEpisodeOffline(context)
             val autoNextOn = K2049ThemePrefs.isAutoPlayNextEpisodeEnabled(context)
 
             fullHeaderTypeTv.text = if (isOfflineNow) {
@@ -686,6 +710,7 @@ class MajsterFullPlayerController(
             fullHeaderStationTv.text = "$podName ›"
             fullTitleTv.text = epTitle
             fullSubtitleTv.text = "$podName ›"
+            fullRdsHistoryTv.visibility = View.GONE
 
             fullSeekBar.isEnabled = true
             fullModeBadgeTv.text = buildString {
@@ -713,15 +738,41 @@ class MajsterFullPlayerController(
         } else {
             val stTitle = RadioCommander.currentStationTitle
             val stSub = RadioCommander.currentStationSubtitle
+            val rawRds = RadioCommander.liveRdsTrack.trim()
+            val parsedSong = splitRdsArtistAndTitle(rawRds, stTitle)
 
-            fullHeaderTypeTv.text = "STACJA RADIOWA NA ŻYWO"
             fullHeaderStationTv.text = stTitle
-            fullTitleTv.text = stTitle
-            fullSubtitleTv.text = stSub
+
+            if (parsedSong != null) {
+                val (artist, songTitle) = parsedSong
+                fullHeaderTypeTv.text = "STACJA NA ŻYWO • TERAZ GRA"
+                fullTitleTv.text = songTitle
+                fullSubtitleTv.text = "$artist  •  $stTitle"
+                fullModeBadgeTv.text = "♪ NA ANTENIE"
+            } else if (rawRds.length > 2 && !rawRds.equals(stTitle, ignoreCase = true)) {
+                fullHeaderTypeTv.text = "STACJA RADIOWA NA ŻYWO"
+                fullTitleTv.text = rawRds
+                fullSubtitleTv.text = "$stTitle • $stSub"
+                fullModeBadgeTv.text = "● NA ŻYWO"
+            } else {
+                fullHeaderTypeTv.text = "STACJA RADIOWA NA ŻYWO"
+                fullTitleTv.text = stTitle
+                fullSubtitleTv.text = stSub
+                fullModeBadgeTv.text = "● NA ŻYWO"
+            }
+
+            val prevTracks = RadioCommander.liveTrackHistory
+                .filter { it.isNotBlank() && !it.equals(rawRds, ignoreCase = true) }
+                .take(2)
+            if (prevTracks.isNotEmpty()) {
+                fullRdsHistoryTv.text = "Przed chwilą: ${prevTracks.joinToString("  •  ")}"
+                fullRdsHistoryTv.visibility = View.VISIBLE
+            } else {
+                fullRdsHistoryTv.visibility = View.GONE
+            }
 
             fullSeekBar.isEnabled = false
             fullSeekBar.progress = if (classic) 1000 else 0
-            fullModeBadgeTv.text = "● NA ŻYWO"
 
             val qCount = RadioCommander.getAvailableQualitiesForCurrentRadio().size
             val qLabel = RadioCommander.getActiveStreamQualityLabel()
@@ -751,8 +802,8 @@ class MajsterFullPlayerController(
         if (RadioCommander.isPodcastMode) {
             val pos = RadioCommander.getPositionMs()
             val dur = RadioCommander.getDurationMs()
-            fullElapsedTv.text = formatClockMsLocal(pos)
-            fullDurationTv.text = if (dur > 0L) formatClockMsLocal(dur) else "--:--"
+            fullElapsedTv.text = MajsterUiUtils.formatClockMs(pos)
+            fullDurationTv.text = if (dur > 0L) MajsterUiUtils.formatClockMs(dur) else "--:--"
 
             val pct = if (dur > 0L) ((pos * 1000L) / dur).toInt().coerceIn(0, 1000) else 0
             if (!userDraggingSeekBar) {
@@ -762,6 +813,39 @@ class MajsterFullPlayerController(
             val posSec = (RadioCommander.getPositionMs() / 1000L).coerceAtLeast(0L)
             fullElapsedTv.text = String.format(Locale.US, "%d:%02d", posSec / 60L, posSec % 60L)
             fullDurationTv.text = if (isClassicThemeProvider()) "LIVE" else ""
+        }
+    }
+
+    /**
+     * Rozdziela ciąg RDS („Artysta - Tytuł” / „Artysta — Tytuł”) na parę (Artysta, Tytuł utworu).
+     */
+    private fun splitRdsArtistAndTitle(rawRds: String, stationName: String): Pair<String, String>? {
+        val clean = rawRds.trim()
+        if (clean.length < 4 || clean.equals(stationName, ignoreCase = true)) return null
+        val separators = listOf(" — ", " – ", " - ", " / ", " | ")
+        for (sep in separators) {
+            val idx = clean.indexOf(sep)
+            if (idx in 2..(clean.length - sep.length - 2)) {
+                val left = clean.substring(0, idx).trim()
+                val right = clean.substring(idx + sep.length).trim()
+                if (left.isNotBlank() && right.isNotBlank() &&
+                    !left.equals(stationName, ignoreCase = true)
+                ) {
+                    return left to right
+                }
+            }
+        }
+        return null
+    }
+
+    private fun copyCurrentTrackToClipboardIfAvailable() {
+        if (RadioCommander.isPodcastMode) return
+        val rds = RadioCommander.liveRdsTrack.trim()
+        if (rds.length < 3) return
+        runCatching {
+            val cb = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return
+            cb.setPrimaryClip(ClipData.newPlainText("Utwór z radia", rds))
+            Toast.makeText(context, "♪ Skopiowano tytuł: $rds", Toast.LENGTH_SHORT).show()
         }
     }
 
@@ -847,42 +931,5 @@ class MajsterFullPlayerController(
         val remMs = sleepTimerEndRealtimeMs - System.currentTimeMillis()
         val mins = if (remMs > 30_000L) (remMs / 60_000L).coerceAtLeast(1L) else 0L
         fullSleepBtn.setRemainingMinutes(mins)
-    }
-
-    private fun applyHudSeekBarStyling(seekBar: SeekBar) {
-        val density = context.resources.displayMetrics.density
-        val trackHeight = (3.5f * density).toInt().coerceAtLeast(2)
-
-        val bgTrack = GradientDrawable().apply {
-            shape = GradientDrawable.RECTANGLE
-            cornerRadius = 4f * density
-            setColor(Color.parseColor("#172C40"))
-            setSize(-1, trackHeight)
-        }
-        val fgShape = GradientDrawable(
-            GradientDrawable.Orientation.LEFT_RIGHT,
-            intArrayOf(Color.parseColor("#00DCEB"), Color.parseColor("#7DD3FC"))
-        ).apply {
-            shape = GradientDrawable.RECTANGLE
-            cornerRadius = 4f * density
-            setSize(-1, trackHeight)
-        }
-        val progressClip = ClipDrawable(fgShape, Gravity.START, ClipDrawable.HORIZONTAL)
-        val layers = LayerDrawable(arrayOf(bgTrack, progressClip)).apply {
-            setId(0, android.R.id.background)
-            setId(1, android.R.id.progress)
-        }
-        seekBar.progressDrawable = layers
-        seekBar.splitTrack = false
-        seekBar.thumb = HudGlowingSeekThumbDrawable(density)
-    }
-
-    private fun formatClockMsLocal(ms: Long): String {
-        val totalSec = (ms / 1000L).coerceAtLeast(0L)
-        val h = totalSec / 3600L
-        val m = (totalSec % 3600L) / 60L
-        val s = totalSec % 60L
-        return if (h > 0L) String.format(Locale.US, "%d:%02d:%02d", h, m, s)
-        else String.format(Locale.US, "%d:%02d", m, s)
     }
 }
