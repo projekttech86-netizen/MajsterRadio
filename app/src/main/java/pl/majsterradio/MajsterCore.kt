@@ -162,6 +162,7 @@ object RadioCommander {
     var onStateChanged: (() -> Unit)? = null
     var onProgressTick: ((Long, Long) -> Unit)? = null
     var onAutoCatalogChanged: (() -> Unit)? = null
+    var onLiveMetadataChanged: (() -> Unit)? = null
 
     private val progressSaveRunnable = object : Runnable {
         override fun run() {
@@ -236,6 +237,7 @@ object RadioCommander {
                 statusDetail = "$currentStationSubtitle • NA ŻYWO"
             }
         }
+        onLiveMetadataChanged?.invoke()
         onAutoCatalogChanged?.invoke()
         notifyUiState(appContext)
     }
@@ -594,6 +596,7 @@ object RadioCommander {
     fun notifyUiState(ctx: Context? = appContext) {
         mainHandler.post {
             onStateChanged?.invoke()
+            onLiveMetadataChanged?.invoke()
             val c = ctx ?: appContext
             if (c != null) {
                 runCatching {
@@ -999,7 +1002,8 @@ object RadioCommander {
     fun seekToMs(posMs: Long) {
         mainHandler.post {
             val p = player ?: return@post
-            val safePos = posMs.coerceAtLeast(0L)
+            val dur = p.duration.takeIf { it > 0L } ?: Long.MAX_VALUE
+            val safePos = posMs.coerceIn(0L, dur)
             p.seekTo(safePos)
             saveSnapshotNow()
             onProgressTick?.invoke(safePos, p.duration.coerceAtLeast(0L))
@@ -1134,6 +1138,7 @@ object RadioCommander {
             pausedForActiveJoi = false
             exo.play()
         }
+        onLiveMetadataChanged?.invoke()
     }
 
     fun pause(ctx: Context? = appContext) {
@@ -1377,14 +1382,72 @@ object RadioCommander {
         playRadioPreset(preset, speakConfirm)
     }
 
-    fun playOnlineRadioByName(query: String, speakConfirm: Boolean = false) {
-        val norm = normalizePl(query)
-        val matchedPreset = Catalog.radios.firstOrNull { r ->
-            normalizePl(r.name).contains(norm) || r.keywords.any { norm.contains(it) }
-        }
-        if (matchedPreset != null) {
-            playRadioPreset(matchedPreset, speakConfirm = speakConfirm)
+    /**
+     * Bezpośrednie uruchomienie znanej stacji online (np. znalezionej przez skaner utworów RDS lub wyszukiwarkę gatunków Joi 3.0).
+     */
+    fun playOnlineRadioDirect(
+        name: String,
+        subtitle: String,
+        streamUrl: String,
+        artworkUrl: String = "",
+        variants: List<StreamVariant> = emptyList(),
+        speakConfirm: Boolean = false
+    ) {
+        if (!streamUrl.startsWith("http")) {
+            playOnlineRadioByName(name, speakConfirm)
             return
+        }
+        val presetMatch = Catalog.radios.firstOrNull { normalizePl(it.name) == normalizePl(name) }
+        if (presetMatch != null) {
+            playRadioPreset(presetMatch, speakConfirm)
+            return
+        }
+        saveSnapshotNow()
+        resetRadioRdsState()
+        waitingForNetworkRecovery = false
+        currentPodcastPreset = null
+        currentEpisodeItem = null
+        lastActiveRadioPreset = null
+        lastCustomRadioQuery = name
+        activeId = ""
+
+        val vars = variants.takeIf { it.isNotEmpty() } ?: listOf(StreamVariant("128k MP3", streamUrl, 128, "MP3"))
+        currentOnlineRadioHit = OnlineRadioHit(name, streamUrl, subtitle, artworkUrl, vars)
+        currentStreamVariants = vars
+        currentStreamIndex = 0
+        frequencyTag = "ONLINE • ${vars.first().label}"
+        channelTitle = name
+        statusDetail = subtitle.ifBlank { "Radio Online • NA ŻYWO" }
+
+        val ctx = appContext
+        val art = (if (ctx != null) OnlineArtworkCache.getCachedBytes(ctx, artworkUrl) else null)
+            ?: CarArtGenerator.getOnlineStationFallbackBytes(name)
+        if (ctx != null && artworkUrl.startsWith("http")) {
+            OnlineArtworkCache.prefetchUrlsInBackground(ctx, listOf(artworkUrl))
+        }
+        currentArtBytes = art
+        currentArtUrl = artworkUrl
+
+        ctx?.let { c ->
+            FavoritesAndRecentsStore.recordRecentRadio(c, name, subtitle.ifBlank { "Radio Online" }, streamUrl, artworkUrl, false)
+            onAutoCatalogChanged?.invoke()
+        }
+        if (speakConfirm) speak("Włączam $name")
+        notifyUiState()
+        playUrlInternal(vars.first().url, vars.first().url, name, subtitle.ifBlank { "Radio Online" }, art, 0L, artworkUrl, "", name, false)
+        enrichStreamVariantsInBackground(name)
+    }
+
+    fun playOnlineRadioByName(query: String, speakConfirm: Boolean = false, countryCode: String = "PL") {
+        val norm = normalizePl(query)
+        if (countryCode.equals("PL", ignoreCase = true)) {
+            val matchedPreset = Catalog.radios.firstOrNull { r ->
+                normalizePl(r.name).contains(norm) || r.keywords.any { norm.contains(it) }
+            }
+            if (matchedPreset != null) {
+                playRadioPreset(matchedPreset, speakConfirm = speakConfirm)
+                return
+            }
         }
         saveSnapshotNow()
         resetRadioRdsState()
@@ -1398,28 +1461,19 @@ object RadioCommander {
         val displayTitle = query.trim().ifBlank { "Radio" }
         updateStatus(displayTitle, "Wyszukiwanie stacji $displayTitle...")
         scope.launch {
-            val hits = withContext(Dispatchers.IO) { searchRadioBrowserStations(query, limit = 8) }
+            val hits = withContext(Dispatchers.IO) {
+                searchRadioBrowserStations(query, limit = 8, countryCode = countryCode)
+            }
             if (hits.isNotEmpty()) {
                 val best = hits.first()
-                currentOnlineRadioHit = best
-                currentStreamVariants = best.variants
-                currentStreamIndex = 0
-                statusDetail = "${best.subtitle} • ${best.variants.first().label}"
-                val ctx = appContext
-                val art = (if (ctx != null) OnlineArtworkCache.getCachedBytes(ctx, best.artworkUrl) else null)
-                    ?: CarArtGenerator.getOnlineStationFallbackBytes(best.name)
-                if (ctx != null && best.artworkUrl.startsWith("http")) {
-                    OnlineArtworkCache.prefetchUrlsInBackground(ctx, listOf(best.artworkUrl))
-                }
-                currentArtBytes = art
-                currentArtUrl = best.artworkUrl
-                ctx?.let { c ->
-                    FavoritesAndRecentsStore.recordRecentRadio(c, best.name, best.subtitle, best.streamUrl, best.artworkUrl, false)
-                    onAutoCatalogChanged?.invoke()
-                }
-                if (speakConfirm) speak("Włączam ${best.name}")
-                notifyUiState()
-                playUrlInternal(best.streamUrl, best.streamUrl, best.name, best.subtitle, art, 0L, best.artworkUrl, "", best.name, false)
+                playOnlineRadioDirect(
+                    name = best.name,
+                    subtitle = best.subtitle,
+                    streamUrl = best.streamUrl,
+                    artworkUrl = best.artworkUrl,
+                    variants = best.variants,
+                    speakConfirm = speakConfirm
+                )
             } else {
                 updateStatus("BRAK SYGNAŁU", "Nie znaleziono stacji: $query")
             }
@@ -1446,16 +1500,7 @@ object RadioCommander {
                 playRadioPreset(catMatch, speakConfirm)
                 return
             } else if (nextFav.streamUrl.startsWith("http")) {
-                resetRadioRdsState()
-                currentPodcastPreset = null
-                currentEpisodeItem = null
-                val vars = listOf(StreamVariant("128k MP3", nextFav.streamUrl, 128, "MP3"))
-                currentOnlineRadioHit = OnlineRadioHit(nextFav.name, nextFav.streamUrl, nextFav.subtitle, nextFav.artworkUrl, vars)
-                currentStreamVariants = vars
-                currentStreamIndex = 0
-                val art = CarArtGenerator.getOnlineStationFallbackBytes(nextFav.name)
-                playUrlInternal(nextFav.streamUrl, nextFav.streamUrl, nextFav.name, nextFav.subtitle, art, 0L, nextFav.artworkUrl, "", nextFav.name, false)
-                enrichStreamVariantsInBackground(nextFav.name)
+                playOnlineRadioDirect(nextFav.name, nextFav.subtitle, nextFav.streamUrl, nextFav.artworkUrl, speakConfirm = speakConfirm)
                 return
             }
         }
@@ -1475,16 +1520,7 @@ object RadioCommander {
                 playRadioPreset(catMatch, speakConfirm)
                 return
             } else if (prevFav.streamUrl.startsWith("http")) {
-                resetRadioRdsState()
-                currentPodcastPreset = null
-                currentEpisodeItem = null
-                val vars = listOf(StreamVariant("128k MP3", prevFav.streamUrl, 128, "MP3"))
-                currentOnlineRadioHit = OnlineRadioHit(prevFav.name, prevFav.streamUrl, prevFav.subtitle, prevFav.artworkUrl, vars)
-                currentStreamVariants = vars
-                currentStreamIndex = 0
-                val art = CarArtGenerator.getOnlineStationFallbackBytes(prevFav.name)
-                playUrlInternal(prevFav.streamUrl, prevFav.streamUrl, prevFav.name, prevFav.subtitle, art, 0L, prevFav.artworkUrl, "", prevFav.name, false)
-                enrichStreamVariantsInBackground(prevFav.name)
+                playOnlineRadioDirect(prevFav.name, prevFav.subtitle, prevFav.streamUrl, prevFav.artworkUrl, speakConfirm = speakConfirm)
                 return
             }
         }
