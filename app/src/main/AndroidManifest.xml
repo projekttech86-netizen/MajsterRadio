@@ -24,7 +24,7 @@
         android:allowBackup="true"
         android:icon="@mipmap/ic_launcher_k2049"
         android:roundIcon="@mipmap/ic_launcher_k2049"
-        android:label="MajsterRadio"
+        android:label="2049"
         android:supportsRtl="true"
         android:usesCleartextTraffic="true"
         android:theme="@style/Theme.Material3.Dark.NoActionBar">
