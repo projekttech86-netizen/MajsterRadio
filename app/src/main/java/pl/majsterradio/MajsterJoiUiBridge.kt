@@ -18,8 +18,8 @@ import android.widget.TextView
 import android.widget.Toast
 
 /**
- * Czysty, typowany mostek UI dla VoiceID, Trybu Nauki Joi oraz eksportu logów diagnostycznych.
- * Zastępuje dawną refleksję Class.forName z MajsterApp.kt bezpośrednimi wywołaniami.
+ * Czysty, typowany mostek UI dla VoiceID, Trybu Nauki Joi, testów filmowego głosu Joi K-2049
+ * oraz eksportu logów diagnostycznych pod trening hybrydy AI (Joi 4.0).
  */
 object MajsterJoiUiBridge {
 
@@ -70,12 +70,12 @@ object MajsterJoiUiBridge {
 
     /**
      * Potwierdza prawidłową reakcję Joi („✓ Dobrze”), doucza wzorzec głosu właściciela
-     * i dopisuje adnotację w logach diagnostycznych.
+     * i dopisuje adnotację treningową pod Joi 4.0 w logach diagnostycznych.
      */
     fun confirmPositiveLearningTurn(activity: Activity, onUiRefresh: () -> Unit) {
         val appCtx = activity.applicationContext
         JoiLearningStore.confirmLastTurnGood(appCtx)
-        JoiLearningLogger.attachUserNoteToLast(appCtx, "✓ Potwierdzono dobrą reakcję Joi")
+        JoiLearningLogger.attachUserNoteToLast(appCtx, "✓ Potwierdzono dobrą reakcję Joi [GOLD_SAMPLE]")
         onUiRefresh()
         Toast.makeText(activity, "✓ Zapamiętano — dobra reakcja Joi!", Toast.LENGTH_SHORT).show()
     }
@@ -135,7 +135,7 @@ object MajsterJoiUiBridge {
         }
         val heardInput = EditText(activity).apply {
             setText(initialHeard)
-            hint = "Np. wrzuć trójkę / odpal kryminatorium"
+            hint = "Np. wrzuć trójkę / odpal kryminatorium z maja"
             inputType = InputType.TYPE_CLASS_TEXT
             setSingleLine(true)
             if (initialHeard.isNotEmpty()) setSelection(initialHeard.length)
@@ -153,7 +153,7 @@ object MajsterJoiUiBridge {
             }
         }
         val targetInput = EditText(activity).apply {
-            hint = "Np. Włącz Radio 357 / Podcast Kryminatorium / Głośność na 40%"
+            hint = "Np. Podcast Przemek Górczyk od 1 maja do 20 maja / Przewiń do połowy"
             inputType = InputType.TYPE_CLASS_TEXT
             setSingleLine(true)
         }
@@ -194,6 +194,60 @@ object MajsterJoiUiBridge {
     }
 
     /**
+     * Panel odsłuchu i diagnostyki głosu Joi K-2049 (Emanator DSP + dzwonek z Blade Runnera 2049).
+     */
+    fun showVoiceDiagnosticsDialog(activity: Activity) {
+        val appCtx = activity.applicationContext
+        JoiVoiceEngine.init(appCtx)
+
+        val localReady = JoiVoiceEngine.isReady
+        val cloudReady = JoiVoiceEngine.isCloudVoiceConfigured(appCtx)
+        val muted = RadioCommander.ttsMuted
+
+        val modeDesc = when {
+            muted -> "Wyciszony (TTS Mute włączone)"
+            cloudReady -> "Klon Głosu AI 1:1 (Chmura + Cache MP3) + Fallback Emanator DSP"
+            localReady -> "Żeński Neural PL + Procesor Emanator DSP (Offline)"
+            else -> "Inicjalizacja silnika mowy..."
+        }
+
+        val items = arrayOf<CharSequence>(
+            "▶ Odsłuchaj filmowe powitanie Joi (PL)",
+            "▶ Odsłuchaj dłuższą wypowiedź (test barwy i płynności)",
+            "🔔 Zagraj 4-nutowy dzwonek Emanatora (Blade Runner 2049)",
+            "⏹ Zatrzymaj aktualną mowę Joi"
+        )
+
+        AlertDialog.Builder(activity)
+            .setTitle("Głos Joi K-2049 • $modeDesc")
+            .setItems(items) { _, which ->
+                when (which) {
+                    0 -> {
+                        RadioCommander.ttsMuted = false
+                        JoiVoiceEngine.playEmanatorChime()
+                        activity.window?.decorView?.postDelayed({
+                            JoiAssistant.speak(
+                                appCtx,
+                                "Dobry wieczór. Cieszę się, że jesteś. Czego dzisiaj posłuchamy?"
+                            )
+                        }, 520L)
+                    }
+                    1 -> {
+                        RadioCommander.ttsMuted = false
+                        JoiAssistant.speak(
+                            appCtx,
+                            "Wszystkie systemy K dwadzieścia czterdzieści dziewięć działają płynnie. Mogę wyszukać dla Ciebie odcinki z dowolnego okresu albo przewinąć podcast dokładnie tam, gdzie chcesz."
+                        )
+                    }
+                    2 -> JoiVoiceEngine.playEmanatorChime()
+                    3 -> JoiVoiceEngine.stopSpeaking()
+                }
+            }
+            .setNegativeButton("Zamknij", null)
+            .show()
+    }
+
+    /**
      * Szybkie kopiowanie raportu diagnostycznego Markdown dla AI prosto do schowka.
      */
     fun copyLogsForAiWithToast(context: Context) {
@@ -212,7 +266,7 @@ object MajsterJoiUiBridge {
     }
 
     /**
-     * Pełne menu narzędzi diagnostycznych logów Joi (wywoływane z szuflady Joi).
+     * Pełne menu narzędzi diagnostycznych logów i głosu Joi (wywoływane z szuflady Joi).
      */
     fun showLogsToolsDialog(activity: Activity, onLogsChanged: () -> Unit) {
         val appCtx = activity.applicationContext
@@ -220,9 +274,10 @@ object MajsterJoiUiBridge {
         val loggingOn = JoiLearningLogger.isEnabled(appCtx)
 
         val options = arrayOf<CharSequence>(
+            "🎙 Test filmowego głosu Joi i dzwonka Emanatora",
             "📋 Kopiuj raport dla AI do schowka ($count wpisów)",
             "📤 Udostępnij plik .txt (raport Markdown)",
-            "📤 Udostępnij plik .json (pełne dane)",
+            "📤 Udostępnij plik .json (dataset treningowy Joi 4.0)",
             "📝 Dopisz uwagę do ostatniej wypowiedzi",
             "👁 Podgląd ostatnich wpisów na ekranie",
             if (loggingOn) "⏸ Wstrzymaj zapisywanie logów" else "▶ Włącz zapisywanie logów",
@@ -230,16 +285,17 @@ object MajsterJoiUiBridge {
         )
 
         AlertDialog.Builder(activity)
-            .setTitle("Logi diagnostyczne Joi 3.0")
+            .setTitle("Narzędzia i Logi Joi 3.0 / 4.0")
             .setItems(options) { dialog, which ->
                 dialog.dismiss()
                 when (which) {
-                    0 -> copyLogsForAiWithToast(activity)
-                    1 -> JoiLearningLogger.shareLogsFile(activity, asJson = false)
-                    2 -> JoiLearningLogger.shareLogsFile(activity, asJson = true)
-                    3 -> showAttachNoteToLastLogDialog(activity, onLogsChanged)
-                    4 -> showLogsPreviewDialog(activity)
-                    5 -> {
+                    0 -> showVoiceDiagnosticsDialog(activity)
+                    1 -> copyLogsForAiWithToast(activity)
+                    2 -> JoiLearningLogger.shareLogsFile(activity, asJson = false)
+                    3 -> JoiLearningLogger.shareLogsFile(activity, asJson = true)
+                    4 -> showAttachNoteToLastLogDialog(activity, onLogsChanged)
+                    5 -> showLogsPreviewDialog(activity)
+                    6 -> {
                         JoiLearningLogger.setEnabled(appCtx, !loggingOn)
                         Toast.makeText(
                             activity,
@@ -248,7 +304,7 @@ object MajsterJoiUiBridge {
                         ).show()
                         onLogsChanged()
                     }
-                    6 -> {
+                    7 -> {
                         JoiLearningLogger.clearLogs(appCtx)
                         Toast.makeText(activity, "🗑 Wyczyszczono logi diagnostyczne Joi.", Toast.LENGTH_SHORT).show()
                         onLogsChanged()
