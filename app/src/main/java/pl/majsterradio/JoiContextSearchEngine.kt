@@ -8,7 +8,7 @@ import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import org.json.JSONArray
 import org.json.JSONObject
-import java.text.SimpleDateFormat
+import java.util.Calendar
 import java.util.Locale
 
 /**
@@ -24,7 +24,12 @@ sealed class JoiSearchCandidate {
         val score: Int = 0
     ) : JoiSearchCandidate() {
         override val spokenLabel: String
-            get() = "${podcast.name}: ${episode.title.take(64)}"
+            get() {
+                val dateBadge = JoiContextSearchEngine.formatShortPolishDayMonth(episode.pubDate)
+                val prefix = if (dateBadge.isNotBlank()) "${podcast.name} ($dateBadge)" else podcast.name
+                return "$prefix: ${episode.title.take(66)}"
+            }
+
         override val shortLogLabel: String
             get() = "${podcast.name} - ${episode.title.take(42)}"
     }
@@ -83,13 +88,24 @@ object JoiContextSearchEngine {
 
     @Volatile private var activeDialog: ActiveDialogSession? = null
 
+    private val polishMonthsGenitive = arrayOf(
+        "stycznia", "lutego", "marca", "kwietnia", "maja", "czerwca",
+        "lipca", "sierpnia", "września", "października", "listopada", "grudnia"
+    )
+
+    private val polishMonthFoldedStems = listOf(
+        "stycz", "lut", "marz", "marc", "kwiet", "kwiec", "maj", "czerw",
+        "lip", "sierp", "wrzes", "pazdzier", "listop", "grudz"
+    )
+
     private val polishStopWords = setOf(
         "odcinek", "odcinka", "odcinki", "odcinkow", "podcast", "podcasty", "podcastu",
         "rozmowa", "rozmowy", "wywiad", "audycja", "czesc", "historia", "historie",
         "temat", "temacie", "ktory", "ktora", "ktore", "jest", "bylo", "bedzie",
         "bardzo", "tylko", "przez", "oraz", "albo", "jakies", "jakis", "ciekawego",
         "cos", "o", "w", "z", "na", "do", "od", "po", "za", "dla", "bez", "pod", "nad",
-        "polski", "polskie", "polskich", "znajdz", "podaj", "pusc", "wlacz"
+        "polski", "polskie", "polskich", "znajdz", "podaj", "pusc", "wlacz",
+        "wylicz", "wymien", "pokaz", "jakie", "byly", "okresu", "okres"
     )
 
     fun hasActiveDialog(): Boolean {
@@ -237,7 +253,7 @@ object JoiContextSearchEngine {
         if (tokens.isNotEmpty()) {
             val best = d.currentBatch.map { cand ->
                 val textFolded = JoiPolishGrammarCatalog.foldPl(cand.spokenLabel)
-                val hits = tokens.count { st -> textFolded.contains(st) }
+                val hits = tokens.count { st -> matchesPolishStem(textFolded, st) }
                 cand to hits
             }.filter { it.second > 0 }.maxByOrNull { it.second }?.first
 
@@ -319,7 +335,7 @@ object JoiContextSearchEngine {
 
         val online = RadioCommander.hasActiveInternet(context)
         val episodes = if (online) {
-            RadioCommander.fetchPodcastEpisodesList(activePreset, maxCount = 120)
+            RadioCommander.fetchPodcastEpisodesList(activePreset, maxCount = 150)
         } else {
             MajsterOfflineStore.getEntriesForPodcast(context, activePreset.name).map { it.toEpisodeItem() }
         }
@@ -341,12 +357,10 @@ object JoiContextSearchEngine {
             return JoiEpisodeStepResult(true, activePreset, firstEp, "Włączam ${activePreset.name}: ${firstEp.title}.")
         }
 
-        // W RSS indeks 0 = najnowszy, curIdx + 1 = starszy (wcześniejszy), curIdx - 1 = nowszy (kolejny chronologicznie)
         val targetEp: EpisodeItem? = if (nextChronological) {
             if (curIdx > 0) {
                 episodes[curIdx - 1]
             } else {
-                // Jeśli słuchacz był już na najnowszym odcinku, proponujemy kolejny nieodsłuchany w głąb archiwum
                 episodes.drop(1).firstOrNull { ep ->
                     !PodcastHistoryStore.isEpisodeCompleted(context, ep.audioUrl, ep.title)
                 }
@@ -374,48 +388,132 @@ object JoiContextSearchEngine {
     }
 
     /**
-     * Rozpoznaje kanał podcastu z obsługą polskiej fleksji (np. „Astrofazę” -> „Astrofaza”, „Działu Zagranicznego”).
+     * Rozpoznaje kanał podcastu z obsługą polskiej fleksji, „e ruchomego” (np. „Przemka Górczyka” -> „Przemek Górczyk”)
+     * oraz automatycznym czyszczeniem dopisków dat i okresów („z okresu 1 maja do 20 maja”).
      */
     fun resolvePodcastChannel(
         context: Context,
         rawCandidate: String,
         foreignCode: String? = null
     ): PodcastPreset? {
-        val folded = JoiPolishGrammarCatalog.foldPl(rawCandidate)
-            .removePrefix("podcast ")
-            .removePrefix("kanal ")
-            .removePrefix("audycje ")
-            .removePrefix("audycja ")
-            .trim()
-        if (folded.length < 2) return null
+        val cleaned = stripDateAndActionNoiseFromChannel(rawCandidate)
+        if (cleaned.length < 2) return null
 
         val exactRadio = Catalog.radios.any {
-            JoiPolishGrammarCatalog.foldPl(it.name) == folded || it.keywords.any { k -> k == folded }
+            JoiPolishGrammarCatalog.foldPl(it.name) == cleaned || it.keywords.any { k -> k == cleaned }
         }
         if (exactRadio && !rawCandidate.lowercase(Locale.ROOT).contains("podcast")) return null
 
         val allKnown = OnlineCatalogRepository.getAllKnownPodcastsMerged(context)
         allKnown.firstOrNull { p ->
             val pn = JoiPolishGrammarCatalog.foldPl(p.name)
-            pn == folded || pn.contains(folded) || folded.contains(pn) ||
-                p.keywords.any { k -> folded.contains(k) && k.length >= 4 }
+            pn == cleaned || pn.contains(cleaned) || cleaned.contains(pn) ||
+                p.keywords.any { k -> cleaned.contains(k) && k.length >= 4 }
         }?.let { return it }
 
-        val stems = extractMeaningfulStems(folded)
+        val stems = extractMeaningfulStems(cleaned)
         if (stems.isNotEmpty()) {
             allKnown.firstOrNull { p ->
                 val pFolded = JoiPolishGrammarCatalog.foldPl(p.name)
-                stems.all { st -> pFolded.contains(st) }
+                stems.all { st -> matchesPolishStem(pFolded, st) }
             }?.let { return it }
         }
 
         if (!RadioCommander.hasActiveInternet(context)) return null
         val strictPl = (foreignCode == null)
-        return OnlineCatalogRepository.searchItunesPodcastsOnline(folded, limit = 6, strictPolishOnly = strictPl)
-            .firstOrNull { p ->
-                val pFolded = JoiPolishGrammarCatalog.foldPl(p.name)
-                stems.isEmpty() || stems.any { st -> pFolded.contains(st) }
-            }?.also { OnlineCatalogRepository.registerPodcast(it) }
+        val searchQuery = stems.joinToString(" ").ifBlank { cleaned }
+
+        val onlineHits = OnlineCatalogRepository.searchItunesPodcastsOnline(
+            searchQuery,
+            limit = 8,
+            strictPolishOnly = strictPl
+        ).ifEmpty {
+            if (searchQuery != cleaned) {
+                OnlineCatalogRepository.searchItunesPodcastsOnline(cleaned, limit = 8, strictPolishOnly = strictPl)
+            } else emptyList()
+        }
+
+        return onlineHits.firstOrNull { p ->
+            val pFolded = JoiPolishGrammarCatalog.foldPl(p.name)
+            stems.isEmpty() || stems.any { st -> matchesPolishStem(pFolded, st) }
+        }?.also { OnlineCatalogRepository.registerPodcast(it) }
+    }
+
+    /**
+     * Usuwa z kandydata nazwy podcastu czasowniki („wylicz”, „wymień”, „pokaż odcinki”) oraz ogony dat/okresów,
+     * aby zapytanie „podcast Przemek Górczyk z okresu 1 maja do 20 maja” czysto wydobyło „przemek gorczyk”.
+     */
+    private fun stripDateAndActionNoiseFromChannel(rawCandidate: String): String {
+        var s = JoiPolishGrammarCatalog.foldPl(rawCandidate)
+        val leadingPrefixes = listOf(
+            "wylicz odcinki ", "wymien odcinki ", "pokaz odcinki ", "podaj odcinki ",
+            "jakie byly odcinki ", "jakie sa odcinki ", "znajdz odcinki ", "znajdz odcinek ",
+            "wyszukaj odcinki ", "wyszukaj odcinek ", "odcinki podcastu ", "odcinek podcastu ",
+            "odcinki u ", "odcinek u ", "odcinki ", "odcinek ",
+            "podcast u ", "podcast od ", "podcast ", "kanal ", "audycje ", "audycja ", "u "
+        )
+        var changed = true
+        while (changed) {
+            changed = false
+            for (pref in leadingPrefixes) {
+                if (s.startsWith(pref)) {
+                    s = s.removePrefix(pref).trim()
+                    changed = true
+                }
+            }
+        }
+
+        val cutMarkers = listOf(
+            " z okresu ", " w okresie ", " na przelomie ", " w przedziale ",
+            " miedzy ", " pomiedzy ", " z dnia ", " od dnia ",
+            " z poczatku ", " z polowy ", " z konca ",
+            " sprzed ", " z zeszlego ", " z ostatniego ", " z poprzedniego ", " z tego ",
+            " z wczoraj", " z dzisiaj", " przedwczoraj",
+            " odcinek ", " odcinki ", " odc ", " numer "
+        )
+        for (marker in cutMarkers) {
+            val idx = s.indexOf(marker)
+            if (idx >= 2) {
+                s = s.substring(0, idx).trim()
+            }
+        }
+
+        // Obcięcie konstrukcji „od 1 maja...”, „z 14 maja...”, „w maju...”, „z maja...”, „1.05...”
+        s = s.replace(
+            Regex("\\s+(?:od|do|z|ze|w|we)\\s+\\d{1,2}(?:[./-]\\d{1,2})?.*$"),
+            ""
+        ).trim()
+
+        for (mStem in polishMonthFoldedStems) {
+            s = s.replace(
+                Regex("\\s+(?:od|do|z|ze|w|we)?\\s*(?:\\d{1,2}\\s+)?$mStem[a-z]*.*$"),
+                ""
+            ).trim()
+        }
+
+        return s.trim()
+    }
+
+    /**
+     * Dopasowanie polskiego rdzenia z obsługą „e ruchomego” (np. Przemka -> Przemek, Marka -> Marek, Pawła -> Paweł).
+     */
+    private fun matchesPolishStem(targetFolded: String, stem: String): Boolean {
+        if (targetFolded.contains(stem)) return true
+        if (stem.length >= 4) {
+            // Jeśli w dopełniaczu wypadło „e” przed ostatnią spółgłoską (np. przemk -> przemek, dudk -> dudek, pawl -> pawel)
+            val withFleetingE = stem.dropLast(1) + "e" + stem.last()
+            if (targetFolded.contains(withFleetingE)) return true
+        }
+        val targetWords = targetFolded.split(" ")
+        for (tw in targetWords) {
+            if (tw.length >= 4) {
+                val twDroppedE = if (tw.length >= 5 && tw[tw.length - 2] == 'e') {
+                    tw.substring(0, tw.length - 2) + tw.last()
+                } else tw
+                if (twDroppedE.startsWith(stem) || stem.startsWith(twDroppedE)) return true
+            }
+        }
+        return false
     }
 
     /**
@@ -431,6 +529,8 @@ object JoiContextSearchEngine {
 
     /**
      * Filtruje odcinki podcastu z dowolnego zakresu dat (wczoraj, zeszły tydzień, konkretny dzień/miesiąc/okres).
+     * Jeśli wyznaczony zakres wypada w przyszłości (np. pytanie w kwietniu o „1 maja do 20 maja” bez podania roku),
+     * automatycznie cofa okno wyszukiwania o rok wstecz (oraz sprawdza wcześniejszy rok awaryjnie).
      */
     fun searchEpisodesByDateRange(
         preset: PodcastPreset,
@@ -439,17 +539,76 @@ object JoiContextSearchEngine {
         endMs: Long,
         rangeLabel: String
     ): JoiSearchPageResult {
-        val matching = episodes.filter { ep ->
-            val ts = parseRssPubDateMs(ep.pubDate) ?: return@filter false
-            ts in startMs..endMs
-        }.map { ep ->
-            JoiSearchCandidate.PodcastEpisodeHit(preset, ep, score = 10)
+        var effStart = minOf(startMs, endMs)
+        var effEnd = maxOf(startMs, endMs)
+        val nowPlusBuffer = System.currentTimeMillis() + 12L * 3600_000L
+
+        // Jeśli początek zakresu leży w przyszłości, użytkownik pyta o miniony miesiąc z poprzedniego roku
+        while (effStart > nowPlusBuffer) {
+            effStart = shiftMillisByYears(effStart, -1)
+            effEnd = shiftMillisByYears(effEnd, -1)
         }
+
+        // Domknięcie końca ostatniego dnia do 23:59:59, jeśli podano samą północ
+        val endCal = Calendar.getInstance().apply { timeInMillis = effEnd }
+        if (endCal.get(Calendar.HOUR_OF_DAY) == 0 && endCal.get(Calendar.MINUTE) == 0) {
+            endCal.set(Calendar.HOUR_OF_DAY, 23)
+            endCal.set(Calendar.MINUTE, 59)
+            endCal.set(Calendar.SECOND, 59)
+            effEnd = endCal.timeInMillis
+        }
+
+        val episodesWithDates = episodes.mapNotNull { ep ->
+            val ts = parseRssPubDateMs(ep.pubDate) ?: return@mapNotNull null
+            ep to ts
+        }
+
+        var matching = episodesWithDates
+            .filter { (_, ts) -> ts in effStart..effEnd }
+            .sortedByDescending { (_, ts) -> ts }
+            .map { (ep, _) -> JoiSearchCandidate.PodcastEpisodeHit(preset, ep, score = 10) }
+
+        // Jeśli użytkownik nie podał wprost roku w opisie, a w ostatnim roku nie było odcinków w tym oknie,
+        // sprawdzamy jeszcze rok wcześniej (np. starszy sezon podcastu).
+        val hasExplicitYearInLabel = Regex("\\b20\\d{2}\\b").containsMatchIn(rangeLabel)
+        if (matching.isEmpty() && !hasExplicitYearInLabel && episodesWithDates.isNotEmpty()) {
+            val prevYearStart = shiftMillisByYears(effStart, -1)
+            val prevYearEnd = shiftMillisByYears(effEnd, -1)
+            matching = episodesWithDates
+                .filter { (_, ts) -> ts in prevYearStart..prevYearEnd }
+                .sortedByDescending { (_, ts) -> ts }
+                .map { (ep, _) -> JoiSearchCandidate.PodcastEpisodeHit(preset, ep, score = 9) }
+        }
+
         return startPaginatedSession(
             queryDescription = "${preset.name} ($rangeLabel)",
             candidates = matching,
-            autoPlayIfSingle = true
+            autoPlayIfSingle = false
         )
+    }
+
+    private fun shiftMillisByYears(ms: Long, deltaYears: Int): Long {
+        return Calendar.getInstance().apply {
+            timeInMillis = ms
+            add(Calendar.YEAR, deltaYears)
+        }.timeInMillis
+    }
+
+    /**
+     * Zwraca zwięzłą polską datę odcinka (np. „14 maja” lub „14 maja 2024”), używaną przy wyliczaniu odcinków.
+     */
+    fun formatShortPolishDayMonth(rawPubDate: String): String {
+        val ts = parseRssPubDateMs(rawPubDate) ?: return ""
+        val cal = Calendar.getInstance().apply { timeInMillis = ts }
+        val nowYear = Calendar.getInstance().get(Calendar.YEAR)
+        val day = cal.get(Calendar.DAY_OF_MONTH)
+        val monthName = polishMonthsGenitive.getOrElse(cal.get(Calendar.MONTH)) { "" }
+        val year = cal.get(Calendar.YEAR)
+        return if (year != nowYear && year < nowYear - 1) {
+            "$day $monthName $year"
+        } else {
+            "$day $monthName"
+        }
     }
 
     /**
@@ -518,7 +677,7 @@ object JoiContextSearchEngine {
         val channelsList = candidateChannels.values.toList()
         val channelsToFetch = channelsList.sortedByDescending { p ->
             val meta = JoiPolishGrammarCatalog.foldPl("${p.name} ${p.subtitle} ${p.keywords.joinToString(" ")}")
-            stems.count { st -> meta.contains(st) } * 5 +
+            stems.count { st -> matchesPolishStem(meta, st) } * 5 +
                 if (RadioCommander.getCachedEpisodesInstant(p.name) != null) 2 else 0
         }.take(if (online) 12 else 25)
 
@@ -536,7 +695,7 @@ object JoiContextSearchEngine {
 
         for ((preset, eps) in fetchedLists) {
             val chanFolded = JoiPolishGrammarCatalog.foldPl("${preset.name} ${preset.subtitle}")
-            val chanBonus = stems.count { chanFolded.contains(it) } * 2
+            val chanBonus = stems.count { matchesPolishStem(chanFolded, it) } * 2
 
             for (ep in eps) {
                 if (ep.audioUrl == excludeEpisodeUrl || !seenUrls.add(ep.audioUrl)) continue
@@ -548,8 +707,8 @@ object JoiContextSearchEngine {
                 var score = chanBonus
                 var matchedStems = 0
                 for (st in stems) {
-                    val inTitle = titleFolded.contains(st)
-                    val inDesc = descFolded.contains(st)
+                    val inTitle = matchesPolishStem(titleFolded, st)
+                    val inDesc = matchesPolishStem(descFolded, st)
                     if (inTitle) score += 6
                     if (inDesc) score += 2
                     if (inTitle || inDesc) matchedStems++
@@ -642,21 +801,11 @@ object JoiContextSearchEngine {
         return englishMarkers.count { sample.contains(it) } >= 2
     }
 
+    /**
+     * Deleguje parsowanie dat publikacji do odpornego parsera w MajsterStreamAndRssFetcher
+     * (obsługuje strefy GMT ze Spotify/Anchor, +0200, ISO-8601 i 22 warianty zapisu RSS).
+     */
     fun parseRssPubDateMs(pubDate: String): Long? {
-        if (pubDate.isBlank()) return null
-        val formats = listOf(
-            "EEE, dd MMM yyyy HH:mm:ss Z",
-            "EEE, d MMM yyyy HH:mm:ss Z",
-            "EEE, dd MMM yyyy HH:mm Z",
-            "yyyy-MM-dd'T'HH:mm:ss",
-            "yyyy-MM-dd",
-            "dd MMM yyyy"
-        )
-        for (fmt in formats) {
-            runCatching {
-                SimpleDateFormat(fmt, Locale.US).parse(pubDate.trim())?.time
-            }.getOrNull()?.let { return it }
-        }
-        return null
+        return MajsterStreamAndRssFetcher.parseAnyRssDateMs(pubDate)
     }
 }
