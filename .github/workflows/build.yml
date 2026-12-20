@@ -1,4 +1,4 @@
-name: Zbuduj APK MajsterRadio
+name: Zbuduj APK 2049
 
 on:
   push:
@@ -30,8 +30,11 @@ jobs:
           gradle-version: '8.9'
           arguments: assembleDebug --no-daemon
 
+      - name: Nazwij plik instalacyjny 2049.apk
+        run: cp app/build/outputs/apk/debug/app-debug.apk app/build/outputs/apk/debug/2049.apk
+
       - name: Zapisz gotowy plik APK do pobrania
         uses: actions/upload-artifact@v4
         with:
-          name: MajsterRadio-Joi-APK
-          path: app/build/outputs/apk/debug/app-debug.apk
+          name: 2049-APK
+          path: app/build/outputs/apk/debug/2049.apk
