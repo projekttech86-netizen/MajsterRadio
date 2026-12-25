@@ -34,20 +34,16 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.net.URLDecoder
-import java.net.URLEncoder
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArraySet
 
 /**
  * Odtwarzacz przekierowujący dla Android Auto, powiadomień systemowych i słuchawek Bluetooth:
- * - 1× klik w słuchawkę z mikrofonem (PLAY/PAUSE/HEADSETHOOK w PlaybackService.onMediaButtonEvent):
- *   wybudza Joi (poza Android Auto), a gdy Joi słucha lub mówi — natychmiast anuluje sesję Joi.
- * - 2× klik w słuchawkę (NEXT): następna stacja radiowa / skok +30 s w podcaście.
- * - 3× klik w słuchawkę (PREVIOUS): poprzednia stacja radiowa / cofnięcie o 15 s w podcaście.
- * - Nadpisuje getMediaMetadata(), aby dynamicznie dostarczać oczyszczony tytuł utworu, wykonawcę
- *   oraz pobraną okładkę singla/albumu z RDS do powiadomienia Androida i ekranu Android Auto
- *   bez zrywania lub buforowania strumienia na żywo.
+ * - W trybie samochodowym generuje w locie (0 ms z cache'u) okładkę „Dynamic HUD Cover 2049”
+ *   z prędkością GPS (km/h), wysokością n.p.m., współrzędnymi, paskiem postępu i odliczaniem Anty-Reklamy.
+ * - Na telefonie wystawia czyste metadane RDS i okładki singli 600x600 px bez ingerencji w bufor audio.
+ * - Obsługuje gesty słuchawek BT (1× klik = Joi, 2× = dalej, 3× = wstecz).
  */
 @OptIn(UnstableApi::class)
 class MajsterAutoForwardingPlayer(
@@ -70,40 +66,96 @@ class MajsterAutoForwardingPlayer(
 
     override fun getMediaMetadata(): MediaMetadata {
         val base = super.getMediaMetadata()
-        if (RadioCommander.isPodcastMode) return base
-
-        val rds = RadioRdsAndTrackArtEngine.currentTrack ?: return base
-        val stationName = RadioCommander.currentStationTitle
-
-        val displayTitle = rds.title.ifBlank { rds.displayLine }
-        val displayArtist = if (rds.artist.isNotBlank()) {
-            "${rds.artist} • $stationName"
-        } else {
-            stationName
-        }
+        val isPodcast = RadioCommander.isPodcastMode
+        val carActive = MajsterCarCoPilotEngine.isCarSessionConnected || RadioCommander.isCarUiMode(appContext)
+        val antiAdSec = MajsterCarCoPilotEngine.antiAdRemainingSec
+        val tunnelActive = MajsterCarCoPilotEngine.tunnelFallbackActive
 
         val builder = base.buildUpon()
-            .setTitle(displayTitle)
-            .setDisplayTitle(displayTitle)
-            .setArtist(displayArtist)
-            .setSubtitle(displayArtist)
-            .setStation(stationName)
+        var cleanArtUrl = base.artworkUri?.toString().orEmpty()
+        var baseArtBytes = base.artworkData
 
-        if (rds.artworkUrl.startsWith("https://")) {
-            val cachedTrackArt = OnlineArtworkCache.getCachedBytes(appContext, rds.artworkUrl)
-            if (cachedTrackArt != null) {
-                builder.setArtworkData(cachedTrackArt, MediaMetadata.PICTURE_TYPE_FRONT_COVER)
+        if (!isPodcast) {
+            val rds = RadioRdsAndTrackArtEngine.currentTrack
+            val stationName = RadioCommander.currentStationTitle
+            if (rds != null) {
+                val displayTitle = rds.title.ifBlank { rds.displayLine }
+                val baseSub = if (rds.artist.isNotBlank()) "${rds.artist} • $stationName" else stationName
+                val finalSub = if (carActive && antiAdSec > 0) {
+                    "⏭ Anty-Reklama (${antiAdSec / 60}:%02d) • $baseSub".format(antiAdSec % 60)
+                } else {
+                    baseSub
+                }
+                builder.setTitle(displayTitle)
+                    .setDisplayTitle(displayTitle)
+                    .setArtist(finalSub)
+                    .setSubtitle(finalSub)
+                    .setStation(stationName)
+
+                if (rds.artworkUrl.startsWith("https://")) {
+                    cleanArtUrl = rds.artworkUrl
+                    OnlineArtworkCache.getCachedBytes(appContext, rds.artworkUrl)?.let { cached ->
+                        baseArtBytes = cached
+                        builder.setArtworkData(cached, MediaMetadata.PICTURE_TYPE_FRONT_COVER)
+                    }
+                    builder.setArtworkUri(Uri.parse(rds.artworkUrl))
+                }
+            } else if (carActive && antiAdSec > 0) {
+                val sub = "⏭ Anty-Reklama (${antiAdSec / 60}:%02d) • ${RadioCommander.currentStationTitle}"
+                    .format(antiAdSec % 60)
+                builder.setSubtitle(sub).setArtist(sub)
             }
-            builder.setArtworkUri(Uri.parse(rds.artworkUrl))
+        }
+
+        // Żywa nakładka HUD 2049 (km/h, wysokość m n.p.m., współrzędne, status) wyłącznie dla ekranu auta
+        if (carActive) {
+            val resolvedBaseBytes = baseArtBytes
+                ?: (if (cleanArtUrl.startsWith("http")) OnlineArtworkCache.getCachedBytes(appContext, cleanArtUrl) else null)
+                ?: resolveFallbackLogoBytes(isPodcast)
+
+            val durMs = RadioCommander.getDurationMs()
+            val posMs = RadioCommander.getPositionMs()
+            val progFrac = if (isPodcast && durMs > 0L) (posMs.toFloat() / durMs.toFloat()).coerceIn(0f, 1f) else 0f
+            val remMin = if (isPodcast && durMs > posMs) ((durMs - posMs) / 60_000L).toInt() else 0
+            val baseKey = if (isPodcast) {
+                "POD_${RadioCommander.currentPodcastPreset?.name}_${cleanArtUrl}"
+            } else {
+                "RAD_${RadioCommander.currentStationTitle}_${cleanArtUrl}"
+            }
+
+            val hudBytes = MajsterCarHudCoverRenderer.renderCarHudArtwork(
+                context = appContext,
+                baseKey = baseKey,
+                baseArtworkBytes = resolvedBaseBytes,
+                isPodcast = isPodcast,
+                isOfflineFile = isPodcast && RadioCommander.isCurrentEpisodeOffline(appContext),
+                antiAdRemainingSec = antiAdSec,
+                tunnelFallbackActive = tunnelActive,
+                progressFraction = progFrac,
+                remainingMinutes = remMin
+            )
+            if (hudBytes != null) {
+                // Zerujemy artworkUri, aby Android Auto wyświetlił wygenerowaną bitmapę HUD z telemetrią GPS
+                builder.setArtworkData(hudBytes, MediaMetadata.PICTURE_TYPE_FRONT_COVER)
+                builder.setArtworkUri(null)
+            }
         }
 
         return builder.build()
     }
 
-    /**
-     * Powiadamia sesję Media3 (powiadomienie systemowe + Android Auto) o zmianie utworu RDS
-     * lub dociągnięciu okładki albumu bez dotykania bufora strumienia audio.
-     */
+    private fun resolveFallbackLogoBytes(isPodcast: Boolean): ByteArray {
+        return if (isPodcast) {
+            RadioCommander.currentPodcastPreset?.let { CarArtGenerator.getPodcastLogoBytes(it) }
+                ?: CarArtGenerator.getOnlineStationFallbackBytes(RadioCommander.channelTitle.ifBlank { "2049" })
+        } else {
+            val st = RadioCommander.currentStationTitle
+            Catalog.radios.firstOrNull { it.name.equals(st, ignoreCase = true) }
+                ?.let { CarArtGenerator.getRadioLogoBytes(it) }
+                ?: CarArtGenerator.getOnlineStationFallbackBytes(st.ifBlank { "2049" })
+        }
+    }
+
     fun notifyLiveMetadataChanged() {
         val snapshot = mediaMetadata
         for (listener in externalListeners) {
@@ -168,8 +220,7 @@ class MajsterAutoForwardingPlayer(
 }
 
 /**
- * Usługa biblioteki multimediów (Android Auto + powiadomienie systemowe + obsługa przycisków słuchawek).
- * Wydzielona z MajsterCore.kt — zachowuje pełną nazwę klasy pl.majsterradio.PlaybackService.
+ * Usługa biblioteki multimediów 2049 (Android Auto + powiadomienie systemowe + obsługa słuchawek).
  */
 @OptIn(UnstableApi::class)
 class PlaybackService : MediaLibraryService() {
@@ -178,36 +229,23 @@ class PlaybackService : MediaLibraryService() {
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val mainHandler = Handler(Looper.getMainLooper())
     private val searchResultsCache = ConcurrentHashMap<String, List<MediaItem>>()
+    private val activeCarControllers = CopyOnWriteArraySet<String>()
 
     @Volatile private var lastHeadsetSingleTapElapsedMs: Long = 0L
 
     companion object {
-        private const val ROOT_ID = "root_majster_auto"
-        private const val TAB_FAV_RADIOS = "tab_fav_radios"
-        private const val TAB_RECENT_RADIOS = "tab_recent_radios"
-        private const val TAB_ALL_RADIOS = "tab_all_radios"
-        private const val TAB_PODCASTS_ROOT = "tab_podcasts_root"
-        private const val POD_SUB_FAVORITES = "pod_sub_favorites"
-        private const val POD_SUB_OFFLINE = "pod_sub_offline"
-        private const val POD_SUB_RECENT = "pod_sub_recent"
-        private const val POD_SUB_CATALOG = "pod_sub_catalog"
-
+        private const val ACTION_TRIGGER_JOI_AUTO = "pl.majsterradio.ACTION_TRIGGER_JOI_AUTO"
+        private const val ACTION_ANTI_AD_AUTO = "pl.majsterradio.ACTION_ANTI_AD_AUTO"
+        private const val ACTION_SAVE_BOOKMARK_AUTO = "pl.majsterradio.ACTION_SAVE_BOOKMARK_AUTO"
         private const val ACTION_TOGGLE_FAVORITE_AUTO = "pl.majsterradio.ACTION_TOGGLE_FAVORITE"
         private const val ACTION_TOGGLE_FAVORITE_UI = "ACTION_TOGGLE_FAVORITE"
         const val ACTION_CYCLE_QUALITY = "pl.majsterradio.ACTION_CYCLE_QUALITY"
-
-        private const val EXTRA_SEARCH_SUPPORTED = "android.media.browse.SEARCH_SUPPORTED"
-        private const val EXTRA_STYLE_SUPPORTED = "android.media.browse.CONTENT_STYLE_SUPPORTED"
-        private const val EXTRA_BROWSABLE_HINT = "android.media.browse.CONTENT_STYLE_BROWSABLE_HINT"
-        private const val EXTRA_PLAYABLE_HINT = "android.media.browse.CONTENT_STYLE_PLAYABLE_HINT"
-        private const val EXTRA_GROUP_TITLE_HINT = "android.media.browse.CONTENT_STYLE_GROUP_TITLE_HINT"
-        private const val STYLE_LIST = 1
-        private const val STYLE_GRID = 2
     }
 
     override fun onCreate() {
         super.onCreate()
         val rawPlayer = RadioCommander.ensurePlayer(this)
+        MajsterCarCoPilotEngine.attachPlayerWatchdog(rawPlayer)
         forwardingPlayer = MajsterAutoForwardingPlayer(rawPlayer, applicationContext) { mediaLibrarySession }
 
         val openAppIntent = PendingIntent.getActivity(
@@ -223,17 +261,45 @@ class PlaybackService : MediaLibraryService() {
                 session: MediaSession,
                 controller: MediaSession.ControllerInfo
             ): MediaSession.ConnectionResult {
+                if (isCarControllerPkg(controller.packageName)) {
+                    activeCarControllers.add(controller.packageName)
+                    mainHandler.post {
+                        MajsterCarCoPilotEngine.onCarConnected(applicationContext)
+                        forwardingPlayer.notifyLiveMetadataChanged()
+                    }
+                }
+
                 val base = super.onConnect(session, controller)
                 val sessionCommands = base.availableSessionCommands.buildUpon()
+                    .add(SessionCommand(ACTION_TRIGGER_JOI_AUTO, Bundle.EMPTY))
+                    .add(SessionCommand(ACTION_ANTI_AD_AUTO, Bundle.EMPTY))
+                    .add(SessionCommand(ACTION_SAVE_BOOKMARK_AUTO, Bundle.EMPTY))
                     .add(SessionCommand(ACTION_TOGGLE_FAVORITE_AUTO, Bundle.EMPTY))
                     .add(SessionCommand(ACTION_TOGGLE_FAVORITE_UI, Bundle.EMPTY))
                     .add(SessionCommand(ACTION_CYCLE_QUALITY, Bundle.EMPTY))
                     .build()
+
                 return MediaSession.ConnectionResult.AcceptedResultBuilder(session)
                     .setAvailableSessionCommands(sessionCommands)
                     .setAvailablePlayerCommands(base.availablePlayerCommands)
-                    .setCustomLayout(buildFavoriteCommandLayout())
+                    .setCustomLayout(buildCockpitCommandLayout())
                     .build()
+            }
+
+            override fun onDisconnected(
+                session: MediaSession,
+                controller: MediaSession.ControllerInfo
+            ) {
+                if (activeCarControllers.remove(controller.packageName) &&
+                    activeCarControllers.isEmpty() &&
+                    !RadioCommander.isCarUiMode(this@PlaybackService)
+                ) {
+                    mainHandler.post {
+                        MajsterCarCoPilotEngine.onCarDisconnected()
+                        forwardingPlayer.notifyLiveMetadataChanged()
+                    }
+                }
+                super.onDisconnected(session, controller)
             }
 
             override fun onCustomCommand(
@@ -243,14 +309,42 @@ class PlaybackService : MediaLibraryService() {
                 args: Bundle
             ): ListenableFuture<SessionResult> {
                 when (customCommand.customAction) {
+                    ACTION_TRIGGER_JOI_AUTO -> {
+                        mainHandler.post {
+                            if (JoiAssistant.isSessionActive || JoiAssistant.isListening || JoiAssistant.isSpeaking) {
+                                JoiAssistant.cancelActiveSession(applicationContext)
+                            } else {
+                                JoiAssistant.startManualListen(applicationContext, autoCloseOnCommand = true)
+                            }
+                            updateCockpitLayoutAndNotifyBrowsers()
+                        }
+                        return Futures.immediateFuture(SessionResult(SessionResult.RESULT_SUCCESS))
+                    }
+                    ACTION_ANTI_AD_AUTO -> {
+                        mainHandler.post {
+                            MajsterCarCoPilotEngine.toggleAntiAdJump(applicationContext)
+                            updateCockpitLayoutAndNotifyBrowsers()
+                        }
+                        return Futures.immediateFuture(SessionResult(SessionResult.RESULT_SUCCESS))
+                    }
+                    ACTION_SAVE_BOOKMARK_AUTO -> {
+                        mainHandler.post {
+                            val saved = MajsterCarTelemetryAndBookmarks.saveCurrentMomentBookmark(applicationContext)
+                            if (saved != null) {
+                                JoiAssistant.speak(applicationContext, "Zapisano zakładkę z trasy.")
+                            }
+                            updateCockpitLayoutAndNotifyBrowsers()
+                        }
+                        return Futures.immediateFuture(SessionResult(SessionResult.RESULT_SUCCESS))
+                    }
                     ACTION_TOGGLE_FAVORITE_AUTO, ACTION_TOGGLE_FAVORITE_UI -> {
                         RadioCommander.toggleCurrentItemFavorite(this@PlaybackService)
-                        updateFavoriteLayoutAndNotifyBrowsers()
+                        updateCockpitLayoutAndNotifyBrowsers()
                         return Futures.immediateFuture(SessionResult(SessionResult.RESULT_SUCCESS))
                     }
                     ACTION_CYCLE_QUALITY -> {
                         RadioCommander.cycleStreamQuality()
-                        updateFavoriteLayoutAndNotifyBrowsers()
+                        updateCockpitLayoutAndNotifyBrowsers()
                         return Futures.immediateFuture(SessionResult(SessionResult.RESULT_SUCCESS))
                     }
                 }
@@ -262,10 +356,7 @@ class PlaybackService : MediaLibraryService() {
                 controllerInfo: MediaSession.ControllerInfo,
                 intent: Intent
             ): Boolean {
-                val pkg = controllerInfo.packageName.lowercase(Locale.ROOT)
-                val isCarController = pkg.contains("gearhead") || pkg.contains("car") ||
-                    RadioCommander.isCarUiMode(this@PlaybackService)
-                if (isCarController) {
+                if (isCarControllerPkg(controllerInfo.packageName) || RadioCommander.isCarUiMode(this@PlaybackService)) {
                     return super.onMediaButtonEvent(session, controllerInfo, intent)
                 }
 
@@ -275,12 +366,8 @@ class PlaybackService : MediaLibraryService() {
                 } else {
                     intent.getParcelableExtra(Intent.EXTRA_KEY_EVENT)
                 }
-
                 if (ke == null) return super.onMediaButtonEvent(session, controllerInfo, intent)
 
-                // 1× klik słuchawki (PLAY_PAUSE / HEADSETHOOK / PLAY / PAUSE) na słuchawkach z mikrofonem:
-                // - gdy Joi nieaktywna -> natychmiast wywołuje Joi („Tak, słucham?”)
-                // - gdy Joi aktywna (słucha lub mówi) -> natychmiast anuluje sesję Joi
                 val isSingleTapKey = ke.keyCode == KeyEvent.KEYCODE_HEADSETHOOK ||
                     ke.keyCode == KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE ||
                     ke.keyCode == KeyEvent.KEYCODE_MEDIA_PLAY ||
@@ -291,7 +378,6 @@ class PlaybackService : MediaLibraryService() {
 
                 if (isSingleTapKey && singleTapJoiAllowed) {
                     if (ke.action != KeyEvent.ACTION_DOWN || ke.repeatCount > 0) return true
-
                     val now = SystemClock.elapsedRealtime()
                     if (now - lastHeadsetSingleTapElapsedMs < 350L) return true
                     lastHeadsetSingleTapElapsedMs = now
@@ -313,16 +399,16 @@ class PlaybackService : MediaLibraryService() {
                 params: LibraryParams?
             ): ListenableFuture<LibraryResult<MediaItem>> {
                 val rootExtras = Bundle().apply {
-                    putBoolean(EXTRA_SEARCH_SUPPORTED, true)
-                    putBoolean(EXTRA_STYLE_SUPPORTED, true)
-                    putInt(EXTRA_BROWSABLE_HINT, STYLE_LIST)
-                    putInt(EXTRA_PLAYABLE_HINT, STYLE_GRID)
+                    putBoolean(MajsterAutoCatalogBuilder.EXTRA_SEARCH_SUPPORTED, true)
+                    putBoolean(MajsterAutoCatalogBuilder.EXTRA_STYLE_SUPPORTED, true)
+                    putInt(MajsterAutoCatalogBuilder.EXTRA_BROWSABLE_HINT, MajsterAutoCatalogBuilder.STYLE_LIST)
+                    putInt(MajsterAutoCatalogBuilder.EXTRA_PLAYABLE_HINT, MajsterAutoCatalogBuilder.STYLE_GRID)
                 }
                 val rootItem = MediaItem.Builder()
-                    .setMediaId(ROOT_ID)
+                    .setMediaId(MajsterAutoCatalogBuilder.ROOT_ID)
                     .setMediaMetadata(
                         MediaMetadata.Builder()
-                            .setTitle("MajsterRadio")
+                            .setTitle("2049")
                             .setIsBrowsable(true)
                             .setIsPlayable(false)
                             .setExtras(rootExtras)
@@ -361,6 +447,26 @@ class PlaybackService : MediaLibraryService() {
                 params: LibraryParams?
             ): ListenableFuture<LibraryResult<ImmutableList<MediaItem>>> {
 
+                if (parentId == MajsterAutoCatalogBuilder.COCKPIT_LIVE_ON_AIR) {
+                    val future = SettableFuture.create<LibraryResult<ImmutableList<MediaItem>>>()
+                    serviceScope.launch {
+                        val live = MajsterAutoCatalogBuilder.scanLiveOnAirItems(this@PlaybackService)
+                        val paged = MajsterAutoCatalogBuilder.paginate(live, page, pageSize)
+                        future.set(LibraryResult.ofItemList(ImmutableList.copyOf(paged), params))
+                    }
+                    return future
+                }
+
+                if (parentId.startsWith("route_bucket:")) {
+                    val future = SettableFuture.create<LibraryResult<ImmutableList<MediaItem>>>()
+                    serviceScope.launch {
+                        val matched = MajsterAutoCatalogBuilder.buildRouteMatchedItems(this@PlaybackService, parentId)
+                        val paged = MajsterAutoCatalogBuilder.paginate(matched, page, pageSize)
+                        future.set(LibraryResult.ofItemList(ImmutableList.copyOf(paged), params))
+                    }
+                    return future
+                }
+
                 if (parentId.startsWith("radio_cat:")) {
                     val catId = parentId.removePrefix("radio_cat:")
                     val future = SettableFuture.create<LibraryResult<ImmutableList<MediaItem>>>()
@@ -368,10 +474,13 @@ class PlaybackService : MediaLibraryService() {
                         val stations = OnlineCatalogRepository.getRadiosForCategory(this@PlaybackService, catId)
                         val out = stations.take(100).map { hit ->
                             val catPreset = Catalog.radios.firstOrNull { normalizePl(it.name) == normalizePl(hit.name) }
-                            if (catPreset != null) buildRadioPlayableItem(catPreset)
-                            else buildOnlineRadioPlayableItem(hit.name, hit.subtitle, hit.streamUrl, hit.artworkUrl)
+                            if (catPreset != null) MajsterAutoCatalogBuilder.buildRadioPlayableItem(catPreset)
+                            else MajsterAutoCatalogBuilder.buildOnlineRadioPlayableItem(
+                                this@PlaybackService, hit.name, hit.subtitle, hit.streamUrl, hit.artworkUrl
+                            )
                         }
-                        future.set(LibraryResult.ofItemList(ImmutableList.copyOf(paginate(out, page, pageSize)), params))
+                        val paged = MajsterAutoCatalogBuilder.paginate(out, page, pageSize)
+                        future.set(LibraryResult.ofItemList(ImmutableList.copyOf(paged), params))
                     }
                     return future
                 }
@@ -381,20 +490,26 @@ class PlaybackService : MediaLibraryService() {
                     val future = SettableFuture.create<LibraryResult<ImmutableList<MediaItem>>>()
                     serviceScope.launch {
                         val channels = OnlineCatalogRepository.getPodcastsForCategory(this@PlaybackService, catId)
-                        val out = channels.take(80).map { pod -> buildPodcastChannelBrowsableItem(pod) }
-                        future.set(LibraryResult.ofItemList(ImmutableList.copyOf(paginate(out, page, pageSize)), params))
+                        val out = channels.take(80).map { pod ->
+                            MajsterAutoCatalogBuilder.buildPodcastChannelBrowsableItem(this@PlaybackService, pod)
+                        }
+                        val paged = MajsterAutoCatalogBuilder.paginate(out, page, pageSize)
+                        future.set(LibraryResult.ofItemList(ImmutableList.copyOf(paged), params))
                     }
                     return future
                 }
 
                 if (parentId.startsWith("pod_chan:")) {
-                    val preset = decodePodcastChannelId(parentId.removePrefix("pod_chan:"))
+                    val preset = MajsterAutoCatalogBuilder.decodePodcastChannelId(
+                        this@PlaybackService,
+                        parentId.removePrefix("pod_chan:")
+                    )
                     val future = SettableFuture.create<LibraryResult<ImmutableList<MediaItem>>>()
                     serviceScope.launch {
                         val eps = RadioCommander.fetchPodcastEpisodesList(preset, maxCount = 45)
                         val httpsArt = preset.artworkUrl.takeIf { it.startsWith("https://") }
                         val fallbackArt = if (httpsArt == null) CarArtGenerator.getPodcastLogoBytes(preset) else null
-                        val encodedChanToken = encodePodcastChannelToken(preset)
+                        val encodedChanToken = MajsterAutoCatalogBuilder.encodePodcastChannelToken(preset)
                         val out = mutableListOf<MediaItem>()
 
                         eps.take(40).forEachIndexed { idx, ep ->
@@ -442,166 +557,15 @@ class PlaybackService : MediaLibraryService() {
                                     .build()
                             )
                         }
-                        future.set(LibraryResult.ofItemList(ImmutableList.copyOf(paginate(out, page, pageSize)), params))
+                        val paged = MajsterAutoCatalogBuilder.paginate(out, page, pageSize)
+                        future.set(LibraryResult.ofItemList(ImmutableList.copyOf(paged), params))
                     }
                     return future
                 }
 
-                val items = mutableListOf<MediaItem>()
-                when (parentId) {
-                    ROOT_ID -> {
-                        val favIcon = CarArtGenerator.getTabIconPngBytes(CarArtGenerator.ICON_STAR)
-                        val recentIcon = CarArtGenerator.getTabIconPngBytes(CarArtGenerator.ICON_RECENT)
-                        val radioIcon = CarArtGenerator.getTabIconPngBytes(CarArtGenerator.ICON_RADIO)
-                        val podIcon = CarArtGenerator.getTabIconPngBytes(CarArtGenerator.ICON_PODCAST)
-                        items.add(browsableTabOrFolder(TAB_FAV_RADIOS, "Ulubione", "Ulubione stacje radiowe", MediaMetadata.MEDIA_TYPE_FOLDER_RADIO_STATIONS, STYLE_GRID, STYLE_GRID, favIcon))
-                        items.add(browsableTabOrFolder(TAB_RECENT_RADIOS, "Ostatnio", "Ostatnio słuchane stacje", MediaMetadata.MEDIA_TYPE_FOLDER_RADIO_STATIONS, STYLE_LIST, STYLE_LIST, recentIcon))
-                        items.add(browsableTabOrFolder(TAB_ALL_RADIOS, "Radio", "Setki polskich stacji i kategorie", MediaMetadata.MEDIA_TYPE_FOLDER_RADIO_STATIONS, STYLE_LIST, STYLE_LIST, radioIcon))
-                        items.add(browsableTabOrFolder(TAB_PODCASTS_ROOT, "Podcasty", "Ulubione • Offline • Ostatnio • Katalog", MediaMetadata.MEDIA_TYPE_FOLDER_PODCASTS, STYLE_LIST, STYLE_LIST, podIcon))
-                    }
-                    TAB_FAV_RADIOS -> {
-                        FavoritesAndRecentsStore.getFavoriteRadios(this@PlaybackService).forEach { fav ->
-                            val preset = Catalog.radios.firstOrNull { it.name.equals(fav.name, ignoreCase = true) }
-                            if (preset != null) items.add(buildRadioPlayableItem(preset))
-                            else if (fav.streamUrl.startsWith("http")) {
-                                items.add(buildOnlineRadioPlayableItem(fav.name, fav.subtitle, fav.streamUrl, fav.artworkUrl))
-                            }
-                        }
-                    }
-                    TAB_RECENT_RADIOS -> {
-                        FavoritesAndRecentsStore.getRecentRadios(this@PlaybackService).forEach { rec ->
-                            val preset = Catalog.radios.firstOrNull { it.name.equals(rec.name, ignoreCase = true) }
-                            if (preset != null) items.add(buildRadioPlayableItem(preset))
-                            else if (rec.streamUrl.startsWith("http")) {
-                                items.add(buildOnlineRadioPlayableItem(rec.name, rec.subtitle, rec.streamUrl, rec.artworkUrl))
-                            }
-                        }
-                    }
-                    TAB_ALL_RADIOS -> {
-                        val topIcon = CarArtGenerator.getTabIconPngBytes(CarArtGenerator.ICON_TOP)
-                        val radioIcon = CarArtGenerator.getTabIconPngBytes(CarArtGenerator.ICON_RADIO)
-                        OnlineCatalogRepository.radioCategories.forEachIndexed { idx, cat ->
-                            items.add(
-                                browsableTabOrFolder(
-                                    "radio_cat:${cat.id}",
-                                    cat.title,
-                                    cat.subtitle,
-                                    MediaMetadata.MEDIA_TYPE_FOLDER_RADIO_STATIONS,
-                                    STYLE_GRID,
-                                    STYLE_GRID,
-                                    if (idx == 0) topIcon else radioIcon,
-                                    "Katalogi Polskich Stacji Online"
-                                )
-                            )
-                        }
-                        Catalog.radios.sortedBy { normalizePl(it.name.removePrefix("Radio ").trim()) }.forEach { r ->
-                            items.add(buildRadioPlayableItem(r, groupTitle = "Polecane Stacje A–Z"))
-                        }
-                    }
-                    TAB_PODCASTS_ROOT -> {
-                        val favIcon = CarArtGenerator.getTabIconPngBytes(CarArtGenerator.ICON_STAR)
-                        val offlineIcon = CarArtGenerator.getTabIconPngBytes(CarArtGenerator.ICON_OFFLINE)
-                        val recentIcon = CarArtGenerator.getTabIconPngBytes(CarArtGenerator.ICON_RECENT)
-                        val catalogIcon = CarArtGenerator.getTabIconPngBytes(CarArtGenerator.ICON_CATALOG)
-                        val favCount = FavoritesAndRecentsStore.getFavoritePodcastsList(this@PlaybackService).size
-                        val offlineCount = MajsterOfflineStore.getAllEntries(this@PlaybackService).size
-                        val savedCount = PodcastHistoryStore.getAll(this@PlaybackService).size
-                        items.add(browsableTabOrFolder(POD_SUB_FAVORITES, "Ulubione", "Ulubione kanały podcastów ($favCount)", MediaMetadata.MEDIA_TYPE_FOLDER_PODCASTS, STYLE_GRID, STYLE_LIST, favIcon))
-                        items.add(browsableTabOrFolder(POD_SUB_OFFLINE, "Offline", if (offlineCount > 0) "Pobrane odcinki bez sieci ($offlineCount)" else "Brak pobranych odcinków", MediaMetadata.MEDIA_TYPE_FOLDER_PODCASTS, STYLE_LIST, STYLE_LIST, offlineIcon))
-                        items.add(browsableTabOrFolder(POD_SUB_RECENT, "Ostatnio", if (savedCount > 0) "Wznów słuchane odcinki ($savedCount)" else "Ostatnio słuchane odcinki", MediaMetadata.MEDIA_TYPE_FOLDER_PODCASTS, STYLE_LIST, STYLE_LIST, recentIcon))
-                        items.add(browsableTabOrFolder(POD_SUB_CATALOG, "Katalog", "Polskie rankingi i kategorie tematyczne", MediaMetadata.MEDIA_TYPE_FOLDER_PODCASTS, STYLE_LIST, STYLE_LIST, catalogIcon))
-                    }
-                    POD_SUB_FAVORITES -> FavoritesAndRecentsStore.getFavoritePodcastsList(this@PlaybackService).forEach { p ->
-                        items.add(buildPodcastChannelBrowsableItem(p))
-                    }
-                    POD_SUB_OFFLINE -> {
-                        val offlineList = MajsterOfflineStore.getAllEntries(this@PlaybackService)
-                        offlineList.forEachIndexed { idx, entry ->
-                            val saved = PodcastHistoryStore.getForEpisode(this@PlaybackService, entry.audioUrl, entry.episodeTitle)
-                            val statusTag = when {
-                                saved?.isCompleted == true -> "✓ Ukończono"
-                                saved != null && saved.positionMs > 10_000L -> "↺ od ${(saved.positionMs / 60_000L).coerceAtLeast(1L)} min"
-                                else -> MajsterOfflineStore.formatSizeMb(entry.fileSizeBytes)
-                            }
-                            val cachedArt = OnlineArtworkCache.getCachedBytes(this@PlaybackService, entry.artworkUrl)
-                            val meta = MediaMetadata.Builder()
-                                .setTitle(entry.episodeTitle)
-                                .setArtist(entry.podcastName)
-                                .setSubtitle("⬇ ${entry.podcastName} • $statusTag")
-                                .setDescription(entry.description)
-                                .setExtras(Bundle().apply { putBoolean("is_podcast", true) })
-                                .setIsBrowsable(false)
-                                .setIsPlayable(true)
-                            if (cachedArt != null) {
-                                meta.setArtworkData(cachedArt, MediaMetadata.PICTURE_TYPE_FRONT_COVER)
-                            } else {
-                                val fallback = CarArtGenerator.getPngBytes(
-                                    "OFF_${entry.podcastName}",
-                                    entry.podcastName.take(8).uppercase(Locale.ROOT),
-                                    "OFFLINE",
-                                    "#1E293B",
-                                    "#0F172A",
-                                    entry.accentHex
-                                )
-                                meta.setArtworkData(fallback, MediaMetadata.PICTURE_TYPE_FRONT_COVER)
-                            }
-                            items.add(MediaItem.Builder().setMediaId("offline_ep:$idx").setMediaMetadata(meta.build()).build())
-                        }
-                    }
-                    POD_SUB_RECENT -> {
-                        val savedList = PodcastHistoryStore.getAll(this@PlaybackService).take(25)
-                        if (savedList.isNotEmpty()) {
-                            savedList.forEachIndexed { idx, s ->
-                                val min = (s.positionMs / 60000L).coerceAtLeast(1L)
-                                val subLabel = if (s.isCompleted) "${s.podcastName} • ✓ Ukończono" else "${s.podcastName} • ↺ od $min min"
-                                val matchedPod = OnlineCatalogRepository.findPodcastByName(this@PlaybackService, s.podcastName)
-                                val httpsArt = s.artworkUrl.ifBlank { matchedPod?.artworkUrl.orEmpty() }.takeIf { it.startsWith("https://") }
-                                val cachedSavedBytes = if (httpsArt != null) OnlineArtworkCache.getCachedBytes(this@PlaybackService, httpsArt) else null
-                                val meta = MediaMetadata.Builder()
-                                    .setTitle(s.episodeTitle)
-                                    .setArtist(s.podcastName)
-                                    .setSubtitle(subLabel)
-                                    .setExtras(Bundle().apply { putBoolean("is_podcast", true) })
-                                    .setIsBrowsable(false)
-                                    .setIsPlayable(true)
-                                when {
-                                    cachedSavedBytes != null -> {
-                                        meta.setArtworkData(cachedSavedBytes, MediaMetadata.PICTURE_TYPE_FRONT_COVER)
-                                        if (httpsArt != null) meta.setArtworkUri(Uri.parse(httpsArt))
-                                    }
-                                    httpsArt != null -> meta.setArtworkUri(Uri.parse(httpsArt))
-                                    else -> {
-                                        val art = matchedPod?.let { CarArtGenerator.getPodcastLogoBytes(it) }
-                                            ?: CarArtGenerator.getPngBytes("HIST_${s.podcastName}", s.podcastName.take(8).uppercase(Locale.ROOT), "WZNÓW", "#1E293B", "#0F172A", s.accentHex)
-                                        meta.setArtworkData(art, MediaMetadata.PICTURE_TYPE_FRONT_COVER)
-                                    }
-                                }
-                                items.add(MediaItem.Builder().setMediaId("saved:$idx").setMediaMetadata(meta.build()).build())
-                            }
-                        } else {
-                            Catalog.podcasts.take(6).forEach { p -> items.add(buildPodcastChannelBrowsableItem(p)) }
-                        }
-                    }
-                    POD_SUB_CATALOG -> {
-                        val topIcon = CarArtGenerator.getTabIconPngBytes(CarArtGenerator.ICON_TOP)
-                        val podIcon = CarArtGenerator.getTabIconPngBytes(CarArtGenerator.ICON_PODCAST)
-                        OnlineCatalogRepository.podcastCategories.forEachIndexed { idx, cat ->
-                            items.add(
-                                browsableTabOrFolder(
-                                    "pod_cat:${cat.id}",
-                                    cat.title,
-                                    cat.subtitle,
-                                    MediaMetadata.MEDIA_TYPE_FOLDER_PODCASTS,
-                                    STYLE_GRID,
-                                    STYLE_LIST,
-                                    if (idx == 0) topIcon else podIcon,
-                                    "Polskie Podcasty — Kategorie"
-                                )
-                            )
-                        }
-                    }
-                }
-                return Futures.immediateFuture(LibraryResult.ofItemList(ImmutableList.copyOf(paginate(items, page, pageSize)), params))
+                val items = buildSyncFolderChildren(parentId)
+                val paged = MajsterAutoCatalogBuilder.paginate(items, page, pageSize)
+                return Futures.immediateFuture(LibraryResult.ofItemList(ImmutableList.copyOf(paged), params))
             }
 
             override fun onSetMediaItems(
@@ -617,12 +581,14 @@ class PlaybackService : MediaLibraryService() {
                     return Futures.immediateFuture(MediaSession.MediaItemsWithStartPosition(mutableListOf(def), 0, C.TIME_UNSET))
                 }
                 if (req.localConfiguration?.uri != null) {
-                    return Futures.immediateFuture(MediaSession.MediaItemsWithStartPosition(mediaItems, startIndex.coerceAtLeast(0), startPositionMs))
+                    return Futures.immediateFuture(
+                        MediaSession.MediaItemsWithStartPosition(mediaItems, startIndex.coerceAtLeast(0), startPositionMs)
+                    )
                 }
                 val future = SettableFuture.create<MediaSession.MediaItemsWithStartPosition>()
                 serviceScope.launch {
                     val resolvedPair = resolveRequestedMediaItem(req)
-                    mainHandler.post { updateFavoriteLayoutAndNotifyBrowsers() }
+                    mainHandler.post { updateCockpitLayoutAndNotifyBrowsers() }
                     val safeStartPos = if (resolvedPair.second > 3000L) resolvedPair.second else C.TIME_UNSET
                     future.set(MediaSession.MediaItemsWithStartPosition(mutableListOf(resolvedPair.first), 0, safeStartPos))
                 }
@@ -642,7 +608,7 @@ class PlaybackService : MediaLibraryService() {
                 val future = SettableFuture.create<MutableList<MediaItem>>()
                 serviceScope.launch {
                     val resolvedPair = resolveRequestedMediaItem(req)
-                    mainHandler.post { updateFavoriteLayoutAndNotifyBrowsers() }
+                    mainHandler.post { updateCockpitLayoutAndNotifyBrowsers() }
                     future.set(mutableListOf(resolvedPair.first))
                 }
                 return future
@@ -656,8 +622,7 @@ class PlaybackService : MediaLibraryService() {
             ): ListenableFuture<LibraryResult<Void>> {
                 val future = SettableFuture.create<LibraryResult<Void>>()
                 serviceScope.launch {
-                    val isCar = browser.packageName.lowercase(Locale.ROOT).let { it.contains("gearhead") || it.contains("car") }
-                    val results = performAutoLibrarySearch(query, playablePodcastsForAppSearch = !isCar)
+                    val results = MajsterAutoCatalogBuilder.performAutoLibrarySearch(this@PlaybackService, query)
                     searchResultsCache[query.trim().lowercase(Locale.ROOT)] = results
                     session.notifySearchResultChanged(browser, query, results.size, params)
                     future.set(LibraryResult.ofVoid(params))
@@ -675,14 +640,15 @@ class PlaybackService : MediaLibraryService() {
             ): ListenableFuture<LibraryResult<ImmutableList<MediaItem>>> {
                 val key = query.trim().lowercase(Locale.ROOT)
                 searchResultsCache[key]?.let { cached ->
-                    return Futures.immediateFuture(LibraryResult.ofItemList(ImmutableList.copyOf(paginate(cached, page, pageSize)), params))
+                    val paged = MajsterAutoCatalogBuilder.paginate(cached, page, pageSize)
+                    return Futures.immediateFuture(LibraryResult.ofItemList(ImmutableList.copyOf(paged), params))
                 }
                 val future = SettableFuture.create<LibraryResult<ImmutableList<MediaItem>>>()
                 serviceScope.launch {
-                    val isCar = browser.packageName.lowercase(Locale.ROOT).let { it.contains("gearhead") || it.contains("car") }
-                    val results = performAutoLibrarySearch(query, playablePodcastsForAppSearch = !isCar)
+                    val results = MajsterAutoCatalogBuilder.performAutoLibrarySearch(this@PlaybackService, query)
                     searchResultsCache[key] = results
-                    future.set(LibraryResult.ofItemList(ImmutableList.copyOf(paginate(results, page, pageSize)), params))
+                    val paged = MajsterAutoCatalogBuilder.paginate(results, page, pageSize)
+                    future.set(LibraryResult.ofItemList(ImmutableList.copyOf(paged), params))
                 }
                 return future
             }
@@ -693,45 +659,58 @@ class PlaybackService : MediaLibraryService() {
             .build()
 
         RadioCommander.onAutoCatalogChanged = {
-            mainHandler.post { updateFavoriteLayoutAndNotifyBrowsers() }
+            mainHandler.post { updateCockpitLayoutAndNotifyBrowsers() }
         }
         RadioCommander.onLiveMetadataChanged = {
             mainHandler.post { forwardingPlayer.notifyLiveMetadataChanged() }
         }
-    }
-
-    private fun encodePodcastChannelToken(p: PodcastPreset): String {
-        OnlineCatalogRepository.registerPodcast(p)
-        return listOf(p.name, p.rssUrls.firstOrNull().orEmpty(), p.artworkUrl, p.itunesId)
-            .joinToString("|") { URLEncoder.encode(it, "UTF-8") }
-    }
-
-    private fun decodePodcastChannelId(token: String): PodcastPreset {
-        if (!token.contains("|")) {
-            return OnlineCatalogRepository.findPodcastByName(this, token)
-                ?: OnlineCatalogRepository.buildDynamicPodcastPreset(token, "Polski Podcast", "")
+        MajsterCarTelemetryAndBookmarks.onTelemetryChangedForHud = {
+            mainHandler.post { forwardingPlayer.notifyLiveMetadataChanged() }
         }
-        val parts = token.split("|")
-        val name = URLDecoder.decode(parts.getOrNull(0).orEmpty(), "UTF-8").ifBlank { "Podcast" }
-        val rss = URLDecoder.decode(parts.getOrNull(1).orEmpty(), "UTF-8")
-        val art = URLDecoder.decode(parts.getOrNull(2).orEmpty(), "UTF-8")
-        val id = URLDecoder.decode(parts.getOrNull(3).orEmpty(), "UTF-8")
-        OnlineCatalogRepository.findPodcastByName(this, name)?.let { existing ->
-            if (existing.rssUrls.isNotEmpty() || existing.itunesId.isNotBlank() || rss.isBlank()) return existing
-        }
-        return OnlineCatalogRepository.buildDynamicPodcastPreset(name, "Polski Podcast", rss, art, id).also {
-            OnlineCatalogRepository.registerPodcast(it)
+        MajsterCarCoPilotEngine.onHudStateChanged = {
+            mainHandler.post {
+                updateCockpitLayoutAndNotifyBrowsers()
+                forwardingPlayer.notifyLiveMetadataChanged()
+            }
         }
     }
 
-    private fun paginate(list: List<MediaItem>, page: Int, pageSize: Int): List<MediaItem> {
-        if (pageSize <= 0) return list
-        val from = (page.coerceAtLeast(0) * pageSize).coerceAtMost(list.size)
-        val to = (from + pageSize).coerceAtMost(list.size)
-        return list.subList(from, to)
+    private fun isCarControllerPkg(pkg: String): Boolean {
+        val low = pkg.lowercase(Locale.ROOT)
+        return low.contains("gearhead") || low.contains("car") || low.contains("automotive")
     }
 
-    private fun buildFavoriteCommandLayout(): List<CommandButton> {
+    /**
+     * Buduje pasek przycisków ekranu odtwarzania w Android Auto:
+     * 1. [ 🎙 JOI ] — bezpośrednie wywołanie głosowej Joi 3.0 bez pośrednictwa Asystenta Google,
+     * 2. [ ⏭ ANTY-REKLAMA ] — przeskok bloku reklamowego na stację z muzyką i powrót po 3,5 min,
+     * 3. [ ★ ZAKŁADKA ] — zapisanie myśli (-15 s) / piosenki z wysokością m n.p.m. i GPS,
+     * 4. [ ☆ ULUBIONE ] — dodanie/usunięcie stacji lub podcastu z Ulubionych.
+     */
+    private fun buildCockpitCommandLayout(): List<CommandButton> {
+        val joiActive = JoiAssistant.isSessionActive || JoiAssistant.isListening || JoiAssistant.isSpeaking
+        val joiBtn = CommandButton.Builder()
+            .setSessionCommand(SessionCommand(ACTION_TRIGGER_JOI_AUTO, Bundle.EMPTY))
+            .setDisplayName(if (joiActive) "Zatrzymaj Joi" else "Zapytaj Joi")
+            .setIconResId(android.R.drawable.ic_btn_speak_now)
+            .setEnabled(true)
+            .build()
+
+        val antiAdActive = MajsterCarCoPilotEngine.antiAdRemainingSec > 0
+        val antiAdBtn = CommandButton.Builder()
+            .setSessionCommand(SessionCommand(ACTION_ANTI_AD_AUTO, Bundle.EMPTY))
+            .setDisplayName(if (antiAdActive) "Wróć na stację" else "Anty-Reklama")
+            .setIconResId(if (antiAdActive) android.R.drawable.ic_menu_revert else android.R.drawable.ic_media_ff)
+            .setEnabled(true)
+            .build()
+
+        val bookmarkBtn = CommandButton.Builder()
+            .setSessionCommand(SessionCommand(ACTION_SAVE_BOOKMARK_AUTO, Bundle.EMPTY))
+            .setDisplayName("Zakładka z trasy")
+            .setIconResId(android.R.drawable.ic_menu_myplaces)
+            .setEnabled(true)
+            .build()
+
         val isFav = RadioCommander.isCurrentItemFavorite(this)
         val starBtn = CommandButton.Builder()
             .setSessionCommand(SessionCommand(ACTION_TOGGLE_FAVORITE_AUTO, Bundle.EMPTY))
@@ -739,162 +718,151 @@ class PlaybackService : MediaLibraryService() {
             .setIconResId(if (isFav) android.R.drawable.btn_star_big_on else android.R.drawable.btn_star_big_off)
             .setEnabled(true)
             .build()
-        return listOf(starBtn)
+
+        return listOf(joiBtn, antiAdBtn, bookmarkBtn, starBtn)
     }
 
-    private fun updateFavoriteLayoutAndNotifyBrowsers() {
+    private fun updateCockpitLayoutAndNotifyBrowsers() {
         val s = mediaLibrarySession ?: return
         runCatching {
-            s.setCustomLayout(buildFavoriteCommandLayout())
-            s.notifyChildrenChanged(TAB_FAV_RADIOS, Int.MAX_VALUE, null)
-            s.notifyChildrenChanged(TAB_RECENT_RADIOS, Int.MAX_VALUE, null)
-            s.notifyChildrenChanged(POD_SUB_FAVORITES, Int.MAX_VALUE, null)
-            s.notifyChildrenChanged(POD_SUB_OFFLINE, Int.MAX_VALUE, null)
-            s.notifyChildrenChanged(POD_SUB_RECENT, Int.MAX_VALUE, null)
+            s.setCustomLayout(buildCockpitCommandLayout())
+            s.notifyChildrenChanged(MajsterAutoCatalogBuilder.TAB_FAV_RADIOS, Int.MAX_VALUE, null)
+            s.notifyChildrenChanged(MajsterAutoCatalogBuilder.TAB_COCKPIT_2049, Int.MAX_VALUE, null)
+            s.notifyChildrenChanged(MajsterAutoCatalogBuilder.COCKPIT_BOOKMARKS, Int.MAX_VALUE, null)
+            s.notifyChildrenChanged(MajsterAutoCatalogBuilder.TAB_RECENT_RADIOS, Int.MAX_VALUE, null)
+            s.notifyChildrenChanged(MajsterAutoCatalogBuilder.POD_SUB_FAVORITES, Int.MAX_VALUE, null)
+            s.notifyChildrenChanged(MajsterAutoCatalogBuilder.POD_SUB_OFFLINE, Int.MAX_VALUE, null)
+            s.notifyChildrenChanged(MajsterAutoCatalogBuilder.POD_SUB_RECENT, Int.MAX_VALUE, null)
         }
     }
 
-    private fun performAutoLibrarySearch(
-        rawQuery: String,
-        @Suppress("UNUSED_PARAMETER") playablePodcastsForAppSearch: Boolean
-    ): List<MediaItem> {
-        val q = rawQuery.trim()
-        val norm = normalizePl(q)
-        if (norm.isBlank()) {
-            return Catalog.radios.take(8).map { buildRadioPlayableItem(it, groupTitle = "Stacje radiowe") }
-        }
-        val out = mutableListOf<MediaItem>()
-
-        Catalog.radios.filter { r ->
-            normalizePl(r.name).contains(norm) || normalizePl(r.subtitle).contains(norm) ||
-                r.keywords.any { it.contains(norm) || norm.contains(it) }
-        }.forEach { out.add(buildRadioPlayableItem(it, groupTitle = "Stacje radiowe")) }
-
-        RadioCommander.searchRadioBrowserStations(q, limit = 16).forEach { hit ->
-            val exists = out.any { normalizePl(it.mediaMetadata.title?.toString()) == normalizePl(hit.name) }
-            if (!exists) {
-                out.add(buildOnlineRadioPlayableItem(hit.name, hit.subtitle, hit.streamUrl, hit.artworkUrl, groupTitle = "Stacje radiowe"))
+    private fun buildSyncFolderChildren(parentId: String): List<MediaItem> {
+        val items = mutableListOf<MediaItem>()
+        when (parentId) {
+            MajsterAutoCatalogBuilder.ROOT_ID -> items.addAll(MajsterAutoCatalogBuilder.buildRootTabs(this))
+            MajsterAutoCatalogBuilder.TAB_COCKPIT_2049 -> items.addAll(MajsterAutoCatalogBuilder.buildCockpit2049Subfolders(this))
+            MajsterAutoCatalogBuilder.COCKPIT_ROUTE_MATCH -> items.addAll(MajsterAutoCatalogBuilder.buildRouteDurationBuckets())
+            MajsterAutoCatalogBuilder.COCKPIT_BOOKMARKS -> items.addAll(MajsterAutoCatalogBuilder.buildRouteBookmarksItems(this))
+            MajsterAutoCatalogBuilder.TAB_FAV_RADIOS -> {
+                FavoritesAndRecentsStore.getFavoriteRadios(this).forEach { fav ->
+                    val preset = Catalog.radios.firstOrNull { it.name.equals(fav.name, ignoreCase = true) }
+                    if (preset != null) items.add(MajsterAutoCatalogBuilder.buildRadioPlayableItem(preset))
+                    else if (fav.streamUrl.startsWith("http")) {
+                        items.add(MajsterAutoCatalogBuilder.buildOnlineRadioPlayableItem(this, fav.name, fav.subtitle, fav.streamUrl, fav.artworkUrl))
+                    }
+                }
+            }
+            MajsterAutoCatalogBuilder.TAB_RECENT_RADIOS -> {
+                FavoritesAndRecentsStore.getRecentRadios(this).forEach { rec ->
+                    val preset = Catalog.radios.firstOrNull { it.name.equals(rec.name, ignoreCase = true) }
+                    if (preset != null) items.add(MajsterAutoCatalogBuilder.buildRadioPlayableItem(preset))
+                    else if (rec.streamUrl.startsWith("http")) {
+                        items.add(MajsterAutoCatalogBuilder.buildOnlineRadioPlayableItem(this, rec.name, rec.subtitle, rec.streamUrl, rec.artworkUrl))
+                    }
+                }
+            }
+            MajsterAutoCatalogBuilder.TAB_ALL_RADIOS -> {
+                val topIcon = CarArtGenerator.getTabIconPngBytes(CarArtGenerator.ICON_TOP)
+                val radioIcon = CarArtGenerator.getTabIconPngBytes(CarArtGenerator.ICON_RADIO)
+                OnlineCatalogRepository.radioCategories.forEachIndexed { idx, cat ->
+                    items.add(
+                        MajsterAutoCatalogBuilder.browsableTabOrFolder(
+                            "radio_cat:${cat.id}", cat.title, cat.subtitle,
+                            MediaMetadata.MEDIA_TYPE_FOLDER_RADIO_STATIONS,
+                            MajsterAutoCatalogBuilder.STYLE_GRID, MajsterAutoCatalogBuilder.STYLE_GRID,
+                            if (idx == 0) topIcon else radioIcon,
+                            "Katalogi Polskich Stacji Online"
+                        )
+                    )
+                }
+                Catalog.radios.sortedBy { normalizePl(it.name.removePrefix("Radio ").trim()) }.forEach { r ->
+                    items.add(MajsterAutoCatalogBuilder.buildRadioPlayableItem(r, groupTitle = "Polecane Stacje A–Z"))
+                }
+            }
+            MajsterAutoCatalogBuilder.TAB_PODCASTS_ROOT -> {
+                val favIcon = CarArtGenerator.getTabIconPngBytes(CarArtGenerator.ICON_STAR)
+                val offlineIcon = CarArtGenerator.getTabIconPngBytes(CarArtGenerator.ICON_OFFLINE)
+                val recentIcon = CarArtGenerator.getTabIconPngBytes(CarArtGenerator.ICON_RECENT)
+                val catalogIcon = CarArtGenerator.getTabIconPngBytes(CarArtGenerator.ICON_CATALOG)
+                val favCount = FavoritesAndRecentsStore.getFavoritePodcastsList(this).size
+                val offlineCount = MajsterOfflineStore.getAllEntries(this).size
+                val savedCount = PodcastHistoryStore.getAll(this).size
+                items.add(MajsterAutoCatalogBuilder.browsableTabOrFolder(MajsterAutoCatalogBuilder.POD_SUB_FAVORITES, "Ulubione", "Ulubione kanały podcastów ($favCount)", MediaMetadata.MEDIA_TYPE_FOLDER_PODCASTS, MajsterAutoCatalogBuilder.STYLE_GRID, MajsterAutoCatalogBuilder.STYLE_LIST, favIcon))
+                items.add(MajsterAutoCatalogBuilder.browsableTabOrFolder(MajsterAutoCatalogBuilder.POD_SUB_OFFLINE, "Offline", if (offlineCount > 0) "Pobrane odcinki bez sieci ($offlineCount)" else "Brak pobranych odcinków", MediaMetadata.MEDIA_TYPE_FOLDER_PODCASTS, MajsterAutoCatalogBuilder.STYLE_LIST, MajsterAutoCatalogBuilder.STYLE_LIST, offlineIcon))
+                items.add(MajsterAutoCatalogBuilder.browsableTabOrFolder(MajsterAutoCatalogBuilder.POD_SUB_RECENT, "Ostatnio", if (savedCount > 0) "Wznów słuchane odcinki ($savedCount)" else "Ostatnio słuchane odcinki", MediaMetadata.MEDIA_TYPE_FOLDER_PODCASTS, MajsterAutoCatalogBuilder.STYLE_LIST, MajsterAutoCatalogBuilder.STYLE_LIST, recentIcon))
+                items.add(MajsterAutoCatalogBuilder.browsableTabOrFolder(MajsterAutoCatalogBuilder.POD_SUB_CATALOG, "Katalog", "Polskie rankingi i kategorie tematyczne", MediaMetadata.MEDIA_TYPE_FOLDER_PODCASTS, MajsterAutoCatalogBuilder.STYLE_LIST, MajsterAutoCatalogBuilder.STYLE_LIST, catalogIcon))
+            }
+            MajsterAutoCatalogBuilder.POD_SUB_FAVORITES -> {
+                FavoritesAndRecentsStore.getFavoritePodcastsList(this).forEach { p ->
+                    items.add(MajsterAutoCatalogBuilder.buildPodcastChannelBrowsableItem(this, p))
+                }
+            }
+            MajsterAutoCatalogBuilder.POD_SUB_OFFLINE -> {
+                MajsterOfflineStore.getAllEntries(this).forEachIndexed { idx, entry ->
+                    val saved = PodcastHistoryStore.getForEpisode(this, entry.audioUrl, entry.episodeTitle)
+                    val statusTag = when {
+                        saved?.isCompleted == true -> "✓ Ukończono"
+                        saved != null && saved.positionMs > 10_000L -> "↺ od ${(saved.positionMs / 60_000L).coerceAtLeast(1L)} min"
+                        else -> MajsterOfflineStore.formatSizeMb(entry.fileSizeBytes)
+                    }
+                    val art = OnlineArtworkCache.getCachedBytes(this, entry.artworkUrl)
+                        ?: CarArtGenerator.getPngBytes("OFF_${entry.podcastName}", entry.podcastName.take(8).uppercase(Locale.ROOT), "OFFLINE", "#1E293B", "#0F172A", entry.accentHex)
+                    val meta = MediaMetadata.Builder()
+                        .setTitle(entry.episodeTitle)
+                        .setArtist(entry.podcastName)
+                        .setSubtitle("⬇ ${entry.podcastName} • $statusTag")
+                        .setDescription(entry.description)
+                        .setArtworkData(art, MediaMetadata.PICTURE_TYPE_FRONT_COVER)
+                        .setExtras(Bundle().apply { putBoolean("is_podcast", true) })
+                        .setIsBrowsable(false)
+                        .setIsPlayable(true)
+                        .build()
+                    items.add(MediaItem.Builder().setMediaId("offline_ep:$idx").setMediaMetadata(meta).build())
+                }
+            }
+            MajsterAutoCatalogBuilder.POD_SUB_RECENT -> {
+                val savedList = PodcastHistoryStore.getAll(this).take(25)
+                if (savedList.isNotEmpty()) {
+                    savedList.forEachIndexed { idx, s ->
+                        val min = (s.positionMs / 60000L).coerceAtLeast(1L)
+                        val subLabel = if (s.isCompleted) "${s.podcastName} • ✓ Ukończono" else "${s.podcastName} • ↺ od $min min"
+                        val matchedPod = OnlineCatalogRepository.findPodcastByName(this, s.podcastName)
+                        val httpsArt = s.artworkUrl.ifBlank { matchedPod?.artworkUrl.orEmpty() }.takeIf { it.startsWith("https://") }
+                        val art = (if (httpsArt != null) OnlineArtworkCache.getCachedBytes(this, httpsArt) else null)
+                            ?: matchedPod?.let { CarArtGenerator.getPodcastLogoBytes(it) }
+                            ?: CarArtGenerator.getPngBytes("HIST_${s.podcastName}", s.podcastName.take(8).uppercase(Locale.ROOT), "WZNÓW", "#1E293B", "#0F172A", s.accentHex)
+                        val meta = MediaMetadata.Builder()
+                            .setTitle(s.episodeTitle)
+                            .setArtist(s.podcastName)
+                            .setSubtitle(subLabel)
+                            .setArtworkData(art, MediaMetadata.PICTURE_TYPE_FRONT_COVER)
+                            .setExtras(Bundle().apply { putBoolean("is_podcast", true) })
+                            .setIsBrowsable(false)
+                            .setIsPlayable(true)
+                            .build()
+                        items.add(MediaItem.Builder().setMediaId("saved:$idx").setMediaMetadata(meta).build())
+                    }
+                } else {
+                    Catalog.podcasts.take(6).forEach { p -> items.add(MajsterAutoCatalogBuilder.buildPodcastChannelBrowsableItem(this, p)) }
+                }
+            }
+            MajsterAutoCatalogBuilder.POD_SUB_CATALOG -> {
+                val topIcon = CarArtGenerator.getTabIconPngBytes(CarArtGenerator.ICON_TOP)
+                val podIcon = CarArtGenerator.getTabIconPngBytes(CarArtGenerator.ICON_PODCAST)
+                OnlineCatalogRepository.podcastCategories.forEachIndexed { idx, cat ->
+                    items.add(
+                        MajsterAutoCatalogBuilder.browsableTabOrFolder(
+                            "pod_cat:${cat.id}", cat.title, cat.subtitle,
+                            MediaMetadata.MEDIA_TYPE_FOLDER_PODCASTS,
+                            MajsterAutoCatalogBuilder.STYLE_GRID, MajsterAutoCatalogBuilder.STYLE_LIST,
+                            if (idx == 0) topIcon else podIcon,
+                            "Polskie Podcasty — Kategorie"
+                        )
+                    )
+                }
             }
         }
-
-        Catalog.podcasts.filter { p ->
-            normalizePl(p.name).contains(norm) || normalizePl(p.subtitle).contains(norm) ||
-                p.keywords.any { it.contains(norm) || norm.contains(it) }
-        }.forEach { p -> out.add(buildPodcastChannelBrowsableItem(p, groupTitle = "Polskie Podcasty")) }
-
-        OnlineCatalogRepository.searchItunesPodcastsOnline(q, limit = 16, strictPolishOnly = true).forEach { pod ->
-            val exists = out.any { normalizePl(it.mediaMetadata.title?.toString()) == normalizePl(pod.name) }
-            if (!exists) {
-                out.add(buildPodcastChannelBrowsableItem(pod, groupTitle = "Polskie Podcasty"))
-            }
-        }
-
-        OnlineArtworkCache.prefetchUrlsInBackground(this, out.mapNotNull { it.mediaMetadata.artworkUri?.toString() })
-        return out.take(40)
-    }
-
-    private fun buildRadioPlayableItem(r: RadioPreset, groupTitle: String? = null): MediaItem {
-        val art = CarArtGenerator.getRadioLogoBytes(r)
-        val extras = Bundle().apply {
-            putBoolean("is_podcast", false)
-            if (!groupTitle.isNullOrBlank()) putString(EXTRA_GROUP_TITLE_HINT, groupTitle)
-        }
-        val meta = MediaMetadata.Builder()
-            .setTitle(r.name)
-            .setSubtitle(r.subtitle)
-            .setArtworkData(art, MediaMetadata.PICTURE_TYPE_FRONT_COVER)
-            .setExtras(extras)
-            .setIsBrowsable(false)
-            .setIsPlayable(true)
-        return MediaItem.Builder().setMediaId("radio:${r.name}").setMediaMetadata(meta.build()).build()
-    }
-
-    private fun buildOnlineRadioPlayableItem(
-        name: String,
-        subtitle: String,
-        streamUrl: String,
-        artworkUrl: String = "",
-        groupTitle: String? = null
-    ): MediaItem {
-        val encName = URLEncoder.encode(name, "UTF-8")
-        val encSub = URLEncoder.encode(subtitle, "UTF-8")
-        val encUrl = URLEncoder.encode(streamUrl, "UTF-8")
-        val encArt = URLEncoder.encode(artworkUrl, "UTF-8")
-        val extras = Bundle().apply {
-            putBoolean("is_podcast", false)
-            if (!groupTitle.isNullOrBlank()) putString(EXTRA_GROUP_TITLE_HINT, groupTitle)
-        }
-        val meta = MediaMetadata.Builder()
-            .setTitle(name)
-            .setSubtitle(subtitle.ifBlank { "Polskie Radio Online" })
-            .setExtras(extras)
-            .setIsBrowsable(false)
-            .setIsPlayable(true)
-        val cachedBytes = OnlineArtworkCache.getCachedBytes(this, artworkUrl)
-        when {
-            cachedBytes != null -> {
-                meta.setArtworkData(cachedBytes, MediaMetadata.PICTURE_TYPE_FRONT_COVER)
-                if (artworkUrl.startsWith("https://")) meta.setArtworkUri(Uri.parse(artworkUrl))
-            }
-            artworkUrl.startsWith("https://") -> meta.setArtworkUri(Uri.parse(artworkUrl))
-            else -> meta.setArtworkData(CarArtGenerator.getOnlineStationFallbackBytes(name), MediaMetadata.PICTURE_TYPE_FRONT_COVER)
-        }
-        return MediaItem.Builder().setMediaId("online_radio:$encName:::$encSub:::$encUrl:::$encArt").setMediaMetadata(meta.build()).build()
-    }
-
-    private fun buildPodcastChannelBrowsableItem(p: PodcastPreset, groupTitle: String? = null): MediaItem {
-        val extras = Bundle().apply {
-            putBoolean("is_podcast", true)
-            putInt(EXTRA_PLAYABLE_HINT, STYLE_LIST)
-            if (!groupTitle.isNullOrBlank()) putString(EXTRA_GROUP_TITLE_HINT, groupTitle)
-        }
-        val meta = MediaMetadata.Builder()
-            .setTitle(p.name)
-            .setSubtitle(p.subtitle)
-            .setIsBrowsable(true)
-            .setIsPlayable(false)
-            .setExtras(extras)
-        val cachedBytes = OnlineArtworkCache.getCachedBytes(this, p.artworkUrl)
-        when {
-            cachedBytes != null -> {
-                meta.setArtworkData(cachedBytes, MediaMetadata.PICTURE_TYPE_FRONT_COVER)
-                if (p.artworkUrl.startsWith("https://")) meta.setArtworkUri(Uri.parse(p.artworkUrl))
-            }
-            p.artworkUrl.startsWith("https://") -> meta.setArtworkUri(Uri.parse(p.artworkUrl))
-            else -> meta.setArtworkData(CarArtGenerator.getPodcastLogoBytes(p), MediaMetadata.PICTURE_TYPE_FRONT_COVER)
-        }
-        return MediaItem.Builder().setMediaId("pod_chan:${encodePodcastChannelToken(p)}").setMediaMetadata(meta.build()).build()
-    }
-
-    private fun browsableTabOrFolder(
-        id: String,
-        title: String,
-        sub: String,
-        mediaType: Int,
-        browsableChildStyle: Int,
-        playableChildStyle: Int,
-        artBytes: ByteArray,
-        groupTitle: String? = null
-    ): MediaItem {
-        val extras = Bundle().apply {
-            putInt(EXTRA_BROWSABLE_HINT, browsableChildStyle)
-            putInt(EXTRA_PLAYABLE_HINT, playableChildStyle)
-            if (!groupTitle.isNullOrBlank()) putString(EXTRA_GROUP_TITLE_HINT, groupTitle)
-        }
-        return MediaItem.Builder()
-            .setMediaId(id)
-            .setMediaMetadata(
-                MediaMetadata.Builder()
-                    .setTitle(title)
-                    .setSubtitle(sub)
-                    .setMediaType(mediaType)
-                    .setArtworkData(artBytes, MediaMetadata.PICTURE_TYPE_FRONT_COVER)
-                    .setIsBrowsable(true)
-                    .setIsPlayable(false)
-                    .setExtras(extras)
-                    .build()
-            )
-            .build()
+        return items
     }
 
     private suspend fun resolveRequestedMediaItem(req: MediaItem): Pair<MediaItem, Long> {
@@ -903,6 +871,30 @@ class PlaybackService : MediaLibraryService() {
         return try {
             when {
                 !searchQuery.isNullOrBlank() -> resolveVoiceSearchForAuto(searchQuery)
+                id.startsWith("car_bm:") -> {
+                    val bmId = id.removePrefix("car_bm:")
+                    val bm = MajsterCarTelemetryAndBookmarks.getAllBookmarks(this).firstOrNull { it.id == bmId }
+                    if (bm != null && bm.isPodcast && bm.audioUrl.isNotBlank()) {
+                        val preset = OnlineCatalogRepository.resolveOrBuildPodcastPreset(this, bm.channelName, bm.artworkUrl)
+                        val ep = EpisodeItem(bm.itemTitle, bm.audioUrl, bm.telemetryTag, "", bm.telemetryTag, bm.durationMs, bm.artworkUrl)
+                        PodcastHistoryStore.saveProgress(this, preset.name, ep.title, ep.audioUrl, bm.resumePositionMs, bm.durationMs, bm.artworkUrl)
+                        val pair = RadioCommander.preparePodcastStateForAuto(preset, ep)
+                        pair.first to bm.resumePositionMs.coerceAtLeast(pair.second)
+                    } else if (bm != null) {
+                        val preset = Catalog.radios.firstOrNull { it.name.equals(bm.channelName, ignoreCase = true) } ?: Catalog.radios.first()
+                        withContext(Dispatchers.Main) { RadioCommander.prepareRadioStateForAuto(preset) to 0L }
+                    } else {
+                        withContext(Dispatchers.Main) { RadioCommander.prepareRadioStateForAuto(Catalog.radios.first()) to 0L }
+                    }
+                }
+                id.startsWith("route_ep:") -> {
+                    val parts = id.removePrefix("route_ep:").split(":::")
+                    val preset = MajsterAutoCatalogBuilder.decodePodcastChannelId(this, parts.getOrNull(0).orEmpty())
+                    val audioUrl = URLDecoder.decode(parts.getOrNull(1).orEmpty(), "UTF-8")
+                    val title = URLDecoder.decode(parts.getOrNull(2).orEmpty(), "UTF-8").ifBlank { "Odcinek" }
+                    val durMs = parts.getOrNull(3)?.toLongOrNull() ?: 0L
+                    RadioCommander.preparePodcastStateForAuto(preset, EpisodeItem(title, audioUrl, durationMs = durMs, artworkUrl = preset.artworkUrl))
+                }
                 id.startsWith("radio:") -> {
                     val name = id.removePrefix("radio:")
                     val preset = Catalog.radios.firstOrNull { it.name == name } ?: Catalog.radios.first()
@@ -918,7 +910,7 @@ class PlaybackService : MediaLibraryService() {
                     else withContext(Dispatchers.Main) { RadioCommander.prepareRadioStateForAuto(Catalog.radios.first()) to 0L }
                 }
                 id.startsWith("pod_latest:") -> {
-                    val preset = decodePodcastChannelId(id.removePrefix("pod_latest:"))
+                    val preset = MajsterAutoCatalogBuilder.decodePodcastChannelId(this, id.removePrefix("pod_latest:"))
                     val eps = RadioCommander.fetchPodcastEpisodesList(preset)
                     if (eps.isNotEmpty()) RadioCommander.preparePodcastStateForAuto(preset, eps.first())
                     else withContext(Dispatchers.Main) { RadioCommander.prepareRadioStateForAuto(Catalog.radios.first()) to 0L }
@@ -927,7 +919,7 @@ class PlaybackService : MediaLibraryService() {
                     val payload = id.removePrefix("pod_ep:")
                     val chanToken = payload.substringBefore(":::")
                     val epIdx = payload.substringAfter(":::", "0").toIntOrNull() ?: 0
-                    val preset = decodePodcastChannelId(chanToken)
+                    val preset = MajsterAutoCatalogBuilder.decodePodcastChannelId(this, chanToken)
                     val eps = RadioCommander.fetchPodcastEpisodesList(preset)
                     val ep = eps.getOrNull(epIdx) ?: eps.firstOrNull()
                     if (ep != null) RadioCommander.preparePodcastStateForAuto(preset, ep)
@@ -935,26 +927,21 @@ class PlaybackService : MediaLibraryService() {
                 }
                 id.startsWith("offline_ep:") -> {
                     val idx = id.removePrefix("offline_ep:").toIntOrNull() ?: 0
-                    val entry = MajsterOfflineStore.getAllEntries(this@PlaybackService).getOrNull(idx)
+                    val entry = MajsterOfflineStore.getAllEntries(this).getOrNull(idx)
                     if (entry != null) {
                         val preset = OnlineCatalogRepository.resolveOrBuildPodcastPreset(
-                            this@PlaybackService,
-                            entry.podcastName,
-                            entry.artworkUrl,
-                            entry.rssUrl,
-                            entry.itunesId
+                            this, entry.podcastName, entry.artworkUrl, entry.rssUrl, entry.itunesId
                         )
                         RadioCommander.preparePodcastStateForAuto(preset, entry.toEpisodeItem())
                     } else withContext(Dispatchers.Main) { RadioCommander.prepareRadioStateForAuto(Catalog.radios.first()) to 0L }
                 }
                 id.startsWith("saved:") -> {
                     val idx = id.removePrefix("saved:").toIntOrNull() ?: 0
-                    val s = PodcastHistoryStore.getAll(this@PlaybackService).getOrNull(idx)
+                    val s = PodcastHistoryStore.getAll(this).getOrNull(idx)
                     if (s != null) {
-                        val preset = OnlineCatalogRepository.resolveOrBuildPodcastPreset(this@PlaybackService, s.podcastName, s.artworkUrl)
+                        val preset = OnlineCatalogRepository.resolveOrBuildPodcastPreset(this, s.podcastName, s.artworkUrl)
                         RadioCommander.preparePodcastStateForAuto(
-                            preset,
-                            EpisodeItem(s.episodeTitle, s.audioUrl, durationMs = s.durationMs, artworkUrl = s.artworkUrl)
+                            preset, EpisodeItem(s.episodeTitle, s.audioUrl, durationMs = s.durationMs, artworkUrl = s.artworkUrl)
                         )
                     } else withContext(Dispatchers.Main) { RadioCommander.prepareRadioStateForAuto(Catalog.radios.first()) to 0L }
                 }
@@ -967,33 +954,21 @@ class PlaybackService : MediaLibraryService() {
 
     private suspend fun resolveVoiceSearchForAuto(query: String): Pair<MediaItem, Long> {
         val norm = normalizePl(query)
-        val cleanTarget = norm.replace("wlacz", "")
-            .replace("odtworz", "")
-            .replace("posluchaj", "")
-            .replace("podcast", "")
-            .replace("radio", "")
-            .trim()
-            .ifBlank { norm }
+        val cleanTarget = norm.replace("wlacz", "").replace("odtworz", "")
+            .replace("posluchaj", "").replace("podcast", "").replace("radio", "")
+            .trim().ifBlank { norm }
 
         if (norm.contains("podcast") ||
             Catalog.podcasts.any { normalizePl(it.name).contains(cleanTarget) || it.keywords.any { k -> cleanTarget.contains(k) } }
         ) {
-            val knownPods = OnlineCatalogRepository.getAllKnownPodcastsMerged(this)
-            val preset = knownPods.firstOrNull { p ->
+            val preset = OnlineCatalogRepository.getAllKnownPodcastsMerged(this).firstOrNull { p ->
                 normalizePl(p.name).contains(cleanTarget) || p.keywords.any { cleanTarget.contains(it) }
             } ?: OnlineCatalogRepository.searchItunesPodcastsOnline(cleanTarget, limit = 3, strictPolishOnly = true).firstOrNull()
 
             if (preset != null) {
-                val latestSaved = PodcastHistoryStore.getLatestForPodcast(this, preset.name)
-                if (latestSaved != null) {
+                PodcastHistoryStore.getLatestForPodcast(this, preset.name)?.let { latestSaved ->
                     return RadioCommander.preparePodcastStateForAuto(
-                        preset,
-                        EpisodeItem(
-                            title = latestSaved.episodeTitle,
-                            audioUrl = latestSaved.audioUrl,
-                            durationMs = latestSaved.durationMs,
-                            artworkUrl = latestSaved.artworkUrl
-                        )
+                        preset, EpisodeItem(latestSaved.episodeTitle, latestSaved.audioUrl, durationMs = latestSaved.durationMs, artworkUrl = latestSaved.artworkUrl)
                     )
                 }
                 val eps = RadioCommander.fetchPodcastEpisodesList(preset)
@@ -1021,6 +996,9 @@ class PlaybackService : MediaLibraryService() {
     override fun onDestroy() {
         RadioCommander.onAutoCatalogChanged = null
         RadioCommander.onLiveMetadataChanged = null
+        MajsterCarTelemetryAndBookmarks.onTelemetryChangedForHud = null
+        MajsterCarCoPilotEngine.onHudStateChanged = null
+        MajsterCarCoPilotEngine.onCarDisconnected()
         mediaLibrarySession?.run {
             release()
             mediaLibrarySession = null
