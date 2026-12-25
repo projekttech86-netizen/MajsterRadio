@@ -6,9 +6,9 @@ import android.media.AudioFormat
 import android.media.AudioTrack
 import android.os.Handler
 import android.os.Looper
-import android.os.SystemClock
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -51,16 +51,18 @@ data class CarRoutePodcastFit(
 )
 
 /**
- * Silnik Co-Pilota K-2049 dla Android Auto:
- * 1. Sekwencja startowa „K-2049 Ignition” (akord Spinnera + powitanie Joi po podłączeniu auta).
- * 2. „⏭ Anty-Reklama” — skok na polską stację, gdzie gra muzyka (bez reklam) + powrót po 3,5 min.
- * 3. „Zero Ciszy w Tunelu i Lesie” — automatyczny fallback na pobrany podcast Offline i powrót online.
+ * Silnik Co-Pilota K-2049 dla Android Auto (wersja z poprawką wątku Media3 i trwałym Ignition):
+ * 1. Sekwencja startowa „K-2049 Ignition” (zapis cooldownu w SharedPreferences).
+ * 2. „⏭ Anty-Reklama” — skok na polską stację z muzyką w RDS + powrót po 3,5 min.
+ * 3. „Zero Ciszy w Tunelu i Lesie” — bezpieczny odczyt ExoPlayer wyłącznie na wątku Main.
  * 4. Skaner „🟢 Teraz na antenie (Live RDS)” oraz filtr „⏱ Dopasuj do trasy”.
  */
 object MajsterCarCoPilotEngine {
 
+    private const val PREF_COPILOT = "k2049_car_copilot_state_v1"
+    private const val KEY_LAST_IGNITION_MS = "last_ignition_wall_ms"
     private const val ANTI_AD_DURATION_SEC = 210 // 3,5 minuty
-    private const val IGNITION_COOLDOWN_MS = 25L * 60L * 1000L
+    private const val IGNITION_COOLDOWN_MS = 30L * 60L * 1000L
     private const val LIVE_RADAR_CACHE_TTL_MS = 35_000L
 
     private data class SavedStationSnapshot(
@@ -71,7 +73,9 @@ object MajsterCarCoPilotEngine {
         val preset: RadioPreset?
     )
 
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val safeErrorHandler = CoroutineExceptionHandler { _, _ -> }
+    private val mainScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate + safeErrorHandler)
+    private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO + safeErrorHandler)
     private val mainHandler = Handler(Looper.getMainLooper())
 
     @Volatile var isCarSessionConnected: Boolean = false
@@ -85,9 +89,9 @@ object MajsterCarCoPilotEngine {
 
     var onHudStateChanged: (() -> Unit)? = null
 
-    private var lastIgnitionRealtimeMs: Long = 0L
     private var antiAdOriginStation: SavedStationSnapshot? = null
     private var antiAdCountdownJob: Job? = null
+    private var bufferingCheckJob: Job? = null
 
     private var tunnelOriginStation: SavedStationSnapshot? = null
     private var tunnelMonitorJob: Job? = null
@@ -107,34 +111,46 @@ object MajsterCarCoPilotEngine {
 
         override fun onPlaybackStateChanged(playbackState: Int) {
             val ctx = RadioCommander.appContext ?: return
-            if (!isCarSessionConnected && !RadioCommander.isCarUiMode(ctx)) return
+            if (!isCarSessionConnected && !RadioCommander.isCarUiMode(ctx)) {
+                bufferingCheckJob?.cancel()
+                return
+            }
             if (playbackState == Player.STATE_BUFFERING && !RadioCommander.isPodcastMode) {
-                scope.launch {
+                bufferingCheckJob?.cancel()
+                // KLUCZOWE: mainScope gwarantuje odczyt ExoPlayer.playbackState na wątku głównym!
+                bufferingCheckJob = mainScope.launch {
                     delay(5_500L)
                     val p = RadioCommander.player
-                    if (p != null && p.playbackState == Player.STATE_BUFFERING && !RadioCommander.hasActiveInternet(ctx)) {
-                        withContext(Dispatchers.Main) {
-                            triggerTunnelOfflineFallback(ctx)
-                        }
+                    val stillBuffering = runCatching {
+                        p != null && p.playbackState == Player.STATE_BUFFERING
+                    }.getOrDefault(false)
+                    if (stillBuffering && !RadioCommander.hasActiveInternet(ctx)) {
+                        triggerTunnelOfflineFallback(ctx)
                     }
                 }
+            } else {
+                bufferingCheckJob?.cancel()
             }
         }
     }
 
     /**
-     * Podpina lekki strażnik błędu strumienia pod ExoPlayera dla trybu Tunel / Las.
+     * Podpina strażnik błędu strumienia pod ExoPlayera (zawsze na wątku głównym).
      */
     fun attachPlayerWatchdog(player: Player) {
-        if (attachedPlayer === player) return
-        attachedPlayer?.removeListener(playerWatchdogListener)
-        attachedPlayer = player
-        player.addListener(playerWatchdogListener)
+        mainHandler.post {
+            runCatching {
+                if (attachedPlayer === player) return@post
+                attachedPlayer?.removeListener(playerWatchdogListener)
+                attachedPlayer = player
+                player.addListener(playerWatchdogListener)
+            }
+        }
     }
 
     /**
-     * Wywoływane w momencie podłączenia Android Auto (Gearhead / Car controller).
-     * Uruchamia telemetrię GPS i (raz na trasę) filmową sekwencję „K-2049 Ignition”.
+     * Wywoływane przy podłączeniu Android Auto. Cooldown powitania jest trwale zapisywany
+     * w SharedPreferences, dzięki czemu nie zapętla się nawet po restarcie usługi.
      */
     fun onCarConnected(context: Context) {
         val app = context.applicationContext
@@ -142,16 +158,23 @@ object MajsterCarCoPilotEngine {
         isCarSessionConnected = true
         MajsterCarTelemetryAndBookmarks.startCarTelemetryIfPermitted(app)
 
-        val nowElapsed = SystemClock.elapsedRealtime()
-        if (!wasConnected && (lastIgnitionRealtimeMs == 0L || nowElapsed - lastIgnitionRealtimeMs > IGNITION_COOLDOWN_MS)) {
-            lastIgnitionRealtimeMs = nowElapsed
-            scope.launch {
+        if (wasConnected) return
+
+        val prefs = app.getSharedPreferences(PREF_COPILOT, Context.MODE_PRIVATE)
+        val lastWallMs = prefs.getLong(KEY_LAST_IGNITION_MS, 0L)
+        val nowWallMs = System.currentTimeMillis()
+
+        if (lastWallMs == 0L || nowWallMs - lastWallMs > IGNITION_COOLDOWN_MS) {
+            prefs.edit().putLong(KEY_LAST_IGNITION_MS, nowWallMs).apply()
+            ioScope.launch {
                 playSpinnerIgnitionChord()
-                delay(620L)
-                if (!RadioCommander.ttsMuted && !JoiAssistant.isSessionActive) {
-                    val greeting = buildIgnitionGreeting(app)
-                    withContext(Dispatchers.Main) {
-                        JoiAssistant.speak(app, greeting)
+                delay(650L)
+                withContext(Dispatchers.Main) {
+                    val alreadyPlayingMedia = runCatching {
+                        RadioCommander.player?.isPlaying == true
+                    }.getOrDefault(false)
+                    if (!RadioCommander.ttsMuted && !JoiAssistant.isSessionActive && !alreadyPlayingMedia) {
+                        JoiAssistant.speak(app, buildIgnitionGreeting(app))
                     }
                 }
             }
@@ -160,14 +183,12 @@ object MajsterCarCoPilotEngine {
 
     fun onCarDisconnected() {
         isCarSessionConnected = false
+        bufferingCheckJob?.cancel()
         MajsterCarTelemetryAndBookmarks.stopCarTelemetry()
     }
 
     /**
-     * Przycisk „⏭ Anty-Reklama”:
-     * - Gdy nieaktywny -> zapamiętuje bieżącą stację, szuka polskiej stacji z potwierdzoną muzyką
-     *   w RDS (bez bloku reklamowego) i uruchamia odliczanie 3:30 do automatycznego powrotu.
-     * - Gdy odliczanie już trwa -> natychmiast wraca na stację macierzystą.
+     * Przycisk „⏭ Anty-Reklama”: skok na stację z muzyką na 3,5 min lub natychmiastowy powrót.
      */
     fun toggleAntiAdJump(context: Context) {
         val app = context.applicationContext
@@ -192,11 +213,13 @@ object MajsterCarCoPilotEngine {
         antiAdRemainingSec = ANTI_AD_DURATION_SEC
         notifyHudChanged()
 
-        scope.launch {
+        ioScope.launch {
             val musicTarget = findPlayingMusicStationExcluding(app, origin.name)
             withContext(Dispatchers.Main) {
                 if (musicTarget != null) {
-                    val preset = Catalog.radios.firstOrNull { it.name.equals(musicTarget.stationName, ignoreCase = true) }
+                    val preset = Catalog.radios.firstOrNull {
+                        it.name.equals(musicTarget.stationName, ignoreCase = true)
+                    }
                     if (preset != null) {
                         RadioCommander.playRadioPreset(preset, speakConfirm = false)
                     } else {
@@ -220,7 +243,6 @@ object MajsterCarCoPilotEngine {
                     )
                 }
             }
-
             startAntiAdCountdown(app)
         }
     }
@@ -237,11 +259,11 @@ object MajsterCarCoPilotEngine {
 
     private fun startAntiAdCountdown(app: Context) {
         antiAdCountdownJob?.cancel()
-        antiAdCountdownJob = scope.launch {
+        antiAdCountdownJob = ioScope.launch {
             var rem = ANTI_AD_DURATION_SEC
             while (isActive && rem > 0) {
                 antiAdRemainingSec = rem
-                if (rem % 5 == 0 || rem <= 5) {
+                if (rem % 10 == 0 || rem <= 5) {
                     notifyHudChanged()
                 }
                 delay(1_000L)
@@ -261,10 +283,6 @@ object MajsterCarCoPilotEngine {
         }
     }
 
-    /**
-     * Tryb „Zero Ciszy w Tunelu i Lesie”: przełącza zerwane radio online na pobrany podcast Offline
-     * i automatycznie przywraca radio po odzyskaniu stabilnego zasięgu.
-     */
     private fun triggerTunnelOfflineFallback(context: Context) {
         if (tunnelFallbackActive) return
         val app = context.applicationContext
@@ -287,7 +305,7 @@ object MajsterCarCoPilotEngine {
         JoiAssistant.speak(app, "Brak zasięgu na trasie. Włączam pobrany odcinek ${preset.name}.")
 
         tunnelMonitorJob?.cancel()
-        tunnelMonitorJob = scope.launch {
+        tunnelMonitorJob = ioScope.launch {
             var stableOnlineChecks = 0
             while (isActive && tunnelFallbackActive) {
                 delay(6_000L)
@@ -315,9 +333,6 @@ object MajsterCarCoPilotEngine {
         }
     }
 
-    /**
-     * Skanuje na żywo polskie stacje (Ulubione + Katalog) i zwraca te, na których w tej chwili gra konkretny utwór.
-     */
     suspend fun scanLiveStationsRadar(context: Context): List<CarLiveRadarItem> = coroutineScope {
         val now = System.currentTimeMillis()
         if (cachedRadarItems.isNotEmpty() && now - cachedRadarTimestampMs < LIVE_RADAR_CACHE_TTL_MS) {
@@ -381,10 +396,6 @@ object MajsterCarCoPilotEngine {
         scanned
     }
 
-    /**
-     * Dobiera polskie odcinki podcastów (Offline + Ostatnio zaczęte + Ulubione) idealnie pod czas dojazdu.
-     * @param bucketId "15", "30", "60" lub "LONG" (60+ min)
-     */
     suspend fun findEpisodesForRouteBucket(context: Context, bucketId: String): List<CarRoutePodcastFit> {
         val rangeMin: IntRange = when (bucketId) {
             "15" -> 3..18
@@ -396,7 +407,6 @@ object MajsterCarCoPilotEngine {
         val fits = ArrayList<CarRoutePodcastFit>()
         val seenUrls = HashSet<String>()
 
-        // 1. Pobrane Offline i rozpoczęte z historii (dostępne od ręki)
         MajsterOfflineStore.getAllEntries(context).forEach { off ->
             val saved = PodcastHistoryStore.getForEpisode(context, off.audioUrl, off.episodeTitle)
             if (saved?.isCompleted == true) return@forEach
@@ -432,7 +442,6 @@ object MajsterCarCoPilotEngine {
             }
         }
 
-        // 2. Świeże odcinki z ulubionych polskich kanałów
         val favChannels = FavoritesAndRecentsStore.getFavoritePodcastsList(context).ifEmpty { Catalog.podcasts.take(5) }
         for (pod in favChannels.take(6)) {
             val eps = RadioCommander.getCachedEpisodesInstant(pod.name)
@@ -529,7 +538,9 @@ object MajsterCarCoPilotEngine {
             else -> "Dobry wieczór."
         }
         val offlineCount = MajsterOfflineStore.getAllEntries(context).size
-        val unfinished = PodcastHistoryStore.getAll(context).firstOrNull { !it.isCompleted && it.positionMs >= 30_000L }
+        val unfinished = PodcastHistoryStore.getAll(context).firstOrNull {
+            !it.isCompleted && it.positionMs >= 30_000L
+        }
 
         return buildString {
             append("$hello System dwa tysiące czterdzieści dziewięć gotowy. ")
@@ -543,9 +554,6 @@ object MajsterCarCoPilotEngine {
         }
     }
 
-    /**
-     * Syntezuje ciepły, analogowo-futurystyczny akord startowy Spinnera K-2049 (B3 + F#4 + A4 + D5).
-     */
     private fun playSpinnerIgnitionChord() {
         runCatching {
             val sr = 24_000
@@ -593,7 +601,12 @@ object MajsterCarCoPilotEngine {
 
             track.write(pcm, 0, pcm.size)
             track.play()
-            mainHandler.postDelayed({ runCatching { track.release() } }, 1_300L)
+            mainHandler.postDelayed({
+                runCatching {
+                    track.stop()
+                    track.release()
+                }
+            }, 1_300L)
         }
     }
 
