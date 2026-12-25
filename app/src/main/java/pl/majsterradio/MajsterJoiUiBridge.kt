@@ -18,22 +18,19 @@ import android.widget.TextView
 import android.widget.Toast
 
 /**
- * Czysty, typowany mostek UI dla VoiceID, Trybu Nauki Joi, testów filmowego głosu Joi K-2049
- * oraz eksportu logów diagnostycznych pod trening hybrydy AI (Joi 4.0).
+ * Czysty, typowany mostek UI dla VoiceID, Trybu Nauki Joi, uprawnień GPS Android Auto
+ * oraz eksportu logów diagnostycznych (pod trening Joi 4.0).
  */
 object MajsterJoiUiBridge {
 
     const val REQ_AUDIO_PERM_JOI = 2049
     const val REQ_AUDIO_PERM_GUARD = 2050
     const val REQ_AUDIO_PERM_VOICE_ID = 2051
+    const val REQ_LOCATION_PERM_CAR_HUD = 2052
 
     private var voiceListener: (() -> Unit)? = null
     private var learningListener: (() -> Unit)? = null
 
-    /**
-     * Podpina nasłuch zmian profilu głosu właściciela (VoiceID) oraz stanu Trybu Nauki,
-     * aby nagłówek HUD i szuflada Joi odświeżały się automatycznie.
-     */
     fun attachListeners(onAnyJoiConfigChanged: () -> Unit) {
         detachListeners()
         val vListener = { onAnyJoiConfigChanged() }
@@ -60,6 +57,27 @@ object MajsterJoiUiBridge {
         return false
     }
 
+    fun hasCarLocationPermission(context: Context): Boolean =
+        context.checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED ||
+            context.checkSelfPermission(Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED
+
+    fun ensureCarLocationPermission(activity: Activity): Boolean {
+        if (hasCarLocationPermission(activity)) {
+            if (MajsterCarCoPilotEngine.isCarSessionConnected) {
+                MajsterCarTelemetryAndBookmarks.startCarTelemetryIfPermitted(activity.applicationContext)
+            }
+            return true
+        }
+        activity.requestPermissions(
+            arrayOf(
+                Manifest.permission.ACCESS_FINE_LOCATION,
+                Manifest.permission.ACCESS_COARSE_LOCATION
+            ),
+            REQ_LOCATION_PERM_CAR_HUD
+        )
+        return false
+    }
+
     fun isLearningModeActive(context: Context): Boolean =
         JoiLearningStore.isLearningModeEnabled(context)
 
@@ -70,20 +88,16 @@ object MajsterJoiUiBridge {
 
     /**
      * Potwierdza prawidłową reakcję Joi („✓ Dobrze”), doucza wzorzec głosu właściciela
-     * i dopisuje adnotację treningową pod Joi 4.0 w logach diagnostycznych.
+     * i oznacza próbkę jako [GOLD_SAMPLE] pod zbiór treningowy Joi 4.0.
      */
     fun confirmPositiveLearningTurn(activity: Activity, onUiRefresh: () -> Unit) {
         val appCtx = activity.applicationContext
         JoiLearningStore.confirmLastTurnGood(appCtx)
-        JoiLearningLogger.attachUserNoteToLast(appCtx, "✓ Potwierdzono dobrą reakcję Joi [GOLD_SAMPLE]")
+        JoiLearningLogger.attachUserNoteToLast(appCtx, "[GOLD_SAMPLE] ✓ Potwierdzono dobrą reakcję Joi")
         onUiRefresh()
         Toast.makeText(activity, "✓ Zapamiętano — dobra reakcja Joi!", Toast.LENGTH_SHORT).show()
     }
 
-    /**
-     * Zapisuje trwałą regułę korekty („kiedy mówię X -> wykonaj Y”), dopina notatkę
-     * do ostatniego wpisu w JoiLearningLogger i od razu wykonuje żądaną komendę.
-     */
     fun saveAndExecuteUserCorrection(
         activity: Activity,
         heardPhrase: String,
@@ -113,9 +127,6 @@ object MajsterJoiUiBridge {
         onUiRefresh()
     }
 
-    /**
-     * Okno dialogowe korekty ostatniej wypowiedzi („✕ Źle — popraw Joi”).
-     */
     fun showJoiCorrectionDialog(
         activity: Activity,
         fallbackHeardPhrase: String,
@@ -135,7 +146,7 @@ object MajsterJoiUiBridge {
         }
         val heardInput = EditText(activity).apply {
             setText(initialHeard)
-            hint = "Np. wrzuć trójkę / odpal kryminatorium z maja"
+            hint = "Np. wrzuć trójkę / odpal kryminatorium"
             inputType = InputType.TYPE_CLASS_TEXT
             setSingleLine(true)
             if (initialHeard.isNotEmpty()) setSelection(initialHeard.length)
@@ -153,7 +164,7 @@ object MajsterJoiUiBridge {
             }
         }
         val targetInput = EditText(activity).apply {
-            hint = "Np. Podcast Przemek Górczyk od 1 maja do 20 maja / Przewiń do połowy"
+            hint = "Np. Włącz Radio 357 / Przewiń do połowy / Głośność na 40%"
             inputType = InputType.TYPE_CLASS_TEXT
             setSingleLine(true)
         }
@@ -193,63 +204,6 @@ object MajsterJoiUiBridge {
             .show()
     }
 
-    /**
-     * Panel odsłuchu i diagnostyki głosu Joi K-2049 (Emanator DSP + dzwonek z Blade Runnera 2049).
-     */
-    fun showVoiceDiagnosticsDialog(activity: Activity) {
-        val appCtx = activity.applicationContext
-        JoiVoiceEngine.init(appCtx)
-
-        val localReady = JoiVoiceEngine.isReady
-        val cloudReady = JoiVoiceEngine.isCloudVoiceConfigured(appCtx)
-        val muted = RadioCommander.ttsMuted
-
-        val modeDesc = when {
-            muted -> "Wyciszony (TTS Mute włączone)"
-            cloudReady -> "Klon Głosu AI 1:1 (Chmura + Cache MP3) + Fallback Emanator DSP"
-            localReady -> "Żeński Neural PL + Procesor Emanator DSP (Offline)"
-            else -> "Inicjalizacja silnika mowy..."
-        }
-
-        val items = arrayOf<CharSequence>(
-            "▶ Odsłuchaj filmowe powitanie Joi (PL)",
-            "▶ Odsłuchaj dłuższą wypowiedź (test barwy i płynności)",
-            "🔔 Zagraj 4-nutowy dzwonek Emanatora (Blade Runner 2049)",
-            "⏹ Zatrzymaj aktualną mowę Joi"
-        )
-
-        AlertDialog.Builder(activity)
-            .setTitle("Głos Joi K-2049 • $modeDesc")
-            .setItems(items) { _, which ->
-                when (which) {
-                    0 -> {
-                        RadioCommander.ttsMuted = false
-                        JoiVoiceEngine.playEmanatorChime()
-                        activity.window?.decorView?.postDelayed({
-                            JoiAssistant.speak(
-                                appCtx,
-                                "Dobry wieczór. Cieszę się, że jesteś. Czego dzisiaj posłuchamy?"
-                            )
-                        }, 520L)
-                    }
-                    1 -> {
-                        RadioCommander.ttsMuted = false
-                        JoiAssistant.speak(
-                            appCtx,
-                            "Wszystkie systemy K dwadzieścia czterdzieści dziewięć działają płynnie. Mogę wyszukać dla Ciebie odcinki z dowolnego okresu albo przewinąć podcast dokładnie tam, gdzie chcesz."
-                        )
-                    }
-                    2 -> JoiVoiceEngine.playEmanatorChime()
-                    3 -> JoiVoiceEngine.stopSpeaking()
-                }
-            }
-            .setNegativeButton("Zamknij", null)
-            .show()
-    }
-
-    /**
-     * Szybkie kopiowanie raportu diagnostycznego Markdown dla AI prosto do schowka.
-     */
     fun copyLogsForAiWithToast(context: Context) {
         val count = JoiLearningLogger.getCount(context)
         if (count == 0) {
@@ -266,18 +220,21 @@ object MajsterJoiUiBridge {
     }
 
     /**
-     * Pełne menu narzędzi diagnostycznych logów i głosu Joi (wywoływane z szuflady Joi).
+     * Pełne menu narzędzi Joi K-2049 (test filmowego głosu, aktywacja GPS dla Android Auto HUD oraz logi).
      */
     fun showLogsToolsDialog(activity: Activity, onLogsChanged: () -> Unit) {
         val appCtx = activity.applicationContext
         val count = JoiLearningLogger.getCount(appCtx)
         val loggingOn = JoiLearningLogger.isEnabled(appCtx)
+        val gpsGranted = hasCarLocationPermission(appCtx)
 
         val options = arrayOf<CharSequence>(
-            "🎙 Test filmowego głosu Joi i dzwonka Emanatora",
+            "🎙 Test filmowego głosu Joi K-2049",
+            if (gpsGranted) "🛰 Telemetria GPS Android Auto: AKTYWNA (km/h • m n.p.m.)"
+            else "🛰 Włącz telemetrię GPS dla Android Auto HUD (km/h • m n.p.m.)",
             "📋 Kopiuj raport dla AI do schowka ($count wpisów)",
             "📤 Udostępnij plik .txt (raport Markdown)",
-            "📤 Udostępnij plik .json (dataset treningowy Joi 4.0)",
+            "📤 Udostępnij plik .json (dataset pod Joi 4.0)",
             "📝 Dopisz uwagę do ostatniej wypowiedzi",
             "👁 Podgląd ostatnich wpisów na ekranie",
             if (loggingOn) "⏸ Wstrzymaj zapisywanie logów" else "▶ Włącz zapisywanie logów",
@@ -285,17 +242,29 @@ object MajsterJoiUiBridge {
         )
 
         AlertDialog.Builder(activity)
-            .setTitle("Narzędzia i Logi Joi 3.0 / 4.0")
+            .setTitle("Narzędzia systemowe 2049 & Joi")
             .setItems(options) { dialog, which ->
                 dialog.dismiss()
                 when (which) {
-                    0 -> showVoiceDiagnosticsDialog(activity)
-                    1 -> copyLogsForAiWithToast(activity)
-                    2 -> JoiLearningLogger.shareLogsFile(activity, asJson = false)
-                    3 -> JoiLearningLogger.shareLogsFile(activity, asJson = true)
-                    4 -> showAttachNoteToLastLogDialog(activity, onLogsChanged)
-                    5 -> showLogsPreviewDialog(activity)
-                    6 -> {
+                    0 -> JoiAssistant.speak(
+                        activity,
+                        "Witaj na pokładzie systemu dwa tysiące czterdzieści dziewięć. Wszystkie moduły głosowe i pokładowe są gotowe."
+                    )
+                    1 -> {
+                        if (ensureCarLocationPermission(activity)) {
+                            Toast.makeText(
+                                activity,
+                                "🛰 Telemetria GPS (km/h + m n.p.m.) gotowa dla Android Auto!",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                        }
+                    }
+                    2 -> copyLogsForAiWithToast(activity)
+                    3 -> JoiLearningLogger.shareLogsFile(activity, asJson = false)
+                    4 -> JoiLearningLogger.shareLogsFile(activity, asJson = true)
+                    5 -> showAttachNoteToLastLogDialog(activity, onLogsChanged)
+                    6 -> showLogsPreviewDialog(activity)
+                    7 -> {
                         JoiLearningLogger.setEnabled(appCtx, !loggingOn)
                         Toast.makeText(
                             activity,
@@ -304,7 +273,7 @@ object MajsterJoiUiBridge {
                         ).show()
                         onLogsChanged()
                     }
-                    7 -> {
+                    8 -> {
                         JoiLearningLogger.clearLogs(appCtx)
                         Toast.makeText(activity, "🗑 Wyczyszczono logi diagnostyczne Joi.", Toast.LENGTH_SHORT).show()
                         onLogsChanged()
