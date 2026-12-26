@@ -580,7 +580,7 @@ object OnlineArtworkCache {
         ensureDiskTrimmedAsync(context.applicationContext)
 
         return try {
-            val req = Request.Builder().url(url).header("User-Agent", "Mozilla/5.0 MajsterRadio/2.9").build()
+            val req = Request.Builder().url(url).header("User-Agent", "Mozilla/5.0 2049/3.0").build()
             val rawBytes = artHttpClient.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) return null
                 resp.body?.bytes()
@@ -1004,7 +1004,7 @@ object OnlineCatalogRepository {
             val reqLimit = (limit * 2).coerceIn(30, 160)
             val enc = URLEncoder.encode(query, "UTF-8")
             val url = "https://itunes.apple.com/search?term=$enc&country=PL&media=podcast&entity=podcast&limit=$reqLimit"
-            val req = Request.Builder().url(url).header("User-Agent", "MajsterRadio/2.9").build()
+            val req = Request.Builder().url(url).header("User-Agent", "2049/3.0").build()
             RadioCommander.httpClient.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) return emptyList()
                 val arr = JSONObject(resp.body?.string().orEmpty()).optJSONArray("results") ?: return emptyList()
@@ -1055,7 +1055,7 @@ object OnlineCatalogRepository {
             } else {
                 "https://itunes.apple.com/search?term=${URLEncoder.encode(preset.itunesQuery.ifBlank { preset.name }, "UTF-8")}&country=PL&media=podcast&limit=4"
             }
-            val req = Request.Builder().url(url).header("User-Agent", "MajsterRadio/2.9").build()
+            val req = Request.Builder().url(url).header("User-Agent", "2049/3.0").build()
             RadioCommander.httpClient.newCall(req).execute().use { resp ->
                 if (resp.isSuccessful) {
                     val arr = JSONObject(resp.body?.string().orEmpty()).optJSONArray("results")
@@ -1080,7 +1080,7 @@ object OnlineCatalogRepository {
         if (itunesId.isBlank()) return null
         return try {
             val url = "https://itunes.apple.com/lookup?id=${URLEncoder.encode(itunesId, "UTF-8")}&country=PL&entity=podcast"
-            val req = Request.Builder().url(url).header("User-Agent", "MajsterRadio/2.9").build()
+            val req = Request.Builder().url(url).header("User-Agent", "2049/3.0").build()
             RadioCommander.httpClient.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) return null
                 val arr = JSONObject(resp.body?.string().orEmpty()).optJSONArray("results") ?: return null
@@ -1102,7 +1102,7 @@ object OnlineCatalogRepository {
         )
         for (chartUrl in chartUrls) {
             try {
-                val req = Request.Builder().url(chartUrl).header("User-Agent", "MajsterRadio/2.9").build()
+                val req = Request.Builder().url(chartUrl).header("User-Agent", "2049/3.0").build()
                 RadioCommander.httpClient.newCall(req).execute().use { resp ->
                     if (!resp.isSuccessful) return@use
                     val root = JSONObject(resp.body?.string().orEmpty()).optJSONObject("feed") ?: return@use
@@ -1182,7 +1182,7 @@ object OnlineCatalogRepository {
         }
         for (host in mirrors) {
             try {
-                val req = Request.Builder().url("https://$host$path").header("User-Agent", "MajsterRadio/2.9").build()
+                val req = Request.Builder().url("https://$host$path").header("User-Agent", "2049/3.0").build()
                 RadioCommander.httpClient.newCall(req).execute().use { resp ->
                     if (resp.isSuccessful) {
                         val parsed = parseRadioBrowserArray(resp.body?.string().orEmpty())
@@ -1351,52 +1351,99 @@ object OnlineCatalogRepository {
     }
 }
 
+/**
+ * Magazyn Ulubionych (BEZ LIMITU ilości stacji i podcastów) oraz Ostatnio słuchanych (dokładnie 10 stacji).
+ * Udostępnia żywy nasłuch zmian dla MainActivity oraz PlaybackService.
+ */
 object FavoritesAndRecentsStore {
     private const val PREF_NAME = "majster_auto_fav_recents"
     private const val KEY_FAV_RADIOS_V2 = "fav_radios_v2"
     private const val KEY_FAV_PODCASTS_V2 = "fav_podcasts_v2"
     private const val KEY_RECENT_RADIOS_V2 = "recent_radios_v2"
 
+    const val MAX_RECENT_RADIOS = 10
+
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val listeners = ConcurrentHashMap.newKeySet<() -> Unit>()
+
     private val defaultFavoriteRadioNames = listOf("Plus Warszawa", "Radio ZET", "Złote Przeboje", "Radio Eska", "Radio 357", "Radio Nowy Świat")
     private val defaultFavoritePodcastNames = listOf("Przemek Górczyk", "Astrofaza", "Dział Zagraniczny", "Didaskalia", "Radio Naukowe")
+
+    fun addListener(listener: () -> Unit) {
+        listeners.add(listener)
+    }
+
+    fun removeListener(listener: () -> Unit) {
+        listeners.remove(listener)
+    }
+
+    internal fun notifyStoreChanged() {
+        mainHandler.post {
+            for (l in listeners) {
+                runCatching { l.invoke() }
+            }
+        }
+    }
+
+    private fun sameTitle(a: String, b: String): Boolean {
+        if (a.isBlank() || b.isBlank()) return false
+        if (a.equals(b, ignoreCase = true)) return true
+        val na = normalizePl(a)
+        val nb = normalizePl(b)
+        return na.isNotBlank() && na == nb
+    }
 
     fun getFavoriteRadios(context: Context): List<SavedRadioItem> {
         val raw = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE).getString(KEY_FAV_RADIOS_V2, null)
         if (raw != null) {
-            val parsed = parseRadioItems(raw)
-            if (parsed.isNotEmpty()) return parsed
+            return parseRadioItems(raw)
         }
         return defaultFavoriteRadioNames.mapNotNull { defName ->
-            Catalog.radios.firstOrNull { it.name.equals(defName, ignoreCase = true) }?.let { r ->
+            Catalog.radios.firstOrNull { sameTitle(it.name, defName) }?.let { r ->
                 SavedRadioItem(r.name, r.subtitle, r.streamUrl, r.artworkUrl, true, System.currentTimeMillis())
             }
         }
     }
 
-    fun isRadioFavorite(context: Context, radioName: String): Boolean =
-        getFavoriteRadios(context).any { it.name.equals(radioName, ignoreCase = true) }
+    fun isRadioFavorite(context: Context, radioName: String): Boolean {
+        if (radioName.isBlank()) return false
+        return getFavoriteRadios(context).any { sameTitle(it.name, radioName) }
+    }
 
     fun isFavoriteRadio(context: Context, radioName: String): Boolean = isRadioFavorite(context, radioName)
 
+    @Synchronized
     fun toggleFavoriteRadio(context: Context, name: String, subtitle: String = "", streamUrl: String = "", artworkUrl: String = ""): Boolean {
+        val cleanName = name.trim()
+        if (cleanName.isBlank()) return false
+
         val current = getFavoriteRadios(context).toMutableList()
-        val idx = current.indexOfFirst { it.name.equals(name, ignoreCase = true) }
+        val idx = current.indexOfFirst { sameTitle(it.name, cleanName) }
         val nowFav = if (idx >= 0) {
             current.removeAt(idx)
             false
         } else {
-            val preset = Catalog.radios.firstOrNull { it.name.equals(name, ignoreCase = true) }
-            current.add(0, SavedRadioItem(
-                name = preset?.name ?: name,
-                subtitle = subtitle.ifBlank { preset?.subtitle ?: "Polskie Radio Online" },
-                streamUrl = streamUrl.ifBlank { preset?.streamUrl.orEmpty() },
-                artworkUrl = artworkUrl.ifBlank { preset?.artworkUrl.orEmpty() },
-                isCatalogPreset = preset != null,
-                timestamp = System.currentTimeMillis()
-            ))
+            val preset = Catalog.radios.firstOrNull { sameTitle(it.name, cleanName) }
+            val knownOnline = if (preset == null && streamUrl.isBlank()) {
+                OnlineCatalogRepository.getAllKnownRadiosMerged(context).firstOrNull { sameTitle(it.name, cleanName) }
+            } else null
+
+            current.add(
+                0,
+                SavedRadioItem(
+                    name = preset?.name ?: knownOnline?.name ?: cleanName,
+                    subtitle = subtitle.ifBlank { preset?.subtitle ?: knownOnline?.subtitle ?: "Polskie Radio Online" },
+                    streamUrl = streamUrl.ifBlank { preset?.streamUrl ?: knownOnline?.streamUrl.orEmpty() },
+                    artworkUrl = artworkUrl.ifBlank { preset?.artworkUrl ?: knownOnline?.artworkUrl.orEmpty() },
+                    isCatalogPreset = preset != null,
+                    timestamp = System.currentTimeMillis()
+                )
+            )
             true
         }
-        saveRadioItems(context, KEY_FAV_RADIOS_V2, current.take(60))
+        // Brak jakiegokolwiek limitu .take(...) — nielimitowana lista Ulubionych stacji
+        saveRadioItems(context, KEY_FAV_RADIOS_V2, current)
+        notifyStoreChanged()
         return nowFav
     }
 
@@ -1413,63 +1460,101 @@ object FavoritesAndRecentsStore {
                     val o = arr.getJSONObject(i)
                     val name = o.optString("name").trim()
                     if (name.isBlank()) continue
-                    val catMatch = Catalog.podcasts.firstOrNull { it.name.equals(name, ignoreCase = true) }
-                    if (catMatch != null) out.add(catMatch)
-                    else out.add(OnlineCatalogRepository.buildDynamicPodcastPreset(
-                        name = name,
-                        subtitle = o.optString("subtitle").ifBlank { "Ulubiony podcast" },
-                        rssUrl = o.optString("rssUrl"),
-                        artworkUrl = o.optString("artworkUrl"),
-                        itunesId = o.optString("itunesId"),
-                        colorSeed = i
-                    ))
+                    val catMatch = Catalog.podcasts.firstOrNull { sameTitle(it.name, name) }
+                    if (catMatch != null) {
+                        out.add(catMatch)
+                    } else {
+                        out.add(
+                            OnlineCatalogRepository.buildDynamicPodcastPreset(
+                                name = name,
+                                subtitle = o.optString("subtitle").ifBlank { "Ulubiony podcast" },
+                                rssUrl = o.optString("rssUrl"),
+                                artworkUrl = o.optString("artworkUrl"),
+                                itunesId = o.optString("itunesId"),
+                                colorSeed = i
+                            )
+                        )
+                    }
                 }
             } catch (_: Exception) {}
-            if (out.isNotEmpty()) return out
+            return out
         }
         return defaultFavoritePodcastNames.mapNotNull { defName ->
-            Catalog.podcasts.firstOrNull { it.name.equals(defName, ignoreCase = true) }
+            Catalog.podcasts.firstOrNull { sameTitle(it.name, defName) }
         }
     }
 
     fun getFavoritePodcasts(context: Context): List<PodcastPreset> = getFavoritePodcastsList(context)
 
-    fun isPodcastFavorite(context: Context, podcastName: String): Boolean =
-        getFavoritePodcastsList(context).any { it.name.equals(podcastName, ignoreCase = true) }
+    fun isPodcastFavorite(context: Context, podcastName: String): Boolean {
+        if (podcastName.isBlank()) return false
+        return getFavoritePodcastsList(context).any { sameTitle(it.name, podcastName) }
+    }
 
     fun isFavoritePodcast(context: Context, podcastName: String): Boolean = isPodcastFavorite(context, podcastName)
 
+    @Synchronized
     fun toggleFavoritePodcast(context: Context, preset: PodcastPreset): Boolean {
+        OnlineCatalogRepository.registerPodcast(preset)
         val current = getFavoritePodcastsList(context).toMutableList()
-        val idx = current.indexOfFirst { it.name.equals(preset.name, ignoreCase = true) }
+        val idx = current.indexOfFirst { sameTitle(it.name, preset.name) }
         val nowFav = if (idx >= 0) {
-            current.removeAt(idx); false
+            current.removeAt(idx)
+            false
         } else {
-            current.add(0, preset); true
+            current.add(0, preset)
+            true
         }
+        // Brak limitu .take(...) — nielimitowana lista Ulubionych podcastów
         val arr = JSONArray()
-        current.take(60).forEach { p ->
+        current.forEach { p ->
             arr.put(JSONObject().apply {
-                put("name", p.name); put("subtitle", p.subtitle)
+                put("name", p.name)
+                put("subtitle", p.subtitle)
                 put("rssUrl", p.rssUrls.firstOrNull().orEmpty())
-                put("artworkUrl", p.artworkUrl); put("itunesId", p.itunesId)
+                put("artworkUrl", p.artworkUrl)
+                put("itunesId", p.itunesId)
             })
         }
-        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE).edit().putString(KEY_FAV_PODCASTS_V2, arr.toString()).apply()
+        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putString(KEY_FAV_PODCASTS_V2, arr.toString())
+            .apply()
+        notifyStoreChanged()
         return nowFav
     }
 
-    fun recordRecentRadio(context: Context, name: String, subtitle: String, streamUrl: String, artworkUrl: String = "", isCatalogPreset: Boolean = false) {
-        if (name.isBlank()) return
+    @Synchronized
+    fun recordRecentRadio(
+        context: Context,
+        name: String,
+        subtitle: String,
+        streamUrl: String,
+        artworkUrl: String = "",
+        isCatalogPreset: Boolean = false
+    ) {
+        val cleanName = name.trim()
+        if (cleanName.isBlank()) return
         val current = getRecentRadiosRaw(context).toMutableList()
-        current.removeAll { it.name.equals(name, ignoreCase = true) }
-        current.add(0, SavedRadioItem(name, subtitle, streamUrl, artworkUrl, isCatalogPreset, System.currentTimeMillis()))
-        saveRadioItems(context, KEY_RECENT_RADIOS_V2, current.take(30))
+        current.removeAll { sameTitle(it.name, cleanName) }
+        current.add(
+            0,
+            SavedRadioItem(
+                name = cleanName,
+                subtitle = subtitle,
+                streamUrl = streamUrl,
+                artworkUrl = artworkUrl,
+                isCatalogPreset = isCatalogPreset,
+                timestamp = System.currentTimeMillis()
+            )
+        )
+        saveRadioItems(context, KEY_RECENT_RADIOS_V2, current.take(MAX_RECENT_RADIOS))
+        notifyStoreChanged()
     }
 
     fun getRecentRadios(context: Context): List<SavedRadioItem> {
         val saved = getRecentRadiosRaw(context)
-        if (saved.isNotEmpty()) return saved
+        if (saved.isNotEmpty()) return saved.take(MAX_RECENT_RADIOS)
         return Catalog.radios.take(6).mapIndexed { idx, r ->
             SavedRadioItem(r.name, r.subtitle, r.streamUrl, r.artworkUrl, true, System.currentTimeMillis() - idx * 60_000L)
         }
@@ -1499,18 +1584,29 @@ object FavoritesAndRecentsStore {
         val arr = JSONArray()
         items.forEach { r ->
             arr.put(JSONObject().apply {
-                put("name", r.name); put("subtitle", r.subtitle); put("streamUrl", r.streamUrl)
-                put("artworkUrl", r.artworkUrl); put("isCatalogPreset", r.isCatalogPreset); put("timestamp", r.timestamp)
+                put("name", r.name)
+                put("subtitle", r.subtitle)
+                put("streamUrl", r.streamUrl)
+                put("artworkUrl", r.artworkUrl)
+                put("isCatalogPreset", r.isCatalogPreset)
+                put("timestamp", r.timestamp)
             })
         }
         context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE).edit().putString(key, arr.toString()).apply()
     }
 }
 
+/**
+ * Historia postępu odcinków podcastów:
+ * - pamięta stany wznowienia i oznaczenia „✓ Ukończono” do 500 odcinków w głąb kanałów,
+ * - dla widoku „↺ Ostatnio” wystawia dokładnie 10 ostatnio uruchamianych odcinków,
+ * - rejestruje start odcinka od pierwszej sekundy (recordEpisodeStarted), bez czekania 4 s.
+ */
 object PodcastHistoryStore {
     private const val PREF_NAME = "k2049_podcast_history"
     private const val KEY_JSON = "saved_episodes_v2"
-    private const val MAX_HISTORY_ITEMS = 300
+    private const val MAX_HISTORY_ITEMS = 500
+    const val MAX_RECENT_PODCASTS = 10
 
     @Volatile private var memCachedList: List<SavedProgress>? = null
 
@@ -1521,9 +1617,55 @@ object PodcastHistoryStore {
         return ratio >= 0.95 || (durationMs >= 90_000L && remaining <= 30_000L)
     }
 
+    /**
+     * Wywoływane natychmiast w chwili włączenia odcinka podcastu:
+     * od razu przesuwa odcinek na 1. miejsce w „↺ Ostatnio” z zachowaniem dotychczasowego postępu.
+     */
+    @Synchronized
+    fun recordEpisodeStarted(
+        context: Context,
+        podcastName: String,
+        ep: EpisodeItem,
+        accentHex: String = "#FF8A00",
+        fallbackArtworkUrl: String = ""
+    ) {
+        if (ep.audioUrl.isBlank()) return
+        val existing = getAll(context).toMutableList()
+        val prev = existing.firstOrNull {
+            it.audioUrl == ep.audioUrl || (ep.title.isNotBlank() && it.episodeTitle == ep.title)
+        }
+        val prevWasDone = prev?.isCompleted == true
+        val startPos = if (prev != null && !prevWasDone) prev.positionMs else 0L
+        val dur = when {
+            ep.durationMs > 0L -> ep.durationMs
+            (prev?.durationMs ?: 0L) > 0L -> prev!!.durationMs
+            else -> 0L
+        }
+
+        val updated = SavedProgress(
+            audioUrl = ep.audioUrl,
+            podcastName = podcastName,
+            episodeTitle = ep.title,
+            positionMs = startPos,
+            durationMs = dur,
+            accentHex = accentHex,
+            updatedAt = System.currentTimeMillis(),
+            artworkUrl = ep.artworkUrl.ifBlank { fallbackArtworkUrl.ifBlank { prev?.artworkUrl.orEmpty() } },
+            isCompleted = false
+        )
+
+        existing.removeAll {
+            it.audioUrl == updated.audioUrl ||
+                (updated.episodeTitle.isNotBlank() && it.episodeTitle == updated.episodeTitle)
+        }
+        existing.add(0, updated)
+        persistList(context, existing)
+        FavoritesAndRecentsStore.notifyStoreChanged()
+    }
+
     @Synchronized
     fun save(context: Context, item: SavedProgress) {
-        if (!item.isCompleted && item.positionMs < 4000L) return
+        if (!item.isCompleted && item.positionMs < 2000L) return
         val existing = getAll(context).toMutableList()
         val prev = existing.firstOrNull {
             it.audioUrl == item.audioUrl || (item.episodeTitle.isNotBlank() && it.episodeTitle == item.episodeTitle)
@@ -1536,6 +1678,7 @@ object PodcastHistoryStore {
             item.positionMs
         }
 
+        val wasHead = existing.firstOrNull()?.audioUrl == item.audioUrl
         val normalizedItem = item.copy(
             positionMs = finalPos,
             durationMs = effectiveDuration,
@@ -1550,6 +1693,9 @@ object PodcastHistoryStore {
         }
         existing.add(0, normalizedItem)
         persistList(context, existing)
+        if (!wasHead || prev?.isCompleted != autoCompleted) {
+            FavoritesAndRecentsStore.notifyStoreChanged()
+        }
     }
 
     @Synchronized
@@ -1585,6 +1731,7 @@ object PodcastHistoryStore {
         }
         existing.add(0, completedItem)
         persistList(context, existing)
+        FavoritesAndRecentsStore.notifyStoreChanged()
     }
 
     @Synchronized
@@ -1596,6 +1743,7 @@ object PodcastHistoryStore {
         }
         if (changed) {
             persistList(context, existing)
+            FavoritesAndRecentsStore.notifyStoreChanged()
         }
     }
 
@@ -1615,6 +1763,12 @@ object PodcastHistoryStore {
             true
         }
     }
+
+    /**
+     * Zwraca dokładnie 10 ostatnio słuchanych odcinków dla zakładki „↺ Ostatnio” (telefon + Android Auto).
+     */
+    fun getRecentEpisodes(context: Context, limit: Int = MAX_RECENT_PODCASTS): List<SavedProgress> =
+        getAll(context).take(limit.coerceAtLeast(1))
 
     fun getForUrl(context: Context, audioUrl: String): SavedProgress? {
         if (audioUrl.isBlank()) return null
@@ -1646,7 +1800,7 @@ object PodcastHistoryStore {
         return getAll(context).firstOrNull { saved ->
             val savedNorm = normalizePl(saved.podcastName)
             val completed = saved.isCompleted || isPositionConsideredCompleted(saved.positionMs, saved.durationMs)
-            !completed && saved.positionMs >= 8_000L &&
+            !completed && saved.positionMs >= 5_000L &&
                 (savedNorm == targetNorm || savedNorm.contains(targetNorm) || targetNorm.contains(savedNorm))
         }
     }
