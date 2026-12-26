@@ -65,7 +65,7 @@ class MainActivity : Activity() {
     private var openedPodcastChannel: PodcastPreset? = null
     private var currentSearchQuery: String = ""
 
-    // Pamięć dokładnej pozycji przewijania katalogów (powrót dokładnie w to samo miejsce listy)
+    // Pamięć dokładnej pozycji przewijania wyłącznie dla statycznych katalogów sieciowych
     private val catalogScrollMemory = HashMap<String, SavedScrollState>()
     private var lastKnownOfflineCount: Int = -1
 
@@ -77,7 +77,7 @@ class MainActivity : Activity() {
     private lateinit var fullPlayerController: MajsterFullPlayerController
     private lateinit var rowsAdapter: MajsterRowsAdapter
 
-    // Widoki głównego ekranu K-2049
+    // Widoki głównego ekranu 2049
     private lateinit var guardToggleBtn: TextView
     private lateinit var topJoiLensBtn: K2049JoiLensButtonView
     private lateinit var settingsGearBtn: K2049GearButtonView
@@ -170,9 +170,13 @@ class MainActivity : Activity() {
     override fun onResume() {
         super.onResume()
         RadioCommander.isMainUiInForeground = true
+        invalidateDynamicListsMemory()
         syncAllPlayerAndHudViews()
-        if (::rowsAdapter.isInitialized) {
+        if (isCurrentlyViewingDynamicSubtab()) {
+            loadCurrentTabContent(resetScroll = false)
+        } else if (::rowsAdapter.isInitialized) {
             rowsAdapter.refreshVisibleEpisodeCardsLive()
+            rowsAdapter.notifyDataSetChanged()
         }
         syncSystemBackCallbackState()
     }
@@ -214,23 +218,61 @@ class MainActivity : Activity() {
             onOpenCurrentPodcastSeries = { openCurrentPlayingPodcastEpisodeList() },
             onEpisodeOfflineAction = { pod, ep -> handleEpisodeOfflineActionClick(pod, ep) },
             onJoiLensClickedFromFull = { joiDrawerController.handleLensClick() },
-            onFavoriteToggled = {
-                if ((activeTab == MainTab.RADIO && selectedRadioChipId == "fav") ||
-                    (activeTab == MainTab.PODCASTS && selectedPodcastChipId == "fav" && openedPodcastChannel == null)
-                ) {
-                    loadCurrentTabContent(resetScroll = false)
-                }
-                syncAllPlayerAndHudViews()
-            },
+            onFavoriteToggled = { onAnyFavoriteChangedInUi() },
             bindArtwork = { iv, url, key, provider ->
                 MajsterArtworkBinder.bindArtworkFast(this, uiScope, iv, url, key, provider)
             }
         )
     }
 
+    /**
+     * Wspólna reakcja na zmianę Ulubionych z dowolnego miejsca (kafelek, baner serii, mini-player, pełny odtwarzacz).
+     * Czyści zamrożony cache zakładek Ulubione i odświeża ikony ★ na widocznych kafelkach.
+     */
+    private fun onAnyFavoriteChangedInUi() {
+        invalidateDynamicListsMemory()
+        val viewingFavTab = (activeTab == MainTab.RADIO && selectedRadioChipId == "fav") ||
+            (activeTab == MainTab.PODCASTS && selectedPodcastChipId == "fav" && openedPodcastChannel == null)
+
+        if (viewingFavTab) {
+            loadCurrentTabContent(resetScroll = false)
+        } else if (::rowsAdapter.isInitialized) {
+            rowsAdapter.refreshVisibleEpisodeCardsLive()
+            rowsAdapter.notifyDataSetChanged()
+        }
+        syncAllPlayerAndHudViews()
+    }
+
     // =========================================================================
     // ZAPAMIĘTYWANIE I PRZYWRACANIE DOKŁADNEJ POZYCJI PRZEWIJANIA LISTY
     // =========================================================================
+
+    /**
+     * Zakładki dynamiczne (Ulubione, Ostatnio, Offline) zarówno w Radiu, jak i w Podcastach
+     * nigdy nie mogą być zamrażane w catalogScrollMemory — zawsze pobierają świeży stan z pamięci.
+     */
+    private fun isDynamicUnbufferedChip(tab: MainTab, chipId: String): Boolean = when (tab) {
+        MainTab.RADIO -> chipId == "fav" || chipId == "recent"
+        MainTab.PODCASTS -> chipId == "fav" || chipId == "recent" || chipId == "offline"
+        MainTab.SEARCH -> false
+    }
+
+    private fun isCurrentlyViewingDynamicSubtab(): Boolean {
+        if (openedPodcastChannel != null) return false
+        return when (activeTab) {
+            MainTab.RADIO -> isDynamicUnbufferedChip(MainTab.RADIO, selectedRadioChipId)
+            MainTab.PODCASTS -> isDynamicUnbufferedChip(MainTab.PODCASTS, selectedPodcastChipId)
+            MainTab.SEARCH -> false
+        }
+    }
+
+    private fun invalidateDynamicListsMemory() {
+        catalogScrollMemory.remove("RADIO:fav")
+        catalogScrollMemory.remove("RADIO:recent")
+        catalogScrollMemory.remove("PODCASTS:fav")
+        catalogScrollMemory.remove("PODCASTS:recent")
+        catalogScrollMemory.remove("PODCASTS:offline")
+    }
 
     private fun buildCurrentScrollMemoryKey(): String = when (activeTab) {
         MainTab.RADIO -> "RADIO:$selectedRadioChipId"
@@ -241,6 +283,7 @@ class MainActivity : Activity() {
     private fun captureCurrentCatalogScrollState() {
         if (!::contentListView.isInitialized || !::rowsAdapter.isInitialized) return
         if (openedPodcastChannel != null || rowsAdapter.count == 0) return
+        if (isCurrentlyViewingDynamicSubtab()) return
 
         val firstPos = contentListView.firstVisiblePosition
         val firstChild = contentListView.getChildAt(0)
@@ -264,10 +307,7 @@ class MainActivity : Activity() {
         val key = buildCurrentScrollMemoryKey()
         val savedState = catalogScrollMemory[key]
 
-        val isDynamicPodcastSubtab = activeTab == MainTab.PODCASTS &&
-            (selectedPodcastChipId == "fav" || selectedPodcastChipId == "recent" || selectedPodcastChipId == "offline")
-
-        if (savedState != null && savedState.cachedRows.isNotEmpty() && !isDynamicPodcastSubtab) {
+        if (savedState != null && savedState.cachedRows.isNotEmpty() && !isCurrentlyViewingDynamicSubtab()) {
             rowsAdapter.submitRowsAtPosition(
                 newRows = savedState.cachedRows,
                 scrollIndex = savedState.firstVisiblePos,
@@ -380,7 +420,7 @@ class MainActivity : Activity() {
         fullPlayerController.setVisible(wasFullOpen)
         setSettingsModalVisible(wasSettingsOpen)
 
-        if (savedRows.isNotEmpty()) {
+        if (savedRows.isNotEmpty() && !isCurrentlyViewingDynamicSubtab()) {
             rowsAdapter.submitRowsAtPosition(savedRows, savedScrollIndex, savedTopOffset)
         } else {
             loadCurrentTabContent(resetScroll = true)
@@ -552,7 +592,7 @@ class MainActivity : Activity() {
             onPlayOnlineStation = { entry -> playOnlineStationDirectly(entry) },
             onEpisodeOfflineClick = { pod, ep -> handleEpisodeOfflineActionClick(pod, ep) },
             onToggleEpisodeCompleted = { pod, ep -> toggleEpisodeCompletedManual(pod, ep) },
-            onFavoriteChanged = { syncAllPlayerAndHudViews() },
+            onFavoriteChanged = { onAnyFavoriteChangedInUi() },
             bindArtwork = { iv, url, key, provider ->
                 MajsterArtworkBinder.bindArtworkFast(this, uiScope, iv, url, key, provider)
             }
@@ -655,7 +695,7 @@ class MainActivity : Activity() {
             }
         }
         val mainTitle = TextView(this).apply {
-            text = "K-2049 // AUDIO"
+            text = "2049 // AUDIO"
             setTextColor(
                 Color.parseColor(
                     if (classic) K2049ClassicPalette.TEXT_PRIMARY else K2049HudPalette.ACCENT_AMBER_BRIGHT
@@ -984,13 +1024,13 @@ class MainActivity : Activity() {
             }
             setPadding(dp(6), dp(4), dp(6), dp(4))
             setOnClickListener {
-                RadioCommander.toggleCurrentItemFavorite(this@MainActivity)
-                if ((activeTab == MainTab.RADIO && selectedRadioChipId == "fav") ||
-                    (activeTab == MainTab.PODCASTS && selectedPodcastChipId == "fav" && openedPodcastChannel == null)
-                ) {
-                    loadCurrentTabContent(resetScroll = false)
-                }
-                syncAllPlayerAndHudViews()
+                val nowFav = RadioCommander.toggleCurrentItemFavorite(this@MainActivity)
+                Toast.makeText(
+                    this@MainActivity,
+                    if (nowFav) "★ Dodano do Ulubionych" else "Usunięto z Ulubionych",
+                    Toast.LENGTH_SHORT
+                ).show()
+                onAnyFavoriteChangedInUi()
             }
         }
 
@@ -1145,15 +1185,13 @@ class MainActivity : Activity() {
         syncSystemBackCallbackState()
 
         val savedState = catalogScrollMemory[buildCurrentScrollMemoryKey()]
-        val isDynamicPodcastSubtab = newTab == MainTab.PODCASTS &&
-            (selectedPodcastChipId == "fav" || selectedPodcastChipId == "recent" || selectedPodcastChipId == "offline")
-
-        if (savedState != null && savedState.cachedRows.isNotEmpty() && !isDynamicPodcastSubtab) {
+        if (savedState != null && savedState.cachedRows.isNotEmpty() && !isCurrentlyViewingDynamicSubtab()) {
             rowsAdapter.submitRowsAtPosition(
                 newRows = savedState.cachedRows,
                 scrollIndex = savedState.firstVisiblePos,
                 topOffsetPx = savedState.topOffsetPx
             )
+            rowsAdapter.notifyDataSetChanged()
         } else {
             loadCurrentTabContent(resetScroll = true)
         }
@@ -1347,10 +1385,10 @@ class MainActivity : Activity() {
 
                     val targetMemKey = buildCurrentScrollMemoryKey()
                     val mem = catalogScrollMemory[targetMemKey]
-                    val isDynamic = activeTab == MainTab.PODCASTS &&
-                        (spec.id == "fav" || spec.id == "recent" || spec.id == "offline")
+                    val isDynamic = isDynamicUnbufferedChip(activeTab, spec.id)
                     if (mem != null && mem.cachedRows.isNotEmpty() && !isDynamic) {
                         rowsAdapter.submitRowsAtPosition(mem.cachedRows, mem.firstVisiblePos, mem.topOffsetPx)
+                        rowsAdapter.notifyDataSetChanged()
                     } else {
                         loadCurrentTabContent(resetScroll = true)
                     }
@@ -1388,6 +1426,7 @@ class MainActivity : Activity() {
     private fun loadRadioTabContent(resetScroll: Boolean) {
         val chipId = selectedRadioChipId
         if (chipId == "fav") {
+            // Ulubione stacje — całkowicie bez limitu ilości!
             val favs = FavoritesAndRecentsStore.getFavoriteRadios(this)
             val entries = favs.map { item ->
                 val catPreset = Catalog.radios.firstOrNull { it.name.equals(item.name, ignoreCase = true) }
@@ -1395,12 +1434,17 @@ class MainActivity : Activity() {
                 else GridTileEntry.OnlineRadio(item.name, item.subtitle, item.streamUrl, item.artworkUrl)
             }
             OnlineArtworkCache.prefetchUrlsInBackground(applicationContext, favs.map { it.artworkUrl })
-            submitGridTileEntries(entries, emptyMessage = "Brak ulubionych stacji. Kliknij ★ przy odtwarzanej stacji.", resetScroll = resetScroll)
+            submitGridTileEntries(
+                entries,
+                emptyMessage = "Brak ulubionych stacji. Kliknij ☆ na dowolnym kafelku stacji lub odtwarzaczu.",
+                resetScroll = resetScroll
+            )
             return
         }
 
         if (chipId == "recent") {
-            val recents = FavoritesAndRecentsStore.getRecentRadios(this)
+            // Ostatnio słuchane stacje — czytelne 10 najnowszych pozycji
+            val recents = FavoritesAndRecentsStore.getRecentRadios(this).take(10)
             val entries = recents.map { item ->
                 val catPreset = Catalog.radios.firstOrNull { it.name.equals(item.name, ignoreCase = true) }
                 if (catPreset != null) GridTileEntry.PresetRadio(catPreset)
@@ -1431,10 +1475,15 @@ class MainActivity : Activity() {
     private fun loadPodcastCategoryContent(resetScroll: Boolean) {
         val chipId = selectedPodcastChipId
         if (chipId == "fav") {
+            // Ulubione podcasty — całkowicie bez limitu ilości!
             val favs = FavoritesAndRecentsStore.getFavoritePodcastsList(this)
             OnlineArtworkCache.prefetchUrlsInBackground(applicationContext, favs.map { it.artworkUrl })
             val entries = favs.map { GridTileEntry.PodcastChannel(it) }
-            submitGridTileEntries(entries, emptyMessage = "Brak ulubionych podcastów. Kliknij ★ na kanale lub odtwarzaczu.", resetScroll = resetScroll)
+            submitGridTileEntries(
+                entries,
+                emptyMessage = "Brak ulubionych podcastów. Kliknij ☆ na kafelku kanału lub w odtwarzaczu.",
+                resetScroll = resetScroll
+            )
             return
         }
 
@@ -1467,7 +1516,8 @@ class MainActivity : Activity() {
         }
 
         if (chipId == "recent") {
-            val savedList = PodcastHistoryStore.getAll(this)
+            // Ostatnio słuchane podcasty — 10 najnowszych pozycji (pełna historia postępu zostaje w tle)
+            val savedList = PodcastHistoryStore.getAll(this).take(10)
             if (savedList.isEmpty()) {
                 rowsAdapter.submitRows(
                     listOf(UiRow.StatusInfo("Brak rozpoczętych odcinków. Wybierz kategorię powyżej, aby posłuchać podcastu.")),
@@ -1478,7 +1528,7 @@ class MainActivity : Activity() {
                 val rows = ArrayList<UiRow>(savedList.size + 1)
                 rows.add(
                     UiRow.SectionBanner(
-                        title = "Historia odsłuchu (${savedList.size})",
+                        title = "Ostatnio słuchane (${savedList.size})",
                         subtitle = "Kliknij „☰ Odcinki” przy pozycji, aby wejść w pełny spis podcastu"
                     )
                 )
@@ -1590,7 +1640,7 @@ class MainActivity : Activity() {
             val starterEntries = Catalog.radios.take(6).map { GridTileEntry.PresetRadio(it) } +
                 Catalog.podcasts.take(6).map { GridTileEntry.PodcastChannel(it) }
             val rows = mutableListOf<UiRow>(
-                UiRow.SectionBanner("Wyszukiwarka K-2049", "Wpisz nazwę polskiej stacji lub podcastu powyżej")
+                UiRow.SectionBanner("Wyszukiwarka 2049", "Wpisz nazwę polskiej stacji lub podcastu powyżej")
             )
             rows.addAll(MajsterUiUtils.pairIntoTwoColumns(starterEntries))
             rowsAdapter.submitRows(rows, resetScroll = resetScroll)
@@ -1642,7 +1692,7 @@ class MainActivity : Activity() {
 
             val outRows = mutableListOf<UiRow>()
             if (radioEntries.isNotEmpty()) {
-                outRows.add(UiRow.SectionBanner("Stacje Radiowe (${radioEntries.size})", "Kliknij kafelek, aby uruchomić na żywo"))
+                outRows.add(UiRow.SectionBanner("Stacje Radiowe (${radioEntries.size})", "Kliknij kafelek, aby uruchomić • ☆ dodaje do Ulubionych"))
                 outRows.addAll(MajsterUiUtils.pairIntoTwoColumns(radioEntries))
             }
             if (podEntries.isNotEmpty()) {
@@ -1665,18 +1715,16 @@ class MainActivity : Activity() {
     }
 
     private fun playOnlineStationDirectly(entry: GridTileEntry.OnlineRadio) {
-        uiScope.launch {
-            val item = RadioCommander.prepareOnlineRadioStateForAuto(
-                entry.name,
-                entry.subtitle,
-                entry.streamUrl,
-                entry.artworkUrl
-            )
-            val exo = RadioCommander.ensurePlayer(applicationContext)
-            exo.setMediaItem(item)
-            exo.prepare()
-            exo.play()
-            RadioCommander.notifyUiState(applicationContext)
+        RadioCommander.playOnlineRadioDirect(
+            name = entry.name,
+            subtitle = entry.subtitle,
+            streamUrl = entry.streamUrl,
+            artworkUrl = entry.artworkUrl,
+            speakConfirm = false
+        )
+        invalidateDynamicListsMemory()
+        if (activeTab == MainTab.RADIO && selectedRadioChipId == "recent") {
+            loadRadioTabContent(resetScroll = false)
         }
     }
 
@@ -1740,6 +1788,7 @@ class MainActivity : Activity() {
             Toast.makeText(this, "Oznaczono jako ukończony ✓", Toast.LENGTH_SHORT).show()
         }
 
+        invalidateDynamicListsMemory()
         if (activeTab == MainTab.PODCASTS && openedPodcastChannel == null && selectedPodcastChipId == "recent") {
             loadPodcastCategoryContent(resetScroll = false)
         } else {
@@ -1748,7 +1797,7 @@ class MainActivity : Activity() {
     }
 
     // =========================================================================
-    // SYNCHRONIZACJA HUD, MINI-ODTWARZACZA, JOI ORAZ UPRAWNIEŃ MIKROFONU
+    // SYNCHRONIZACJA HUD, MINI-ODTWARZACZA, JOI ORAZ UPRAWNIEŃ
     // =========================================================================
 
     private fun wireCoreAndJoiCallbacks() {
@@ -1920,7 +1969,15 @@ class MainActivity : Activity() {
         val activeSig = "${RadioCommander.isPodcastMode}|${RadioCommander.isPlaying}|${RadioCommander.currentStationTitle}|${RadioCommander.currentEpisode?.audioUrl.orEmpty()}"
         if (activeSig != lastSyncedActiveSignature) {
             lastSyncedActiveSignature = activeSig
-            if (::rowsAdapter.isInitialized && rowsAdapter.count > 0) {
+            invalidateDynamicListsMemory()
+
+            val viewingRecentNow = openedPodcastChannel == null && (
+                (activeTab == MainTab.RADIO && selectedRadioChipId == "recent") ||
+                    (activeTab == MainTab.PODCASTS && selectedPodcastChipId == "recent")
+                )
+            if (viewingRecentNow) {
+                loadCurrentTabContent(resetScroll = false)
+            } else if (::rowsAdapter.isInitialized && rowsAdapter.count > 0) {
                 rowsAdapter.notifyDataSetChanged()
             }
         }
@@ -2025,6 +2082,28 @@ class MainActivity : Activity() {
 
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+
+        // Obsługa zgody na telemetrię GPS dla ekranu Android Auto HUD (km/h + m n.p.m.)
+        if (requestCode == 2052) {
+            if (MajsterCarTelemetryAndBookmarks.hasLocationPermission(this)) {
+                if (MajsterCarCoPilotEngine.isCarSessionConnected || RadioCommander.isCarUiMode(this)) {
+                    MajsterCarTelemetryAndBookmarks.startCarTelemetryIfPermitted(this)
+                }
+                Toast.makeText(
+                    this,
+                    "🛰 Telemetria GPS dla Android Auto HUD włączona!",
+                    Toast.LENGTH_SHORT
+                ).show()
+            } else {
+                Toast.makeText(
+                    this,
+                    "Brak zgody GPS — okładka HUD w aucie nie pokaże prędkości i wysokości n.p.m.",
+                    Toast.LENGTH_LONG
+                ).show()
+            }
+            return
+        }
+
         val audioGranted = MajsterJoiUiBridge.hasRecordAudioPermission(this)
         if (!audioGranted) {
             Toast.makeText(this, "Wymagane uprawnienie mikrofonu dla asystentki Joi.", Toast.LENGTH_SHORT).show()
