@@ -50,11 +50,11 @@ import kotlin.math.max
 import kotlin.math.roundToInt
 
 /**
- * Centralny sterownik odtwarzania MajsterRadio (K-2049):
+ * Centralny sterownik odtwarzania 2049:
  * - zarządza instancją ExoPlayer (strumienie HTTP/ICY oraz pliki lokalne Offline),
- * - współpracuje z RadioRdsAndTrackArtEngine (żywy RDS + okładki singli/albumów 600x600 px),
- * - deleguje pobieranie RSS i wyszukiwarkę RadioBrowser do MajsterStreamAndRssFetcher,
- * - współpracuje z wydzielonymi usługami PlaybackService oraz VoiceGuardService.
+ * - obsługuje Cold-Start Audio dla Android Auto (automatyczny rozruch strumienia,
+ *   ochrona przed wyciszeniem userGain=0 z telefonu i czysty routing audio projekcji),
+ * - natychmiast rejestruje stacje i podcasty w „Ostatnio słuchanych” oraz odświeża „Ulubione”.
  */
 object RadioCommander {
     const val ACTION_UI_UPDATE = "pl.majsterradio.ACTION_UI_UPDATE"
@@ -79,7 +79,7 @@ object RadioCommander {
 
     @Volatile var isMainUiInForeground: Boolean = false
 
-    var channelTitle: String = "Terminal K-2049"
+    var channelTitle: String = "Terminal 2049"
     var statusDetail: String = "Gotowy do odbioru HD"
     var frequencyTag: String = "98.4 MHZ"
     var activeId: String = ""
@@ -114,10 +114,6 @@ object RadioCommander {
     val currentStationArtworkUrl: String
         get() = currentArtUrl
 
-    /**
-     * Zwraca URL okładki: w trybie radia na żywo automatycznie podmienia logo rozgłośni
-     * na okładkę aktualnie granego utworu/albumu z RDS (i wraca do logo stacji podczas reklam/audycji).
-     */
     val currentArtworkUrl: String
         get() {
             if (currentPodcastPreset == null) {
@@ -163,6 +159,7 @@ object RadioCommander {
     var onProgressTick: ((Long, Long) -> Unit)? = null
     var onAutoCatalogChanged: (() -> Unit)? = null
     var onLiveMetadataChanged: (() -> Unit)? = null
+    var onFavoritesOrRecentsChanged: (() -> Unit)? = null
 
     private val progressSaveRunnable = object : Runnable {
         override fun run() {
@@ -217,6 +214,24 @@ object RadioCommander {
             JoiAssistant.init(app)
             ensurePlaybackServiceRunning()
             mainHandler.postDelayed(progressSaveRunnable, 2000L)
+        }
+    }
+
+    fun notifyFavoritesOrRecentsChanged(ctx: Context? = appContext) {
+        mainHandler.post {
+            onFavoritesOrRecentsChanged?.invoke()
+            onAutoCatalogChanged?.invoke()
+            onStateChanged?.invoke()
+            val c = ctx ?: appContext
+            if (c != null) {
+                runCatching {
+                    c.sendBroadcast(
+                        Intent(ACTION_UI_UPDATE)
+                            .setPackage(c.packageName)
+                            .putExtra(EXTRA_STATUS_TEXT, statusDetail)
+                    )
+                }
+            }
         }
     }
 
@@ -355,9 +370,18 @@ object RadioCommander {
         false
     }
 
+    fun isCarSessionOrUiActive(ctx: Context? = appContext): Boolean {
+        if (MajsterCarCoPilotEngine.isCarSessionConnected) return true
+        return ctx != null && isCarUiMode(ctx)
+    }
+
+    /**
+     * Gdy podłączone jest Android Auto, NIGDY nie wymuszamy ręcznie urządzenia Bluetooth A2DP
+     * na ExoPlayerze — inaczej dźwięk ucieka z kanału projekcji Android Auto!
+     */
     fun findConnectedBluetoothAudioOutput(ctx: Context? = appContext): AudioDeviceInfo? {
         val c = ctx ?: return null
-        if (isCarUiMode(c)) return null
+        if (isCarSessionOrUiActive(c)) return null
         return try {
             val am = c.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return null
             am.getDevices(AudioManager.GET_DEVICES_OUTPUTS).firstOrNull { dev ->
@@ -395,8 +419,98 @@ object RadioCommander {
     private fun syncPreferredBluetoothDeviceOnPlayer() {
         val ctx = appContext ?: return
         val exo = player ?: return
-        val btOut = if (isCarUiMode(ctx)) null else findConnectedBluetoothAudioOutput(ctx)
+        val btOut = if (isCarSessionOrUiActive(ctx)) null else findConnectedBluetoothAudioOutput(ctx)
         runCatching { exo.setPreferredAudioDevice(btOut) }
+    }
+
+    /**
+     * Wywoływane przy podłączeniu i odłączeniu Android Auto:
+     * zwalnia blokadę Bluetooth A2DP na rzecz projekcji samochodowej i odblokowuje głośność,
+     * jeśli telefon miał wcześniej wyciszone multimedia (STREAM_MUSIC = 0) w kieszeni.
+     */
+    fun refreshAudioRoutingForCarConnection(ctx: Context? = appContext) {
+        val c = ctx ?: appContext ?: return
+        if (appContext == null) init(c)
+        mainHandler.post {
+            forceNormalBluetoothAudioMode(c)
+            if (isCarSessionOrUiActive(c)) {
+                ensureAudibleVolumeForCarIfNeeded(c)
+                audioDuckedState = false
+            }
+            syncPreferredBluetoothDeviceOnPlayer()
+            player?.volume = currentExoGainForState()
+        }
+    }
+
+    private fun ensureAudibleVolumeForCarIfNeeded(ctx: Context) {
+        runCatching {
+            val am = ctx.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
+            val maxSteps = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
+            val curStep = am.getStreamVolume(AudioManager.STREAM_MUSIC)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && am.isStreamMute(AudioManager.STREAM_MUSIC)) {
+                am.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_UNMUTE, 0)
+            }
+            if (curStep <= 0) {
+                val safeCarStep = (maxSteps * 0.55f).roundToInt().coerceIn(1, maxSteps)
+                am.setStreamVolume(AudioManager.STREAM_MUSIC, safeCarStep, 0)
+                userGain = (safeCarStep.toFloat() / maxSteps.toFloat()).coerceIn(0.35f, 1.0f)
+            } else if (userGain <= 0.05f) {
+                userGain = (curStep.toFloat() / maxSteps.toFloat()).coerceAtLeast(0.5f)
+            }
+        }
+    }
+
+    /**
+     * Zimny start odtwarzania dla Android Auto:
+     * Gdy samochód wyśle komendę Play do pustego odtwarzacza (bez wcześniejszego otwierania aplikacji
+     * na telefonie), automatycznie ładuje ostatnio słuchaną stację lub domyślny preset i uruchamia dźwięk.
+     */
+    fun playOrBootstrapForAuto(ctx: Context) {
+        val app = ctx.applicationContext
+        if (appContext == null) init(app)
+        mainHandler.post {
+            waitingForNetworkRecovery = false
+            explicitPauseDuringBtVoice = false
+            pausedForActiveJoi = false
+            audioDuckedState = false
+            ensureAudibleVolumeForCarIfNeeded(app)
+            forceNormalBluetoothAudioMode(app)
+
+            val exo = ensurePlayer(app)
+            syncPreferredBluetoothDeviceOnPlayer()
+            exo.volume = currentExoGainForState()
+
+            if (exo.currentMediaItem != null) {
+                if (exo.playbackState == Player.STATE_IDLE || exo.playbackState == Player.STATE_ENDED) {
+                    exo.prepare()
+                }
+                exo.play()
+                notifyUiState(app)
+                return@post
+            }
+
+            // Zimny start: ExoPlayer jest pusty -> odpalamy ostatnio słuchaną stację (lub pierwszą z katalogu)
+            val recentRadio = FavoritesAndRecentsStore.getRecentRadios(app).firstOrNull()
+            if (recentRadio != null) {
+                val presetMatch = Catalog.radios.firstOrNull {
+                    it.name.equals(recentRadio.name, ignoreCase = true)
+                }
+                if (presetMatch != null) {
+                    playRadioPreset(presetMatch, speakConfirm = false)
+                    return@post
+                } else if (recentRadio.streamUrl.startsWith("http")) {
+                    playOnlineRadioDirect(
+                        name = recentRadio.name,
+                        subtitle = recentRadio.subtitle,
+                        streamUrl = recentRadio.streamUrl,
+                        artworkUrl = recentRadio.artworkUrl,
+                        speakConfirm = false
+                    )
+                    return@post
+                }
+            }
+            playRadioPreset(Catalog.radios.first(), speakConfirm = false)
+        }
     }
 
     private fun registerAudioOutputRouteWatcher(ctx: Context) {
@@ -514,10 +628,13 @@ object RadioCommander {
         }
     }
 
-    private fun currentExoGainForState(): Float = when {
-        userGain <= 0.001f -> 0f
-        audioDuckedState -> 0.14f
-        else -> 1.0f
+    private fun currentExoGainForState(): Float {
+        val carActive = isCarSessionOrUiActive(appContext)
+        return when {
+            !carActive && userGain <= 0.001f -> 0f
+            audioDuckedState -> 0.16f
+            else -> 1.0f
+        }
     }
 
     @OptIn(UnstableApi::class)
@@ -558,7 +675,7 @@ object RadioCommander {
         val c = ctx ?: return false
         val pod = currentPodcastPreset
         if (pod != null) return FavoritesAndRecentsStore.isPodcastFavorite(c, pod.name)
-        val radioName = currentOnlineRadioHit?.name ?: lastActiveRadioPreset?.name ?: channelTitle
+        val radioName = resolveActiveRadioNameForFavorite()
         return FavoritesAndRecentsStore.isRadioFavorite(c, radioName)
     }
 
@@ -569,16 +686,49 @@ object RadioCommander {
             FavoritesAndRecentsStore.toggleFavoritePodcast(c, pod)
         } else {
             val online = currentOnlineRadioHit
-            if (online != null) {
-                FavoritesAndRecentsStore.toggleFavoriteRadio(c, online.name, online.subtitle, online.streamUrl, online.artworkUrl)
-            } else {
-                val r = lastActiveRadioPreset ?: Catalog.radios.first()
-                FavoritesAndRecentsStore.toggleFavoriteRadio(c, r.name, r.subtitle, r.streamUrl, r.artworkUrl)
+            val presetMatch = lastActiveRadioPreset
+                ?: Catalog.radios.firstOrNull { it.name.equals(currentStationTitle, ignoreCase = true) }
+
+            when {
+                online != null -> FavoritesAndRecentsStore.toggleFavoriteRadio(
+                    c,
+                    online.name,
+                    online.subtitle,
+                    online.streamUrl.ifBlank { currentStreamUrl },
+                    online.artworkUrl.ifBlank { currentArtUrl }
+                )
+                presetMatch != null -> FavoritesAndRecentsStore.toggleFavoriteRadio(
+                    c,
+                    presetMatch.name,
+                    presetMatch.subtitle,
+                    presetMatch.streamUrl,
+                    presetMatch.artworkUrl
+                )
+                currentStationTitle.isNotBlank() && !currentStationTitle.startsWith("Terminal", ignoreCase = true) ->
+                    FavoritesAndRecentsStore.toggleFavoriteRadio(
+                        c,
+                        currentStationTitle,
+                        currentStationSubtitle,
+                        currentStreamUrl,
+                        currentArtUrl
+                    )
+                else -> {
+                    val def = Catalog.radios.first()
+                    FavoritesAndRecentsStore.toggleFavoriteRadio(c, def.name, def.subtitle, def.streamUrl, def.artworkUrl)
+                }
             }
         }
-        onAutoCatalogChanged?.invoke()
-        notifyUiState(c)
+        notifyFavoritesOrRecentsChanged(c)
         return nowFav
+    }
+
+    private fun resolveActiveRadioNameForFavorite(): String {
+        currentOnlineRadioHit?.name?.takeIf { it.isNotBlank() }?.let { return it }
+        lastActiveRadioPreset?.name?.takeIf { it.isNotBlank() }?.let { return it }
+        if (channelTitle.isNotBlank() && !channelTitle.startsWith("Terminal", ignoreCase = true)) {
+            return channelTitle
+        }
+        return Catalog.radios.first().name
     }
 
     fun toggleCurrentFavorite(ctx: Context? = appContext): Boolean = toggleCurrentItemFavorite(ctx)
@@ -626,7 +776,7 @@ object RadioCommander {
         val compositeDataSourceFactory = DefaultDataSource.Factory(app, httpFactory)
 
         val loadControl = DefaultLoadControl.Builder()
-            .setBufferDurationsMs(20_000, 180_000, 2_000, 4_500)
+            .setBufferDurationsMs(18_000, 180_000, 1_500, 3_500)
             .build()
 
         val audioAttrs = AudioAttributes.Builder()
@@ -642,8 +792,10 @@ object RadioCommander {
             .build()
 
         exo.volume = currentExoGainForState()
-        findConnectedBluetoothAudioOutput(app)?.let { btOut ->
-            runCatching { exo.setPreferredAudioDevice(btOut) }
+        if (!isCarSessionOrUiActive(app)) {
+            findConnectedBluetoothAudioOutput(app)?.let { btOut ->
+                runCatching { exo.setPreferredAudioDevice(btOut) }
+            }
         }
 
         exo.addListener(object : Player.Listener {
@@ -726,7 +878,7 @@ object RadioCommander {
             fallbackArtworkUrl = pod.artworkUrl
         )
         onProgressTick?.invoke(dur, dur)
-        onAutoCatalogChanged?.invoke()
+        notifyFavoritesOrRecentsChanged(ctx)
 
         if (!K2049ThemePrefs.isAutoPlayNextEpisodeEnabled(ctx)) {
             isPlaying = false
@@ -853,6 +1005,34 @@ object RadioCommander {
                 )
             )
         }
+    }
+
+    /**
+     * Natychmiast dopisuje uruchamiany odcinek podcastu na 1. miejsce „Ostatnio słuchanych”,
+     * nie czekając na upływ pierwszych sekund odtwarzania.
+     */
+    private fun recordEpisodeStartedImmediately(
+        ctx: Context,
+        preset: PodcastPreset,
+        ep: EpisodeItem,
+        initialPosMs: Long
+    ) {
+        val safePos = if (initialPosMs > 4_000L) initialPosMs else 4_001L
+        PodcastHistoryStore.save(
+            ctx,
+            SavedProgress(
+                audioUrl = ep.audioUrl,
+                podcastName = preset.name,
+                episodeTitle = ep.title,
+                positionMs = safePos,
+                durationMs = ep.durationMs,
+                accentHex = preset.accentHex,
+                updatedAt = System.currentTimeMillis(),
+                artworkUrl = ep.artworkUrl.ifBlank { preset.artworkUrl },
+                isCompleted = false
+            )
+        )
+        notifyFavoritesOrRecentsChanged(ctx)
     }
 
     private fun ensurePlaybackServiceRunning() {
@@ -1106,6 +1286,9 @@ object RadioCommander {
         val exo = ensurePlayer(ctx)
         if (artBytes != null) currentArtBytes = artBytes
         currentArtUrl = artUrl
+        if (isCarSessionOrUiActive(ctx)) {
+            ensureAudibleVolumeForCarIfNeeded(ctx)
+        }
         syncPreferredBluetoothDeviceOnPlayer()
 
         if (!isPodcast) {
@@ -1131,11 +1314,13 @@ object RadioCommander {
         exo.prepare()
         exo.volume = currentExoGainForState()
 
-        if (btVoiceSessionInProgress && JoiAssistant.isSessionActive) {
+        if (btVoiceSessionInProgress && JoiAssistant.isSessionActive && !isCarSessionOrUiActive(ctx)) {
             explicitPauseDuringBtVoice = false
             resumePlaybackAfterBtVoice = true
         } else {
+            audioDuckedState = false
             pausedForActiveJoi = false
+            exo.volume = currentExoGainForState()
             exo.play()
         }
         onLiveMetadataChanged?.invoke()
@@ -1160,12 +1345,24 @@ object RadioCommander {
         waitingForNetworkRecovery = false
         explicitPauseDuringBtVoice = false
         pausedForActiveJoi = false
+        audioDuckedState = false
         mainHandler.post {
             val exo = ensurePlayer(c)
             forceNormalBluetoothAudioMode(c)
+            if (isCarSessionOrUiActive(c)) {
+                ensureAudibleVolumeForCarIfNeeded(c)
+            }
             syncPreferredBluetoothDeviceOnPlayer()
-            if (exo.currentMediaItem != null) exo.play()
-            else playRadioPreset(Catalog.radios.first(), speakConfirm = false)
+            exo.volume = currentExoGainForState()
+            if (exo.currentMediaItem != null) {
+                if (exo.playbackState == Player.STATE_IDLE || exo.playbackState == Player.STATE_ENDED) {
+                    exo.prepare()
+                }
+                exo.play()
+            } else {
+                playOrBootstrapForAuto(c)
+                return@post
+            }
             notifyUiState(c)
         }
     }
@@ -1215,9 +1412,12 @@ object RadioCommander {
         channelTitle = preset.name
         statusDetail = "${preset.subtitle} • NA ŻYWO"
         appContext?.let { ctx ->
+            ensureAudibleVolumeForCarIfNeeded(ctx)
+            syncPreferredBluetoothDeviceOnPlayer()
+            player?.volume = currentExoGainForState()
             FavoritesAndRecentsStore.recordRecentRadio(ctx, preset.name, preset.subtitle, preset.streamUrl, preset.artworkUrl, true)
             RadioRdsAndTrackArtEngine.onStationChanged(ctx, preset.name, vars.first().url, isPlayingRadio = true)
-            onAutoCatalogChanged?.invoke()
+            notifyFavoritesOrRecentsChanged(ctx)
         }
         val art = CarArtGenerator.getRadioLogoBytes(preset)
         currentArtBytes = art
@@ -1253,9 +1453,12 @@ object RadioCommander {
             channelTitle = name
             statusDetail = subtitle.ifBlank { "Polskie Radio Online" }
             ctx?.let { c ->
+                ensureAudibleVolumeForCarIfNeeded(c)
+                syncPreferredBluetoothDeviceOnPlayer()
+                player?.volume = currentExoGainForState()
                 FavoritesAndRecentsStore.recordRecentRadio(c, name, subtitle.ifBlank { "Polskie Radio Online" }, streamUrl, artworkUrl, false)
                 RadioRdsAndTrackArtEngine.onStationChanged(c, name, vars.first().url, isPlayingRadio = true)
-                onAutoCatalogChanged?.invoke()
+                notifyFavoritesOrRecentsChanged(c)
             }
             currentArtBytes = instantArtBytes
             currentArtUrl = artworkUrl
@@ -1327,6 +1530,14 @@ object RadioCommander {
             val resumeMs = if (saved != null && !saved.isCompleted && (saved.durationMs == 0L || saved.positionMs < saved.durationMs - 15000L)) {
                 saved.positionMs
             } else 0L
+
+            if (ctx != null) {
+                ensureAudibleVolumeForCarIfNeeded(ctx)
+                syncPreferredBluetoothDeviceOnPlayer()
+                player?.volume = currentExoGainForState()
+                recordEpisodeStartedImmediately(ctx, preset, ep, resumeMs)
+            }
+
             currentArtBytes = instantArtBytes
             currentArtUrl = artUrl
             notifyUiState()
@@ -1364,7 +1575,7 @@ object RadioCommander {
 
         appContext?.let { ctx ->
             FavoritesAndRecentsStore.recordRecentRadio(ctx, preset.name, preset.subtitle, preset.streamUrl, preset.artworkUrl, true)
-            onAutoCatalogChanged?.invoke()
+            notifyFavoritesOrRecentsChanged(ctx)
         }
         val art = CarArtGenerator.getRadioLogoBytes(preset)
         currentArtBytes = art
@@ -1382,9 +1593,6 @@ object RadioCommander {
         playRadioPreset(preset, speakConfirm)
     }
 
-    /**
-     * Bezpośrednie uruchomienie znanej stacji online (np. znalezionej przez skaner utworów RDS lub wyszukiwarkę gatunków Joi 3.0).
-     */
     fun playOnlineRadioDirect(
         name: String,
         subtitle: String,
@@ -1429,8 +1637,8 @@ object RadioCommander {
         currentArtUrl = artworkUrl
 
         ctx?.let { c ->
-            FavoritesAndRecentsStore.recordRecentRadio(c, name, subtitle.ifBlank { "Radio Online" }, streamUrl, artworkUrl, false)
-            onAutoCatalogChanged?.invoke()
+            FavoritesAndRecentsStore.recordRecentRadio(c, name, subtitle.ifBlank { "Radio Online" }, vars.first().url, artworkUrl, false)
+            notifyFavoritesOrRecentsChanged(c)
         }
         if (speakConfirm) speak("Włączam $name")
         notifyUiState()
@@ -1564,6 +1772,8 @@ object RadioCommander {
         if (saved?.isCompleted == true) {
             PodcastHistoryStore.markEpisodeUnplayed(ctx, ep.audioUrl, ep.title)
         }
+
+        recordEpisodeStartedImmediately(ctx, preset, ep, resumeMs)
 
         currentStreamVariants = listOf(StreamVariant(if (isLocalOffline) "Pamięć Offline" else "Podcast Audio", ep.audioUrl, 128, "MP3"))
         currentStreamIndex = 0
