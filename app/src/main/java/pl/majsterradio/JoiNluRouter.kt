@@ -1,362 +1,1605 @@
 package pl.majsterradio
 
+import android.content.Context
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import org.json.JSONObject
 import java.util.Locale
 
 /**
- * Twarda domena wyszukiwania wyznaczona przez lokalny mózg JOI 4.0:
- * - STRICT_POLISH_RADIO: absolutny zakaz przełączania na podcasty (szuka tylko w polskich stacjach),
- * - STRICT_POLISH_PODCAST: absolutny zakaz przełączania na stacje radiowe (szuka tylko w polskich podcastach),
- * - AUTO_CONTEXT: brak jawnego słowa kluczowego — decyduje kontekst i katalog.
+ * Rezultat analizy i wykonania intencji głosowej lub tekstowej przez JoiNluRouter (JOI 4.0).
  */
-enum class JoiMediaDomainLock {
-    STRICT_POLISH_RADIO,
-    STRICT_POLISH_PODCAST,
-    AUTO_CONTEXT
-}
-
-/**
- * Wynik analizy wstępnej JOI 4.0 (korekta fonetyczna STT + analiza kontekstu aktywnego odtwarzacza + mur domenowy).
- */
-data class JoiBrain4Interpretation(
-    val originalRaw: String,
-    val repairedRaw: String,
-    val repairedFolded: String,
-    val domainLock: JoiMediaDomainLock,
-    val cleanedStationOrPodcastQuery: String,
-    val contextualEpisodeNumber: Int? = null,
-    val isBlockedBareNoiseWord: Boolean = false,
-    val repairNotes: List<String> = emptyList()
+data class JoiRouterOutcome(
+    val spokenReply: String,
+    val executedActionSummary: String = spokenReply,
+    val expectFollowUpAnswer: Boolean = false,
+    val startedNewMedia: Boolean = false,
+    val explicitStopOrPause: Boolean = false,
+    val matchedIntent: JoiIntentKey = JoiIntentKey.UNKNOWN,
+    val nluDiagnosticJson: String = "",
+    val stateSnapshotBeforeJson: String = ""
 )
 
 /**
- * Lokalny Mózg Semantyczny i Kontekstowy JOI 4.0 (100% Offline, zero zewnętrznych API).
- *
- * Zbudowany i trenowany bezpośrednio na rzeczywistych logach użytkownika:
- * 1. Naprawia typowe błędy polskiego Google STT na słuchawkach BT („czewin” -> „przewin”,
- *    „podczas” -> „podcast”, „przedni odcinek” -> „poprzedni odcinek”, „pisz/śpisz” -> „scisz”).
- * 2. Rozumie ucięte przez mikrofon BT początki zdań na podstawie tego, co AKTUALNIE GRA w odtwarzaczu
- *    (niezależnie od otwartej zakładki UI): np. samo „o 5 minut” lub sam numer „618” podczas słuchania podcastu.
- * 3. Stawia żelazny mur między polskimi stacjami radiowymi a polskimi podcastami oraz blokuje
- *    przypadkowe podcasty obcojęzyczne (hiszpańskie, angielskie itp.).
+ * Centralny, w 100% lokalny router NLU JOI 4.0 (bez zewnętrznych kluczy API i bez ONNX):
+ * 1) Korekcja błędów fonetycznych Google STT ze słuchawek Bluetooth (na bazie logów),
+ * 2) Żelazny podział: Polskie Stacje Radiowe vs Polskie Podcasty,
+ * 3) Pełna niezależność od otwartej zakładki UI — sterowanie podcastem zawsze odnosi się
+ *    do aktualnie odtwarzanego kontentu w RadioCommander.
  */
-object JoiLocalBrain4 {
+object JoiNluRouter {
 
-    /**
-     * Wielowyrazowe prefiksy oznaczające na 100% domenę RADIOWĄ — są wycinane z zapytania,
-     * aby do wyszukiwarki trafiła czysta nazwa stacji (np. „Radio ZET na Święta”, a nie „radiowa radio zet”).
-     */
-    private val radioDomainPhrases = listOf(
-        "stacje radiowa", "stacja radiowa", "stacji radiowej",
-        "stacje muzyczna", "stacja muzyczna", "stacji muzycznej",
-        "rozglosnie radiowa", "rozglosnia radiowa", "rozglosnie", "rozglosnia",
-        "audycje radiowa", "audycja radiowa", "kanal radiowy", "kanalu radiowego",
-        "polskie radio", "polska stacje", "polska stacja", "stacje fm", "stacja fm"
+    private const val PREF_BRAIN = "k2049_joi_brain_v1"
+    private const val KEY_ALIASES = "aliases_json"
+    private const val MAX_BRAIN_BYTES = 512 * 1024
+
+    private val timerScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+    private var sleepTimerJob: Job? = null
+    @Volatile private var stopAtEndOfCurrentEpisode: Boolean = false
+    @Volatile private var lastDiscussedPodcast: PodcastPreset? = null
+
+    private val strictRadioPrefixes = listOf(
+        "stacje radiowa ", "stacja radiowa ", "stacji radiowej ",
+        "stacje muzyczna ", "stacja muzyczna ", "rozglosnie radiowa ",
+        "rozglosnie ", "audycje radiowa ", "kanal radiowy ",
+        "polskie radio ", "stacje ", "radia ", "radiowa ", "radio "
     )
 
-    /**
-     * Wielowyrazowe prefiksy oznaczające na 100% domenę PODCASTOWĄ.
-     */
-    private val podcastDomainPhrases = listOf(
-        "kanal podcastowy", "kanalu podcastowego", "audycje podcastowa",
-        "polski podcast", "polskie podcasty", "podcasty polskie", "seria podcastow"
+    private val strictPodcastMarkers = listOf(
+        "podcast", "podkast", "podcastu", "podkastu", "podcasty", "podkasty"
     )
 
-    /**
-     * Markery jednoznacznie wskazujące polską markę radiową (nawet gdy użytkownik nie powie słowa „radio”,
-     * np. „RMF FM na święta”, „Eska Rock”, „Złote Przeboje”, „Antyradio”, „TOK FM”).
-     */
-    private val knownPolishRadioBrands = listOf(
-        "rmf", "radio zet", "zet na swieta", "zet gold", "chillizet", "chilli zet",
-        "meloradio", "melo radio", "eska", "vox fm", "zlote przeboje", "antyradio",
-        "anty radio", "tok fm", "radio 357", "357", "nowy swiat", "radio kolor",
-        "radio plus", "radio pogoda", "muzo", "supernova", "radio wawa", "radio maryja",
-        "radio kierowcow", "jedynka", "trojka", "czworka", "pr24", "kampus", "radio fama"
-    )
-
-    /**
-     * Samotne słowa z uciętego STT, których NIGDY nie wolno wyszukiwać jako tytułu podcastu ani stacji
-     * (zapobiega włączaniu „Radio Naukowe” po uciętym „stację radiową” albo „Odcinek po odcinku” po „odcinek”).
-     */
-    private val blockedBareNoiseQueries = setOf(
-        "radio", "radia", "radiowa", "radiowe", "radiowy",
-        "stacja", "stacje", "stacji", "muzyczna", "rozglosnia",
-        "podcast", "podcasty", "podczas", "odcinek", "odcinki", "odcinka",
-        "minuta", "minute", "minuty", "minut", "sekund", "sekundy", "godzina",
-        "wlacz", "pusc", "odpal", "przelacz", "zmien", "znajdz"
-    )
-
-    /**
-     * Sprawdza, czy w odtwarzaczu faktycznie załadowany/odtwarzany jest podcast —
-     * całkowicie niezależnie od tego, jaką zakładkę użytkownik ogląda na ekranie smartfona!
-     */
-    fun isPodcastActuallyActiveInPlayer(): Boolean {
-        return RadioCommander.isPodcastMode || RadioCommander.currentEpisodeItem != null
+    fun init(context: Context) {
+        trimBrainIfNeeded(context)
     }
 
-    /**
-     * Główny potok rozumienia JOI 4.0 dla pojedynczej hipotezy STT.
-     */
-    fun analyzeCandidate(
-        rawPhrase: String,
-        foreignRequested: Boolean = false
-    ): JoiBrain4Interpretation {
-        val notes = ArrayList<String>(3)
-        var workingFolded = JoiPolishGrammarCatalog.stripLeadingFillers(
-            JoiPolishGrammarCatalog.foldPl(rawPhrase)
-        )
+    fun clearDialogContext() {
+        JoiContextSearchEngine.clearDialog()
+    }
 
-        if (workingFolded.isBlank()) {
-            return JoiBrain4Interpretation(
-                originalRaw = rawPhrase,
-                repairedRaw = rawPhrase,
-                repairedFolded = "",
-                domainLock = JoiMediaDomainLock.AUTO_CONTEXT,
-                cleanedStationOrPodcastQuery = "",
-                isBlockedBareNoiseWord = true
+    fun shouldStopAtEndOfEpisode(): Boolean = stopAtEndOfCurrentEpisode
+
+    fun consumeEndOfEpisodeSleepFlag(): Boolean {
+        val wasSet = stopAtEndOfCurrentEpisode
+        stopAtEndOfCurrentEpisode = false
+        return wasSet
+    }
+
+    private fun isPodcastContentActiveInPlayer(): Boolean =
+        RadioCommander.isPodcastMode ||
+            RadioCommander.currentPodcastPreset != null ||
+            RadioCommander.currentEpisodeItem != null
+
+    /**
+     * Naprawia przekręcenia Google STT ze słuchawek BT (np. „czewin”, „podczas”, ucięte „o 5 minut”, „618”, „pisz”).
+     */
+    private fun normalizeBtGlitchesJoi4(rawInput: String, podcastActiveNow: Boolean): String {
+        val trimmed = rawInput.trim()
+        if (trimmed.isBlank()) return ""
+        val folded = JoiPolishGrammarCatalog.foldPl(trimmed)
+
+        if (folded in setOf("pisz", "spisz", "cisz", "scis")) return "ścisz"
+        if (folded == "przedni odcinek" || folded == "badz poprzedni odcinek") return "poprzedni odcinek"
+        if (folded == "stepny odcinek") return "następny odcinek"
+
+        if (podcastActiveNow) {
+            if (Regex("^o\\s+\\d+\\s*(?:min|sek|godz).*").matches(folded)) {
+                return "przewiń $trimmed"
+            }
+            if (Regex("^do\\s+\\d+[:.]?\\d*\\s*(?:min|sek|godz).*").matches(folded)) {
+                return "przewiń $trimmed"
+            }
+            val bareNum = folded.toIntOrNull()
+            if (bareNum != null && bareNum in 1..2500 && bareNum != 357 && bareNum != 24) {
+                return "włącz odcinek $bareNum"
+            }
+        }
+
+        var fixed = " $trimmed "
+        val replacements = listOf(
+            Regex("(?i)\\b(czewin|czewim|czewiń|trzewiń|trzewin|przepij|przewij)\\b") to "przewiń",
+            Regex("(?i)\\b(kopnij)\\s+o\\b") to "cofnij o",
+            Regex("(?i)^\\s*podczas\\s+") to "podcast ",
+            Regex("(?i)^\\s*łącz\\s+") to "włącz ",
+            Regex("(?i)\\bradio\\s+z\\s+na\\s+święta\\b") to "Radio ZET na Święta",
+            Regex("(?i)\\bradio\\s+z\\b") to "Radio ZET"
+        )
+        for ((pattern, target) in replacements) {
+            fixed = pattern.replace(fixed, " $target ")
+        }
+        return fixed.replace(Regex("\\s+"), " ").trim()
+    }
+
+    suspend fun routeMultiCandidateAndExecute(
+        ctx: Context,
+        sttCandidates: List<String>,
+        allowLearnedLookup: Boolean = true
+    ): JoiRouterOutcome {
+        val startNs = System.nanoTime()
+        val stateBefore = JoiContextSearchEngine.buildJoi4StateSnapshotJson(ctx)
+        val podcastActive = isPodcastContentActiveInPlayer()
+
+        val cleanedList = sttCandidates
+            .map { stripWakeWords(it) }
+            .map { normalizeBtGlitchesJoi4(it, podcastActive) }
+            .filter { it.isNotBlank() }
+            .distinct()
+
+        if (cleanedList.isEmpty()) {
+            return JoiRouterOutcome(
+                spokenReply = "",
+                matchedIntent = JoiIntentKey.UNKNOWN,
+                stateSnapshotBeforeJson = stateBefore
             )
         }
 
-        val podcastActiveNow = isPodcastActuallyActiveInPlayer()
-
-        // 1. Naprawa fonetycznych przekręceń Google STT z prawdziwych logów BT
-        val (phoneticFixed, phoneticNote) = repairPhoneticSttErrors(workingFolded, podcastActiveNow)
-        if (phoneticNote != null) {
-            workingFolded = phoneticFixed
-            notes.add(phoneticNote)
+        if (JoiContextSearchEngine.hasActiveDialog()) {
+            for ((idx, cand) in cleanedList.withIndex()) {
+                handleActiveDialogTurn(ctx, cand, idx, startNs, stateBefore)?.let { return it }
+            }
         }
 
-        // 2. Kontekstowe dopełnianie uciętych komend podczas słuchania podcastu:
-        //    - ucięte „o 5 minut” / „do 5 minuty” -> dopisuje „przewin ...”
-        //    - samotna liczba np. „618” podczas słuchania odcinka #619 -> odcinek nr 618 bieżącego podcastu!
-        var contextualEpNum: Int? = null
-        if (podcastActiveNow) {
-            val bareDurationSeek = looksLikeClippedPodcastSeek(workingFolded)
-            if (bareDurationSeek != null) {
-                workingFolded = bareDurationSeek
-                notes.add("ctx_seek_repair->$bareDurationSeek")
-            } else {
-                val bareNum = Regex("^(\\d{1,4})$").find(workingFolded)?.groupValues?.get(1)?.toIntOrNull()
-                if (bareNum != null && bareNum in 1..2500 && bareNum != 357) {
-                    contextualEpNum = bareNum
-                    notes.add("ctx_episode_num->$bareNum")
+        if (allowLearnedLookup) {
+            for ((idx, cand) in cleanedList.withIndex()) {
+                val rule = JoiLearningStore.findMatchingRule(ctx, cand)
+                if (rule != null) {
+                    val delegated = executeSinglePhrase(
+                        ctx = ctx,
+                        rawPhrase = rule.targetCommandRaw,
+                        candidateRank = idx,
+                        startNs = startNs,
+                        stateBefore = stateBefore,
+                        allowMediaFallback = true
+                    )
+                    if (delegated != null) {
+                        return delegated.copy(
+                            executedActionSummary = "Reguła nauki („$cand” ➔ „${rule.targetCommandRaw}”): ${delegated.executedActionSummary}"
+                        )
+                    }
                 }
             }
         }
 
-        // 3. Wyznaczenie twardej domeny: POLSKIE RADIO vs POLSKI PODCAST
-        val domainLock = resolveDomainLock(workingFolded)
+        for ((idx, cand) in cleanedList.withIndex()) {
+            val strictHit = executeSinglePhrase(
+                ctx = ctx,
+                rawPhrase = cand,
+                candidateRank = idx,
+                startNs = startNs,
+                stateBefore = stateBefore,
+                allowMediaFallback = false
+            )
+            if (strictHit != null) return strictHit
+        }
 
-        // 4. Wyciągnięcie czystej nazwy stacji lub podcastu (bez śmieci typu „stację radiową”, „podczas” itp.)
-        val cleanedQuery = extractCleanTargetQuery(workingFolded, domainLock)
-
-        // 5. Ochrona przed uruchomieniem losowego podcastu/stacji z pojedynczego uciętego słowa („radiową”, „odcinek”, „minut”)
-        val isBareNoise = cleanedQuery.isBlank() ||
-            cleanedQuery in blockedBareNoiseQueries ||
-            (!foreignRequested && Regex("^o?\\s*\\d+\\s*(min|sek|godz).*").matches(cleanedQuery))
-
-        return JoiBrain4Interpretation(
-            originalRaw = rawPhrase,
-            repairedRaw = workingFolded,
-            repairedFolded = workingFolded,
-            domainLock = domainLock,
-            cleanedStationOrPodcastQuery = cleanedQuery,
-            contextualEpisodeNumber = contextualEpNum,
-            isBlockedBareNoiseWord = isBareNoise,
-            repairNotes = notes
-        )
+        return executeSinglePhrase(
+            ctx = ctx,
+            rawPhrase = cleanedList.first(),
+            candidateRank = 0,
+            startNs = startNs,
+            stateBefore = stateBefore,
+            allowMediaFallback = true
+        ) ?: buildUnknownOutcome(cleanedList.first(), startNs, stateBefore)
     }
 
-    /**
-     * Naprawia udokumentowane w logach błędy słuchawkowe Google STT.
-     */
-    private fun repairPhoneticSttErrors(
-        folded: String,
-        podcastActiveNow: Boolean
-    ): Pair<String, String?> {
-        var s = folded
+    suspend fun parseAndExecute(
+        ctx: Context,
+        rawInput: String,
+        allowLearnedLookup: Boolean = true
+    ): JoiRouterOutcome = routeMultiCandidateAndExecute(ctx, listOf(rawInput), allowLearnedLookup)
 
-        // Samotne „pisz” / „spisz” / „cisz” (ucięte „ścisz” z logu #4)
-        if (s == "pisz" || s == "spisz" || s == "cisz" || s == "sciszaj") {
-            return "scisz" to "stt:pisz->scisz"
-        }
+    private suspend fun handleActiveDialogTurn(
+        ctx: Context,
+        rawCandidate: String,
+        rank: Int,
+        startNs: Long,
+        stateBefore: String
+    ): JoiRouterOutcome? {
+        val f = JoiPolishGrammarCatalog.stripLeadingFillers(JoiPolishGrammarCatalog.foldPl(rawCandidate))
+        if (f.isBlank()) return null
 
-        // Przekręcone „przewiń”: „czewin”, „czewim”, „trzewin”, „przepij”, „film do przodu”
-        val seekTypoRegex = Regex("^(czewin|czewim|trzewin|przewim|przepij|przebij|przemin)\\b")
-        if (seekTypoRegex.containsMatchIn(s)) {
-            s = s.replaceFirst(seekTypoRegex, "przewin")
-            return s to "stt:seek_verb->przewin"
-        }
-        if (s.startsWith("film do przodu")) {
-            s = s.replaceFirst("film do przodu", "przewin do przodu")
-            return s to "stt:film->przewin"
-        }
-        if (s.startsWith("kopnij o ")) {
-            s = s.replaceFirst("kopnij o ", "cofnij o ")
-            return s to "stt:kopnij->cofnij"
-        }
-
-        // Ucięty „poprzedni odcinek” -> „przedni odcinek” / „badz poprzedni odcinek” (z logu #13 i #14)
-        if (s == "przedni odcinek" || s.endsWith(" przedni odcinek") || s == "badz poprzedni odcinek") {
-            return "poprzedni odcinek" to "stt:przedni->poprzedni_odcinek"
-        }
-        if (s == "stepny odcinek" || s.endsWith(" stepny odcinek")) {
-            return "nastepny odcinek" to "stt:stepny->nastepny_odcinek"
+        if (matchesDirectPhrase(f, JoiIntentKey.DIALOG_CANCEL)) {
+            JoiContextSearchEngine.clearDialog()
+            return buildOutcome(
+                reply = "Dobrze, zostajemy przy obecnym odtwarzaniu.",
+                action = "Anulowano wybór z listy dialogowej",
+                intent = JoiIntentKey.DIALOG_CANCEL,
+                slots = mapOf("sttRank" to rank),
+                startNs = startNs,
+                stateBefore = stateBefore
+            )
         }
 
-        // Typowy błąd Google STT: „podczas [Nazwa]” zamiast „podcast [Nazwa]” (z logu #16: „podczas Przemek górczyk”)
-        val podczasAsPodcast = Regex("^(?:wlacz\\s+|pusc\\s+|odpal\\s+)?podczas\\s+(.+)$").find(s)
-        if (podczasAsPodcast != null) {
-            val tail = podczasAsPodcast.groupValues[1]
-            // Nie ruszamy prawdziwego zdania czasowego typu „podczas jazdy”, ale nazwy kanałów naprawiamy
-            if (!tail.startsWith("jazdy") && !tail.startsWith("biegania") && !tail.startsWith(" snu")) {
-                return "wlacz podcast $tail" to "stt:podczas->podcast"
+        if (matchesDirectPhrase(f, JoiIntentKey.DIALOG_MORE_RESULTS)) {
+            val nextPage = JoiContextSearchEngine.nextDialogPage() ?: return null
+            if (nextPage.pageItems.isEmpty()) {
+                JoiContextSearchEngine.clearDialog()
+                return buildOutcome(
+                    reply = "Nie mam już więcej propozycji na tej liście.",
+                    action = "Koniec listy propozycji",
+                    intent = JoiIntentKey.DIALOG_MORE_RESULTS,
+                    slots = mapOf("remaining" to 0),
+                    startNs = startNs,
+                    stateBefore = stateBefore
+                )
+            }
+            val reply = formatPaginatedPrompt(nextPage, isNextPage = true)
+            return buildOutcome(
+                reply = reply,
+                action = "Kolejna strona wyników (${nextPage.pageItems.size}, zostało ${nextPage.remainingAfterPage})",
+                intent = JoiIntentKey.DIALOG_MORE_RESULTS,
+                slots = mapOf("shown" to nextPage.pageItems.size, "remaining" to nextPage.remainingAfterPage),
+                startNs = startNs,
+                stateBefore = stateBefore,
+                expectFollowUp = true
+            )
+        }
+
+        val picked = JoiContextSearchEngine.selectFromActiveDialog(rawCandidate) ?: return null
+        return executePickedCandidate(ctx, picked, rank, startNs, stateBefore)
+    }
+
+    private suspend fun executePickedCandidate(
+        ctx: Context,
+        picked: JoiSearchCandidate,
+        rank: Int,
+        startNs: Long,
+        stateBefore: String
+    ): JoiRouterOutcome = when (picked) {
+        is JoiSearchCandidate.PodcastEpisodeHit -> {
+            lastDiscussedPodcast = picked.podcast
+            RadioCommander.playPodcastEpisode(picked.podcast, picked.episode, autoResume = true, speakConfirm = false)
+            buildOutcome(
+                reply = "Już włączam ${picked.podcast.name}: ${picked.episode.title}.",
+                action = "Wybrano z dialogu: ${picked.shortLogLabel}",
+                intent = JoiIntentKey.DIALOG_SELECT_INDEX,
+                slots = mapOf("podcast" to picked.podcast.name, "episode" to picked.episode.title, "sttRank" to rank),
+                startNs = startNs,
+                stateBefore = stateBefore,
+                startedNewMedia = true
+            )
+        }
+        is JoiSearchCandidate.RadioStationHit -> {
+            RadioCommander.playOnlineRadioDirect(
+                name = picked.name,
+                subtitle = picked.subtitle,
+                streamUrl = picked.streamUrl,
+                artworkUrl = picked.artworkUrl,
+                speakConfirm = false
+            )
+            buildOutcome(
+                reply = "Przełączam na ${picked.name}.",
+                action = "Wybrano stację z dialogu: ${picked.name}",
+                intent = JoiIntentKey.DIALOG_SELECT_INDEX,
+                slots = mapOf("station" to picked.name, "sttRank" to rank),
+                startNs = startNs,
+                stateBefore = stateBefore,
+                startedNewMedia = true
+            )
+        }
+    }
+
+    private suspend fun executeSinglePhrase(
+        ctx: Context,
+        rawPhrase: String,
+        candidateRank: Int,
+        startNs: Long,
+        stateBefore: String,
+        allowMediaFallback: Boolean
+    ): JoiRouterOutcome? {
+        val aliasedRaw = applySavedAliases(ctx, rawPhrase)
+        val foldedFull = JoiPolishGrammarCatalog.foldPl(aliasedRaw)
+        val f = JoiPolishGrammarCatalog.stripLeadingFillers(foldedFull)
+        if (f.isBlank()) return null
+
+        if (f.startsWith("zapamietaj ") || f.startsWith("naucz sie ")) {
+            return handleTeachAlias(ctx, f, startNs, stateBefore)
+        }
+
+        if (matchesDirectPhrase(f, JoiIntentKey.PAUSE_STOP)) {
+            RadioCommander.pause(ctx)
+            return buildOutcome(
+                reply = "Zatrzymałam odtwarzanie.",
+                action = "Pauza",
+                intent = JoiIntentKey.PAUSE_STOP,
+                slots = mapOf("sttRank" to candidateRank),
+                startNs = startNs,
+                stateBefore = stateBefore,
+                explicitStopOrPause = true
+            )
+        }
+        if (matchesDirectPhrase(f, JoiIntentKey.PLAY_RESUME)) {
+            RadioCommander.resume(ctx)
+            return buildOutcome(
+                reply = "Wznawiam.",
+                action = "Wznowienie odtwarzania",
+                intent = JoiIntentKey.PLAY_RESUME,
+                slots = mapOf("sttRank" to candidateRank),
+                startNs = startNs,
+                stateBefore = stateBefore,
+                startedNewMedia = true
+            )
+        }
+
+        handleVolumeIntents(f, candidateRank, startNs, stateBefore)?.let { return it }
+
+        JoiTimeAndDateParser.parseSeekCommand(aliasedRaw)?.let { seekSpec ->
+            return executeSeekSpec(seekSpec, candidateRank, startNs, stateBefore)
+        }
+
+        handleSpeedAndSleepIntents(ctx, f, aliasedRaw, candidateRank, startNs, stateBefore)?.let { return it }
+
+        if (f.contains("czulosc") && (f.contains("tla") || f.contains("tlo") || f.contains("nasluch") || f.contains("mikrofon"))) {
+            val lvl = JoiTimeAndDateParser.parseSpokenInt(f)?.coerceIn(1, 5)
+            if (lvl != null) {
+                val applied = RadioCommander.setGuardSensitivity(ctx, lvl)
+                return buildOutcome(
+                    reply = "Ustawiłam czułość nasłuchu w tle na poziom $applied z pięciu.",
+                    action = "Czułość VoiceGuard: $applied/5",
+                    intent = JoiIntentKey.SET_GUARD_SENSITIVITY,
+                    slots = mapOf("level" to applied),
+                    startNs = startNs,
+                    stateBefore = stateBefore
+                )
             }
         }
 
-        // „łącz [X]” (ucięte „włącz”)
-        if (s.startsWith("lacz ") && s.length >= 8) {
-            return "wlacz ${s.removePrefix("lacz ").trim()}" to "stt:lacz->wlacz"
-        }
+        handleRdsAndScheduleInfoIntents(f, candidateRank, startNs, stateBefore)?.let { return it }
+        handleFindNowPlayingTrackIntent(ctx, f, candidateRank, startNs, stateBefore)?.let { return it }
+        handleFavoritesIntents(ctx, f, candidateRank, startNs, stateBefore)?.let { return it }
+        handleNextPrevContextual(ctx, f, candidateRank, startNs, stateBefore)?.let { return it }
+        handleOfflineAndCompletionIntents(ctx, f, candidateRank, startNs, stateBefore)?.let { return it }
+        handleContextualTopicSearchIntents(ctx, f, candidateRank, startNs, stateBefore)?.let { return it }
+        handleRadioGenreOrRegionIntents(ctx, f, candidateRank, startNs, stateBefore)?.let { return it }
 
-        // Samotne „odcinek” gdy gra podcast -> nic nie rób z katalogiem
-        if (podcastActiveNow && s == "odcinek") {
-            return s to "ctx:bare_odcinek_blocked"
-        }
-
-        return s to null
+        return handlePlaySpecificMediaIntent(
+            ctx = ctx,
+            foldedClean = f,
+            rawPhrase = aliasedRaw,
+            candidateRank = candidateRank,
+            startNs = startNs,
+            stateBefore = stateBefore,
+            allowFuzzyFallback = allowMediaFallback
+        )
     }
 
-    /**
-     * Wykrywa ucięte przez słuchawki BT komendy przewijania czasu (np. samo „o 5 minut”, „5 minut do przodu”,
-     * „do 10 minuty”), aby NIGDY nie trafiły do wyszukiwarki podcastów.
-     */
-    private fun looksLikeClippedPodcastSeek(folded: String): String? {
-        if (folded.startsWith("przewin") || folded.startsWith("cofnij") ||
-            folded.startsWith("skocz") || folded.startsWith("ustaw") ||
-            folded.contains("wylacz za ") || folded.contains("uspij") || folded.contains("timer")
-        ) {
-            return null
+    private fun handleVolumeIntents(
+        f: String,
+        rank: Int,
+        startNs: Long,
+        stateBefore: String
+    ): JoiRouterOutcome? {
+        if (matchesDirectPhrase(f, JoiIntentKey.VOLUME_MUTE)) {
+            RadioCommander.mutePlaybackAudio()
+            return buildOutcome("Wyciszono.", "Wyciszenie 0%", JoiIntentKey.VOLUME_MUTE, emptyMap(), startNs, stateBefore)
+        }
+        if (matchesDirectPhrase(f, JoiIntentKey.VOLUME_UNMUTE)) {
+            val pct = RadioCommander.unmutePlaybackAudio()
+            return buildOutcome("Przywracam głośność na $pct procent.", "Odciszenie ($pct%)", JoiIntentKey.VOLUME_UNMUTE, mapOf("pct" to pct), startNs, stateBefore)
+        }
+        if (matchesDirectPhrase(f, JoiIntentKey.VOLUME_MAX)) {
+            RadioCommander.adjustVolumePercent(100)
+            return buildOutcome("Głośność na sto procent.", "Głośność 100%", JoiIntentKey.VOLUME_MAX, mapOf("pct" to 100), startNs, stateBefore)
+        }
+        if (matchesDirectPhrase(f, JoiIntentKey.VOLUME_HALF_DOWN)) {
+            val newPct = RadioCommander.scaleVolumeByRelativePercent(50, decrease = true)
+            return buildOutcome("Ściszyłam o połowę, teraz jest $newPct procent.", "Ściszenie o 50% -> $newPct%", JoiIntentKey.VOLUME_HALF_DOWN, mapOf("pct" to newPct), startNs, stateBefore)
+        }
+        if (matchesDirectPhrase(f, JoiIntentKey.VOLUME_QUARTER_DOWN)) {
+            val newPct = RadioCommander.scaleVolumeByRelativePercent(25, decrease = true)
+            return buildOutcome("Ściszyłam o jedną czwartą, do $newPct procent.", "Ściszenie o 25% -> $newPct%", JoiIntentKey.VOLUME_QUARTER_DOWN, mapOf("pct" to newPct), startNs, stateBefore)
         }
 
-        // Np. „o 5 minut”, „o 30 sekund”, „o jedna minute”
-        if (Regex("^o\\s+(\\d{1,3}|[a-z]+)\\s*(min|sek|godz).*").matches(folded)) {
-            return "przewin $folded"
+        val isDown = f.contains("scisz") || f.contains("ciszej") || f.contains("przyscisz") || f.contains("przykrec") || f.contains("zmniejsz glos")
+        val isUp = f.contains("podglos") || f.contains("glosniej") || f.contains("zglosnij") || f.contains("podkrec") || f.contains("zwieksz glos")
+        val hasVolWord = f.contains("glosnosc") || f.contains("poziom glosu")
+
+        if (!isDown && !isUp && !hasVolWord) return null
+
+        val pctNum = Regex("(\\d{1,3})\\s*(?:%|procent)?").find(f)?.groupValues?.get(1)?.toIntOrNull()
+            ?: JoiTimeAndDateParser.parseSpokenInt(f)
+
+        if (pctNum != null && (f.contains(" o ") || (isDown || isUp) && (f.contains("%") || f.contains("procent")))) {
+            val applied = RadioCommander.scaleVolumeByRelativePercent(pctNum.coerceIn(5, 95), decrease = isDown)
+            return buildOutcome(
+                reply = "Głośność $applied procent.",
+                action = "Zmiana względna głośności -> $applied%",
+                intent = JoiIntentKey.VOLUME_DELTA_PERCENT,
+                slots = mapOf("deltaPct" to pctNum, "down" to isDown, "resultPct" to applied, "sttRank" to rank),
+                startNs = startNs,
+                stateBefore = stateBefore
+            )
         }
-        // Np. „do 5 minuty”, „do 10:00 minuty”, „do piatej minuty”
-        if (Regex("^do\\s+(\\d{1,3}(?::\\d{2})?|[a-z]+)\\s*(min|sek|godz).*").matches(folded)) {
-            return "przewin $folded"
+
+        if (pctNum != null && (hasVolWord || f.contains(" na "))) {
+            val target = pctNum.coerceIn(0, 100)
+            RadioCommander.adjustVolumePercent(target)
+            return buildOutcome(
+                reply = "Głośność ustawiona na $target procent.",
+                action = "Głośność ustawiona na $target%",
+                intent = JoiIntentKey.VOLUME_SET_PERCENT,
+                slots = mapOf("pct" to target, "sttRank" to rank),
+                startNs = startNs,
+                stateBefore = stateBefore
+            )
         }
-        // Np. „5 minut do przodu” / „2 minuty do tylu”
-        if (Regex("^(\\d{1,3}|[a-z]+)\\s*(min|sek)[a-z]*\\s+do\\s+(przodu|tylu)$").matches(folded)) {
-            return if (folded.endsWith("tylu")) "cofnij o $folded" else "przewin o $folded"
+
+        if (isUp || isDown) {
+            val smallStep = f.contains("troche") || f.contains("minimalnie") || f.contains("lekko") || f.contains("odrobine")
+            val cur = RadioCommander.getCurrentVolumePercent()
+            val step = if (smallStep) 9 else 16
+            val target = if (isUp) (cur + step).coerceAtMost(100) else (cur - step).coerceAtLeast(4)
+            RadioCommander.adjustVolumePercent(target)
+            return buildOutcome(
+                reply = "Głośność $target procent.",
+                action = if (isUp) "Głośniej -> $target%" else "Ciszej -> $target%",
+                intent = if (isUp) JoiIntentKey.VOLUME_UP else JoiIntentKey.VOLUME_DOWN,
+                slots = mapOf("pct" to target, "sttRank" to rank),
+                startNs = startNs,
+                stateBefore = stateBefore
+            )
+        }
+
+        return null
+    }
+
+    private fun executeSeekSpec(
+        spec: JoiSeekSpec,
+        rank: Int,
+        startNs: Long,
+        stateBefore: String
+    ): JoiRouterOutcome {
+        if (!isPodcastContentActiveInPlayer()) {
+            return buildOutcome(
+                reply = "Teraz gra radio na żywo — przewijanie czasu działa podczas słuchania podcastów.",
+                action = "Odmowa przewijania (tryb radia na żywo)",
+                intent = JoiIntentKey.SEEK_RELATIVE_FORWARD,
+                slots = mapOf("mode" to "RADIO"),
+                startNs = startNs,
+                stateBefore = stateBefore
+            )
+        }
+
+        return when (spec) {
+            is JoiSeekSpec.Restart -> {
+                RadioCommander.seekToMs(0L)
+                buildOutcome(
+                    reply = "Wracam na sam początek odcinka.",
+                    action = "Przewinięto na początek (0:00)",
+                    intent = JoiIntentKey.SEEK_RESTART,
+                    slots = mapOf("targetMs" to 0L, "sttRank" to rank),
+                    startNs = startNs,
+                    stateBefore = stateBefore
+                )
+            }
+            is JoiSeekSpec.AbsoluteMs -> {
+                val dur = RadioCommander.getDurationMs()
+                val safeTarget = if (dur > 0L) spec.targetMs.coerceIn(0L, (dur - 2_000L).coerceAtLeast(0L)) else spec.targetMs
+                RadioCommander.seekToMs(safeTarget)
+                buildOutcome(
+                    reply = "Przewijam do ${spec.spokenLabel}.",
+                    action = "Skok do ${spec.spokenLabel}",
+                    intent = JoiIntentKey.SEEK_ABSOLUTE,
+                    slots = mapOf("targetMs" to safeTarget, "sttRank" to rank),
+                    startNs = startNs,
+                    stateBefore = stateBefore
+                )
+            }
+            is JoiSeekSpec.RelativeMs -> {
+                RadioCommander.seekRelativeMs(spec.deltaMs)
+                val back = spec.deltaMs < 0L
+                buildOutcome(
+                    reply = if (back) "Cofam o ${spec.spokenLabel}." else "Przewijam do przodu o ${spec.spokenLabel}.",
+                    action = if (back) "Cofnięto o ${spec.spokenLabel}" else "Przeskoczono o +${spec.spokenLabel}",
+                    intent = if (back) JoiIntentKey.SEEK_RELATIVE_BACKWARD else JoiIntentKey.SEEK_RELATIVE_FORWARD,
+                    slots = mapOf("deltaMs" to spec.deltaMs, "sttRank" to rank),
+                    startNs = startNs,
+                    stateBefore = stateBefore
+                )
+            }
+            is JoiSeekSpec.FractionOfDuration -> {
+                val dur = RadioCommander.getDurationMs()
+                if (dur <= 0L) {
+                    buildOutcome(
+                        reply = "Jeszcze nie znam pełnej długości tego odcinka — spróbuj za chwilę lub podaj minutę.",
+                        action = "Brak czasu trwania dla ułamka odcinka",
+                        intent = JoiIntentKey.SEEK_ABSOLUTE,
+                        slots = mapOf("fraction" to spec.fraction),
+                        startNs = startNs,
+                        stateBefore = stateBefore
+                    )
+                } else {
+                    val target = (dur * spec.fraction).toLong().coerceIn(0L, dur)
+                    RadioCommander.seekToMs(target)
+                    val clock = JoiTimeAndDateParser.formatDurationPolish(target)
+                    buildOutcome(
+                        reply = "Ustawiam na ${spec.spokenLabel}, czyli $clock.",
+                        action = "Skok na ułamek ${spec.fraction} ($clock)",
+                        intent = JoiIntentKey.SEEK_ABSOLUTE,
+                        slots = mapOf("fraction" to spec.fraction, "targetMs" to target, "sttRank" to rank),
+                        startNs = startNs,
+                        stateBefore = stateBefore
+                    )
+                }
+            }
+        }
+    }
+
+    private fun handleSpeedAndSleepIntents(
+        ctx: Context,
+        f: String,
+        rawText: String,
+        rank: Int,
+        startNs: Long,
+        stateBefore: String
+    ): JoiRouterOutcome? {
+        if (matchesDirectPhrase(f, JoiIntentKey.SPEED_NORMAL)) {
+            RadioCommander.setPlaybackSpeed(1.0f)
+            return buildOutcome("Przywracam normalną prędkość odtwarzania.", "Prędkość 1.0x", JoiIntentKey.SPEED_NORMAL, mapOf("speed" to 1.0), startNs, stateBefore)
+        }
+        if (f.contains("poltora") && f.contains("predkosc")) {
+            RadioCommander.setPlaybackSpeed(1.5f)
+            return buildOutcome("Ustawiam prędkość półtora raza.", "Prędkość 1.5x", JoiIntentKey.SPEED_SET, mapOf("speed" to 1.5), startNs, stateBefore)
+        }
+        if (f.contains("predkosc") || f.contains("tempo")) {
+            val decMatch = Regex("(\\d)[.,](\\d{1,2})").find(f)
+            val speedVal = when {
+                decMatch != null -> "${decMatch.groupValues[1]}.${decMatch.groupValues[2]}".toFloatOrNull()
+                f.contains("dwa") || f.contains("podwojn") -> 2.0f
+                else -> null
+            }
+            if (speedVal != null) {
+                val clamped = speedVal.coerceIn(0.6f, 2.5f)
+                RadioCommander.setPlaybackSpeed(clamped)
+                return buildOutcome("Ustawiam prędkość ${String.format(Locale.US, "%.2f", clamped)} raza.", "Prędkość ${clamped}x", JoiIntentKey.SPEED_SET, mapOf("speed" to clamped), startNs, stateBefore)
+            }
+        }
+        if (matchesDirectPhrase(f, JoiIntentKey.SPEED_FASTER)) {
+            val next = (RadioCommander.playbackSpeed + 0.25f).coerceAtMost(2.25f)
+            RadioCommander.setPlaybackSpeed(next)
+            return buildOutcome("Przyspieszam do ${String.format(Locale.US, "%.2f", next)} raza.", "Przyspieszenie -> ${next}x", JoiIntentKey.SPEED_FASTER, mapOf("speed" to next), startNs, stateBefore)
+        }
+        if (matchesDirectPhrase(f, JoiIntentKey.SPEED_SLOWER)) {
+            val next = (RadioCommander.playbackSpeed - 0.20f).coerceAtLeast(0.70f)
+            RadioCommander.setPlaybackSpeed(next)
+            return buildOutcome("Zwalniam do ${String.format(Locale.US, "%.2f", next)} raza.", "Zwolnienie -> ${next}x", JoiIntentKey.SPEED_SLOWER, mapOf("speed" to next), startNs, stateBefore)
+        }
+
+        if (matchesDirectPhrase(f, JoiIntentKey.SLEEP_TIMER_CANCEL)) {
+            sleepTimerJob?.cancel()
+            sleepTimerJob = null
+            stopAtEndOfCurrentEpisode = false
+            return buildOutcome("Anulowałam wyłącznik czasowy.", "Anulowano Sleep Timer", JoiIntentKey.SLEEP_TIMER_CANCEL, emptyMap(), startNs, stateBefore)
+        }
+        if (matchesDirectPhrase(f, JoiIntentKey.SLEEP_TIMER_END_OF_EPISODE)) {
+            sleepTimerJob?.cancel()
+            if (!isPodcastContentActiveInPlayer()) {
+                return buildOutcome("Teraz gra radio na żywo — powiedz na przykład: wyłącz za 30 minut.", "Brak odcinka dla timera końca odcinka", JoiIntentKey.SLEEP_TIMER_END_OF_EPISODE, emptyMap(), startNs, stateBefore)
+            }
+            val remMs = (RadioCommander.getDurationMs() - RadioCommander.getPositionMs()).coerceAtLeast(0L)
+            stopAtEndOfCurrentEpisode = true
+            if (remMs > 5_000L) {
+                val effectiveWait = (remMs / RadioCommander.playbackSpeed.coerceAtLeast(0.5f)).toLong()
+                sleepTimerJob = timerScope.launch {
+                    delay(effectiveWait)
+                    if (stopAtEndOfCurrentEpisode) {
+                        stopAtEndOfCurrentEpisode = false
+                        RadioCommander.pause(ctx)
+                    }
+                }
+            }
+            return buildOutcome("Dobrze, zatrzymam odtwarzanie po zakończeniu tego odcinka.", "Timer: koniec odcinka", JoiIntentKey.SLEEP_TIMER_END_OF_EPISODE, mapOf("remMs" to remMs), startNs, stateBefore)
+        }
+
+        JoiTimeAndDateParser.parseSleepTimerMinutes(rawText)?.let { mins ->
+            sleepTimerJob?.cancel()
+            stopAtEndOfCurrentEpisode = false
+            sleepTimerJob = timerScope.launch {
+                delay(mins * 60_000L)
+                RadioCommander.pause(ctx)
+            }
+            return buildOutcome(
+                reply = "Ustawiłam wyłącznik — zatrzymam granie za $mins minut.",
+                action = "Sleep Timer: $mins min",
+                intent = JoiIntentKey.SLEEP_TIMER_SET,
+                slots = mapOf("minutes" to mins, "sttRank" to rank),
+                startNs = startNs,
+                stateBefore = stateBefore
+            )
+        }
+
+        return null
+    }
+
+    private fun handleRdsAndScheduleInfoIntents(
+        f: String,
+        rank: Int,
+        startNs: Long,
+        stateBefore: String
+    ): JoiRouterOutcome? {
+        if (matchesDirectPhrase(f, JoiIntentKey.RADIO_RDS_HISTORY)) {
+            val hist = RadioCommander.liveTrackHistory.toList()
+            val prevTracks = if (RadioCommander.liveRdsTrack.isNotBlank()) hist.drop(1) else hist
+            val reply = if (prevTracks.isEmpty()) {
+                "Nie mam jeszcze zapisanych wcześniejszych utworów z tej stacji."
+            } else {
+                "Przed chwilą na ${RadioCommander.currentStationTitle} leciało: ${prevTracks.take(3).joinToString(", a wcześniej ")}."
+            }
+            return buildOutcome(reply, "Odczyt historii RDS (${prevTracks.size})", JoiIntentKey.RADIO_RDS_HISTORY, mapOf("count" to prevTracks.size), startNs, stateBefore)
+        }
+
+        if (matchesDirectPhrase(f, JoiIntentKey.RADIO_EPG_SCHEDULE)) {
+            val card = RadioCommander.getCurrentRadioEpgCard().lines().take(3).joinToString(". ")
+            return buildOutcome(card, "Odczyt ramówki EPG", JoiIntentKey.RADIO_EPG_SCHEDULE, emptyMap(), startNs, stateBefore)
+        }
+
+        if (matchesDirectPhrase(f, JoiIntentKey.RADIO_WHAT_IS_PLAYING)) {
+            val reply = if (isPodcastContentActiveInPlayer()) {
+                val pod = RadioCommander.currentPodcastPreset?.name ?: RadioCommander.channelTitle
+                val ep = RadioCommander.currentEpisodeItem?.title ?: ""
+                val rem = (RadioCommander.getDurationMs() - RadioCommander.getPositionMs()).coerceAtLeast(0L)
+                val remStr = if (rem >= 60_000L) " Zostało około ${rem / 60_000L} minut." else ""
+                "Słuchasz podcastu $pod, odcinek: $ep.$remStr"
+            } else {
+                val track = RadioRdsAndTrackArtEngine.currentTrack
+                if (track != null) {
+                    "Na stacji ${RadioCommander.currentStationTitle} gra teraz ${track.displayLine}."
+                } else if (RadioCommander.liveRdsTrack.isNotBlank()) {
+                    "Na stacji ${RadioCommander.currentStationTitle} gra teraz ${RadioCommander.liveRdsTrack}."
+                } else {
+                    "Słuchasz stacji ${RadioCommander.currentStationTitle}. Rozgłośnia nie wysyła w tej chwili tytułu utworu."
+                }
+            }
+            return buildOutcome(reply, "Informacja co teraz gra", JoiIntentKey.RADIO_WHAT_IS_PLAYING, mapOf("sttRank" to rank), startNs, stateBefore)
+        }
+
+        return null
+    }
+
+    private suspend fun handleFindNowPlayingTrackIntent(
+        ctx: Context,
+        f: String,
+        rank: Int,
+        startNs: Long,
+        stateBefore: String
+    ): JoiRouterOutcome? {
+        val trigger = JoiPolishGrammarCatalog.nowPlayingSearchTriggers.firstOrNull { f.startsWith(it) || f.contains(" $it ") }
+            ?: return null
+
+        var query = f.substringAfter(trigger).trim()
+            .removePrefix("teraz ")
+            .removePrefix("utwor ")
+            .removePrefix("piosenka ")
+            .removePrefix("zespol ")
+            .trim()
+
+        if (query.isBlank() || query.contains("ta piosenk") || query.contains("ten utwor") || query.contains("tego wykonawc")) {
+            val curRds = RadioRdsAndTrackArtEngine.currentTrack
+            query = curRds?.artist?.ifBlank { curRds.title } ?: ""
+        }
+
+        if (query.length < 2) {
+            return buildOutcome("Powiedz nazwę wykonawcy lub tytuł piosenki, której mam poszukać w polskich stacjach.", "Brak zapytania dla skanera RDS", JoiIntentKey.RADIO_FIND_NOW_PLAYING_TRACK, emptyMap(), startNs, stateBefore)
+        }
+
+        val matches = withContext(Dispatchers.IO) {
+            RadioRdsAndTrackArtEngine.findStationsPlayingQuery(ctx, query, maxStationsToScan = 22)
+        }
+
+        if (matches.isEmpty()) {
+            return buildOutcome(
+                reply = "Sprawdziłam polskie stacje na żywo — w tej chwili nigdzie nie gra $query.",
+                action = "Skaner RDS: brak wyników dla „$query”",
+                intent = JoiIntentKey.RADIO_FIND_NOW_PLAYING_TRACK,
+                slots = mapOf("query" to query, "matches" to 0),
+                startNs = startNs,
+                stateBefore = stateBefore
+            )
+        }
+
+        if (matches.size == 1) {
+            val hit = matches.first()
+            RadioCommander.playOnlineRadioDirect(hit.stationName, hit.stationSubtitle, hit.streamUrl, hit.stationArtworkUrl, speakConfirm = false)
+            return buildOutcome(
+                reply = "Znalazłam! Na ${hit.stationName} gra teraz ${hit.track.displayLine}. Już przełączam.",
+                action = "Skaner RDS -> włączono ${hit.stationName} (${hit.track.displayLine})",
+                intent = JoiIntentKey.RADIO_FIND_NOW_PLAYING_TRACK,
+                slots = mapOf("query" to query, "station" to hit.stationName, "track" to hit.track.displayLine, "sttRank" to rank),
+                startNs = startNs,
+                stateBefore = stateBefore,
+                startedNewMedia = true
+            )
+        }
+
+        val candidates = matches.map { m ->
+            JoiSearchCandidate.RadioStationHit(m.stationName, m.stationSubtitle, m.streamUrl, m.stationArtworkUrl, m.track.displayLine)
+        }
+        val page = JoiContextSearchEngine.startPaginatedSession("gdzie gra $query", candidates, autoPlayIfSingle = true)
+        val reply = formatPaginatedPrompt(page, isNextPage = false)
+        return buildOutcome(
+            reply = reply,
+            action = "Skaner RDS: znaleziono ${matches.size} stacje dla „$query”",
+            intent = JoiIntentKey.RADIO_FIND_NOW_PLAYING_TRACK,
+            slots = mapOf("query" to query, "matches" to matches.size),
+            startNs = startNs,
+            stateBefore = stateBefore,
+            expectFollowUp = true
+        )
+    }
+
+    private fun handleFavoritesIntents(
+        ctx: Context,
+        f: String,
+        rank: Int,
+        startNs: Long,
+        stateBefore: String
+    ): JoiRouterOutcome? {
+        if (matchesDirectPhrase(f, JoiIntentKey.RADIO_FAVORITE_ADD)) {
+            if (!RadioCommander.isCurrentItemFavorite(ctx)) {
+                RadioCommander.toggleCurrentItemFavorite(ctx)
+            }
+            return buildOutcome("Dodałam ${RadioCommander.channelTitle} do ulubionych.", "Dodano do ulubionych", JoiIntentKey.RADIO_FAVORITE_ADD, emptyMap(), startNs, stateBefore)
+        }
+        if (matchesDirectPhrase(f, JoiIntentKey.RADIO_FAVORITE_REMOVE)) {
+            if (RadioCommander.isCurrentItemFavorite(ctx)) {
+                RadioCommander.toggleCurrentItemFavorite(ctx)
+            }
+            return buildOutcome("Usunęłam ${RadioCommander.channelTitle} z ulubionych.", "Usunięto z ulubionych", JoiIntentKey.RADIO_FAVORITE_REMOVE, emptyMap(), startNs, stateBefore)
+        }
+        if (matchesDirectPhrase(f, JoiIntentKey.RADIO_PLAY_FAVORITE)) {
+            val favs = FavoritesAndRecentsStore.getFavoriteRadios(ctx)
+            return if (favs.isNotEmpty()) {
+                val firstFav = favs.first()
+                val preset = Catalog.radios.firstOrNull { it.name.equals(firstFav.name, ignoreCase = true) }
+                if (preset != null) {
+                    RadioCommander.playRadioPreset(preset, speakConfirm = false)
+                } else {
+                    RadioCommander.playOnlineRadioDirect(firstFav.name, firstFav.subtitle, firstFav.streamUrl, firstFav.artworkUrl, speakConfirm = false)
+                }
+                buildOutcome("Włączam Twoje ulubione radio: ${firstFav.name}.", "Ulubione radio: ${firstFav.name}", JoiIntentKey.RADIO_PLAY_FAVORITE, mapOf("station" to firstFav.name, "sttRank" to rank), startNs, stateBefore, startedNewMedia = true)
+            } else {
+                val def = Catalog.radios.first()
+                RadioCommander.playRadioPreset(def, speakConfirm = false)
+                buildOutcome("Nie masz jeszcze zapisanych ulubionych stacji — włączam ${def.name}.", "Brak ulubionych -> ${def.name}", JoiIntentKey.RADIO_PLAY_FAVORITE, emptyMap(), startNs, stateBefore, startedNewMedia = true)
+            }
         }
         return null
     }
 
-    /**
-     * Rozstrzyga twardą blokadę domeny: Radio vs Podcast.
-     */
-    private fun resolveDomainLock(folded: String): JoiMediaDomainLock {
-        val padded = " $folded "
+    private suspend fun handleNextPrevContextual(
+        ctx: Context,
+        f: String,
+        rank: Int,
+        startNs: Long,
+        stateBefore: String
+    ): JoiRouterOutcome? {
+        val podcastActive = isPodcastContentActiveInPlayer()
+        val explicitPodcastNext = f.contains("odcinek") && (f.contains("nastepn") || f.contains("kolejn") || f.contains("dalej"))
+        val explicitPodcastPrev = f.contains("odcinek") && (f.contains("poprzedn") || f.contains("wczesniejsz") || f.contains("cofnij") || f.contains("wroc"))
+        val explicitRadioNext = matchesDirectPhrase(f, JoiIntentKey.RADIO_NEXT)
+        val explicitRadioPrev = matchesDirectPhrase(f, JoiIntentKey.RADIO_PREV)
 
-        // Wyjątek: „Radio Naukowe” to słynny polski podcast!
-        if (folded.contains("radio naukowe") || folded.contains("radia naukowego")) {
-            return JoiMediaDomainLock.STRICT_POLISH_PODCAST
-        }
+        val ambiguousNext = f in listOf("nastepny", "kolejny", "pusc kolejny", "przelacz dalej", "dalej")
+        val ambiguousPrev = f in listOf("poprzedni", "poprzednia", "wczesniejszy", "wroc")
 
-        val hasExplicitPodcastWord = podcastDomainPhrases.any { folded.contains(it) } ||
-            padded.contains(" podcast ") || padded.contains(" podcasty ") ||
-            padded.contains(" podcastu ") || padded.contains(" podkast ") ||
-            padded.contains(" odcinek ") || padded.contains(" odcinki ")
-
-        val hasExplicitRadioPhrase = radioDomainPhrases.any { folded.contains(it) } ||
-            padded.contains(" radio ") || padded.contains(" radia ") ||
-            padded.contains(" stacje ") || padded.contains(" stacja ") ||
-            padded.contains(" radiowa ") || padded.contains(" fm ")
-
-        if (hasExplicitRadioPhrase && !hasExplicitPodcastWord) {
-            return JoiMediaDomainLock.STRICT_POLISH_RADIO
-        }
-        if (hasExplicitPodcastWord && !hasExplicitRadioPhrase) {
-            return JoiMediaDomainLock.STRICT_POLISH_PODCAST
-        }
-
-        // Marki radiowe wypowiedziane bez słowa „radio” (np. „RMF FM na święta”, „Zet na święta”)
-        if (!hasExplicitPodcastWord && knownPolishRadioBrands.any { brand ->
-                folded == brand || folded.startsWith("$brand ") || padded.contains(" $brand ")
+        if (explicitPodcastNext || (ambiguousNext && podcastActive)) {
+            val res = JoiContextSearchEngine.stepEpisodeInCurrentPodcast(ctx, nextChronological = true)
+            if (res.success && res.podcast != null && res.episode != null) {
+                lastDiscussedPodcast = res.podcast
+                RadioCommander.playPodcastEpisode(res.podcast, res.episode, autoResume = true, speakConfirm = false)
             }
-        ) {
-            return JoiMediaDomainLock.STRICT_POLISH_RADIO
+            return buildOutcome(
+                reply = res.spokenMessage,
+                action = "Następny odcinek: ${res.episode?.title ?: "brak"}",
+                intent = JoiIntentKey.PODCAST_NEXT_EPISODE,
+                slots = mapOf("podcast" to res.podcast?.name, "episode" to res.episode?.title, "sttRank" to rank),
+                startNs = startNs,
+                stateBefore = stateBefore,
+                startedNewMedia = res.success
+            )
         }
 
-        return JoiMediaDomainLock.AUTO_CONTEXT
+        if (explicitPodcastPrev || (ambiguousPrev && podcastActive)) {
+            val res = JoiContextSearchEngine.stepEpisodeInCurrentPodcast(ctx, nextChronological = false)
+            if (res.success && res.podcast != null && res.episode != null) {
+                lastDiscussedPodcast = res.podcast
+                RadioCommander.playPodcastEpisode(res.podcast, res.episode, autoResume = true, speakConfirm = false)
+            }
+            return buildOutcome(
+                reply = res.spokenMessage,
+                action = "Poprzedni odcinek: ${res.episode?.title ?: "brak"}",
+                intent = JoiIntentKey.PODCAST_PREV_EPISODE,
+                slots = mapOf("podcast" to res.podcast?.name, "episode" to res.episode?.title, "sttRank" to rank),
+                startNs = startNs,
+                stateBefore = stateBefore,
+                startedNewMedia = res.success
+            )
+        }
+
+        if (explicitRadioNext || (ambiguousNext && !podcastActive)) {
+            RadioCommander.nextRadioPreset(speakConfirm = false)
+            return buildOutcome("Przełączam na ${RadioCommander.currentStationTitle}.", "Następna stacja: ${RadioCommander.currentStationTitle}", JoiIntentKey.RADIO_NEXT, mapOf("station" to RadioCommander.currentStationTitle), startNs, stateBefore, startedNewMedia = true)
+        }
+
+        if (explicitRadioPrev || (ambiguousPrev && !podcastActive)) {
+            RadioCommander.prevRadioPreset(speakConfirm = false)
+            return buildOutcome("Wracam do ${RadioCommander.currentStationTitle}.", "Poprzednia stacja: ${RadioCommander.currentStationTitle}", JoiIntentKey.RADIO_PREV, mapOf("station" to RadioCommander.currentStationTitle), startNs, stateBefore, startedNewMedia = true)
+        }
+
+        return null
     }
 
-    /**
-     * Czyści zapytanie ze wszystkich czasowników i określników typu medium („włącz stację radiową Radio ZET na święta” -> „radio zet na swieta”).
-     */
-    private fun extractCleanTargetQuery(folded: String, domain: JoiMediaDomainLock): String {
-        var q = folded.trim()
+    private suspend fun handleOfflineAndCompletionIntents(
+        ctx: Context,
+        f: String,
+        rank: Int,
+        startNs: Long,
+        stateBefore: String
+    ): JoiRouterOutcome? {
+        if (matchesDirectPhrase(f, JoiIntentKey.PODCAST_MARK_COMPLETED)) {
+            val pod = RadioCommander.currentPodcastPreset
+            val ep = RadioCommander.currentEpisodeItem
+            if (pod == null || ep == null) {
+                return buildOutcome("Teraz nie jest otwarty żaden odcinek podcastu.", "Brak odcinka do oznaczenia", JoiIntentKey.PODCAST_MARK_COMPLETED, emptyMap(), startNs, stateBefore)
+            }
+            PodcastHistoryStore.markEpisodeCompleted(ctx, pod.name, ep, pod.accentHex, pod.artworkUrl)
+            return buildOutcome("Oznaczyłam odcinek jako ukończony.", "Ukończono ✓: ${ep.title}", JoiIntentKey.PODCAST_MARK_COMPLETED, mapOf("episode" to ep.title), startNs, stateBefore)
+        }
 
-        // Usunięcie czasowników uruchomienia
-        for (verb in JoiPolishGrammarCatalog.playVerbs.sortedByDescending { it.length }) {
-            if (q.startsWith("$verb ")) {
-                q = q.removePrefix("$verb ").trim()
+        if (matchesDirectPhrase(f, JoiIntentKey.PODCAST_LIST_OFFLINE)) {
+            val list = MajsterOfflineStore.getAllEntries(ctx)
+            if (list.isEmpty()) {
+                return buildOutcome("Nie masz jeszcze żadnych odcinków pobranych w pamięci Offline.", "Lista Offline: 0", JoiIntentKey.PODCAST_LIST_OFFLINE, mapOf("count" to 0), startNs, stateBefore)
+            }
+            val cands = list.map { e ->
+                val pod = OnlineCatalogRepository.resolveOrBuildPodcastPreset(ctx, e.podcastName, e.artworkUrl, e.rssUrl, e.itunesId)
+                JoiSearchCandidate.PodcastEpisodeHit(pod, e.toEpisodeItem(), score = 10)
+            }
+            val page = JoiContextSearchEngine.startPaginatedSession("pobrane offline", cands, autoPlayIfSingle = false)
+            val reply = "Masz pobrane ${list.size} odcinki offline. " + formatPaginatedPrompt(page, isNextPage = false)
+            return buildOutcome(reply, "Lista Offline (${list.size})", JoiIntentKey.PODCAST_LIST_OFFLINE, mapOf("count" to list.size), startNs, stateBefore, expectFollowUp = true)
+        }
+
+        if (matchesDirectPhrase(f, JoiIntentKey.PODCAST_PLAY_OFFLINE)) {
+            val list = MajsterOfflineStore.getAllEntries(ctx)
+            if (list.isEmpty()) {
+                return buildOutcome("Pamięć Offline jest pusta. Powiedz: pobierz ten odcinek offline, gdy słuchasz podcastu.", "Brak plików Offline", JoiIntentKey.PODCAST_PLAY_OFFLINE, emptyMap(), startNs, stateBefore)
+            }
+            val chosen = list.firstOrNull { !PodcastHistoryStore.isEpisodeCompleted(ctx, it.audioUrl, it.episodeTitle) } ?: list.first()
+            RadioCommander.playOfflineEntry(chosen, speakConfirm = false)
+            return buildOutcome("Włączam z pamięci Offline ${chosen.podcastName}: ${chosen.episodeTitle}.", "Odtwarzanie Offline: ${chosen.episodeTitle}", JoiIntentKey.PODCAST_PLAY_OFFLINE, mapOf("episode" to chosen.episodeTitle), startNs, stateBefore, startedNewMedia = true)
+        }
+
+        val dlTrigger = JoiPolishGrammarCatalog.offlineDownloadTriggers.firstOrNull { f.startsWith(it) || f.contains(it) }
+        if (dlTrigger != null) {
+            val tail = f.substringAfter(dlTrigger).trim().removePrefix("offline").trim()
+            if (tail.length >= 3) {
+                val targetPod = withContext(Dispatchers.IO) { JoiContextSearchEngine.resolvePodcastChannel(ctx, tail) }
+                if (targetPod != null) {
+                    val eps = withContext(Dispatchers.IO) { RadioCommander.fetchPodcastEpisodesList(targetPod, maxCount = 5) }
+                    val latest = eps.firstOrNull()
+                    if (latest != null) {
+                        MajsterOfflineStore.startDownload(ctx, targetPod.name, latest, targetPod.artworkUrl, targetPod.accentHex)
+                        return buildOutcome("Pobieram w tle najnowszy odcinek ${targetPod.name}: ${latest.title}.", "Pobieranie Offline: ${latest.title}", JoiIntentKey.PODCAST_DOWNLOAD_OFFLINE, mapOf("podcast" to targetPod.name, "sttRank" to rank), startNs, stateBefore)
+                    }
+                }
+            }
+            val curPod = RadioCommander.currentPodcastPreset
+            val curEp = RadioCommander.currentEpisodeItem
+            if (curPod != null && curEp != null) {
+                if (MajsterOfflineStore.isDownloaded(ctx, curEp.audioUrl)) {
+                    return buildOutcome("Ten odcinek masz już zapisany w pamięci Offline.", "Już w Offline", JoiIntentKey.PODCAST_DOWNLOAD_OFFLINE, emptyMap(), startNs, stateBefore)
+                }
+                MajsterOfflineStore.startDownload(ctx, curPod.name, curEp, curPod.artworkUrl, curPod.accentHex)
+                return buildOutcome("Pobieram ten odcinek do pamięci Offline.", "Pobieranie Offline bieżącego odcinka", JoiIntentKey.PODCAST_DOWNLOAD_OFFLINE, mapOf("episode" to curEp.title), startNs, stateBefore)
+            }
+            return buildOutcome("Włącz najpierw odcinek podcastu lub powiedz na przykład: pobierz najnowszy odcinek Astrofazy.", "Brak odcinka do pobrania", JoiIntentKey.PODCAST_DOWNLOAD_OFFLINE, emptyMap(), startNs, stateBefore)
+        }
+
+        return null
+    }
+
+    private suspend fun handleContextualTopicSearchIntents(
+        ctx: Context,
+        f: String,
+        rank: Int,
+        startNs: Long,
+        stateBefore: String
+    ): JoiRouterOutcome? {
+        if (matchesDirectPhrase(f, JoiIntentKey.SEARCH_SIMILAR_TOPIC)) {
+            if (!isPodcastContentActiveInPlayer() || RadioCommander.currentEpisodeItem == null) {
+                return buildOutcome("Włącz najpierw dowolny odcinek podcastu, żebym wiedziała, do jakiego tematu szukać podobnych rozmów.", "Brak aktywnego odcinka dla podobnego tematu", JoiIntentKey.SEARCH_SIMILAR_TOPIC, emptyMap(), startNs, stateBefore)
+            }
+            val page = JoiContextSearchEngine.searchSimilarToCurrentEpisode(ctx)
+            if (page.pageItems.isEmpty()) {
+                return buildOutcome("Nie znalazłam w polskich podcastach innych odcinków o zbliżonym temacie.", "Podobny temat: 0 wyników", JoiIntentKey.SEARCH_SIMILAR_TOPIC, emptyMap(), startNs, stateBefore)
+            }
+            return buildOutcome(
+                reply = formatPaginatedPrompt(page, isNextPage = false),
+                action = "Szukanie podobnych odcinków (${page.totalMatches})",
+                intent = JoiIntentKey.SEARCH_SIMILAR_TOPIC,
+                slots = mapOf("total" to page.totalMatches, "sttRank" to rank),
+                startNs = startNs,
+                stateBefore = stateBefore,
+                expectFollowUp = true
+            )
+        }
+
+        val topicTriggers = listOf(
+            "podcasty o ", "podcast o ", "odcinki o ", "odcinek o ",
+            "rozmowa o ", "rozmowy o ", "wywiad o ", "audycja o ",
+            "cos ciekawego o ", "cos o ", "znajdz cos o ", "poszukaj o "
+        )
+        val matchedTrigger = topicTriggers.firstOrNull { f.contains(it) } ?: return null
+
+        val beforeTrigger = stripPlayVerbPrefix(f.substringBefore(matchedTrigger).trim())
+            .removePrefix("polskie ").removePrefix("polski ").removePrefix("zagraniczne ").trim()
+        if (beforeTrigger.length >= 3 && beforeTrigger !in setOf("znajdz", "szukaj", "podaj", "jakies", "jakis")) {
+            return null
+        }
+
+        val foreignCode = JoiPolishGrammarCatalog.detectForeignMode(f)
+        val topicRaw = f.substringAfter(matchedTrigger).trim()
+        if (topicRaw.length < 3) return null
+
+        val page = JoiContextSearchEngine.searchPodcastEpisodesByTopic(ctx, topicRaw, foreignCode = foreignCode)
+        if (page.pageItems.isEmpty()) {
+            return buildOutcome("Nie znalazłam polskich odcinków na temat: $topicRaw.", "Szukanie tematyczne „$topicRaw”: 0", JoiIntentKey.SEARCH_TOPIC_PODCASTS, mapOf("topic" to topicRaw), startNs, stateBefore)
+        }
+
+        return buildOutcome(
+            reply = formatPaginatedPrompt(page, isNextPage = false),
+            action = "Wyszukiwanie tematyczne „$topicRaw” (${page.totalMatches} wyników)",
+            intent = JoiIntentKey.SEARCH_TOPIC_PODCASTS,
+            slots = mapOf("topic" to topicRaw, "total" to page.totalMatches, "foreign" to (foreignCode ?: "PL"), "sttRank" to rank),
+            startNs = startNs,
+            stateBefore = stateBefore,
+            expectFollowUp = true
+        )
+    }
+
+    private suspend fun handleRadioGenreOrRegionIntents(
+        ctx: Context,
+        f: String,
+        rank: Int,
+        startNs: Long,
+        stateBefore: String
+    ): JoiRouterOutcome? {
+        if (strictPodcastMarkers.any { f.contains(it) } || f.contains("odcinek")) return null
+
+        val foreignCode = JoiPolishGrammarCatalog.detectForeignMode(f)
+        val wantsRadioStyle = JoiPolishGrammarCatalog.radioKeywords.any { f.contains(it) } ||
+            f.contains("cos ") || f.contains("muzyk") || f.contains("jakies ") || foreignCode != null
+
+        if (!wantsRadioStyle) return null
+
+        val matchedRegion = JoiPolishGrammarCatalog.polishRegions.entries.firstOrNull { (_, variants) ->
+            variants.any { v -> (" $f ").contains(" $v ") }
+        }?.key
+
+        if (matchedRegion != null && (f.contains("radio") || f.contains("stacj") || f.contains("regional"))) {
+            val hit = withContext(Dispatchers.IO) {
+                JoiContextSearchEngine.findBestRadioByGenreOrRegion(ctx, genreKey = null, regionName = matchedRegion, foreignCode = null)
+            }
+            if (hit != null) {
+                RadioCommander.playOnlineRadioDirect(hit.name, hit.subtitle, hit.streamUrl, hit.artworkUrl, speakConfirm = false)
+                return buildOutcome("Włączam stację z regionu $matchedRegion: ${hit.name}.", "Radio regionalne ($matchedRegion): ${hit.name}", JoiIntentKey.RADIO_PLAY_BY_REGION, mapOf("region" to matchedRegion, "station" to hit.name), startNs, stateBefore, startedNewMedia = true)
+            }
+        }
+
+        val matchedGenre = JoiPolishGrammarCatalog.radioGenres.entries.firstOrNull { (_, synonyms) ->
+            synonyms.any { syn -> (" $f ").contains(" $syn ") }
+        }?.key
+
+        if (matchedGenre != null) {
+            val hit = withContext(Dispatchers.IO) {
+                JoiContextSearchEngine.findBestRadioByGenreOrRegion(ctx, genreKey = matchedGenre, regionName = null, foreignCode = foreignCode)
+            }
+            if (hit != null) {
+                RadioCommander.playOnlineRadioDirect(hit.name, hit.subtitle, hit.streamUrl, hit.artworkUrl, speakConfirm = false)
+                return buildOutcome(
+                    reply = "Włączam ${hit.name}.",
+                    action = "Radio wg gatunku ($matchedGenre): ${hit.name}",
+                    intent = JoiIntentKey.RADIO_PLAY_BY_GENRE,
+                    slots = mapOf("genre" to matchedGenre, "station" to hit.name, "foreign" to (foreignCode ?: "PL"), "sttRank" to rank),
+                    startNs = startNs,
+                    stateBefore = stateBefore,
+                    startedNewMedia = true
+                )
+            }
+        }
+
+        return null
+    }
+
+    private suspend fun handlePlaySpecificMediaIntent(
+        ctx: Context,
+        foldedClean: String,
+        rawPhrase: String,
+        candidateRank: Int,
+        startNs: Long,
+        stateBefore: String,
+        allowFuzzyFallback: Boolean
+    ): JoiRouterOutcome? {
+        val hasPlayVerb = hasLeadingPlayVerb(foldedClean)
+        val body = stripPlayVerbPrefix(foldedClean)
+        if (body.isBlank()) return null
+
+        if (matchesDirectPhrase(foldedClean, JoiIntentKey.PODCAST_RESUME_LAST) || body in listOf("ostatni podcast", "podcast")) {
+            if (RadioCommander.resumeLastPodcast(ctx, speakConfirm = false)) {
+                lastDiscussedPodcast = RadioCommander.currentPodcastPreset
+                return buildOutcome("Wznawiam podcast ${RadioCommander.channelTitle}.", "Wznowiono ostatni podcast: ${RadioCommander.channelTitle}", JoiIntentKey.PODCAST_RESUME_LAST, emptyMap(), startNs, stateBefore, startedNewMedia = true)
+            }
+        }
+
+        val isRadioNaukoweException = body.contains("radio naukowe")
+        val explicitPodcastDomain = isRadioNaukoweException ||
+            strictPodcastMarkers.any { (" $body ").contains(" $it ") } ||
+            body.contains("odcinek") || body.contains("odcinki")
+
+        val matchedRadioPrefix = if (!explicitPodcastDomain) {
+            strictRadioPrefixes.firstOrNull { body.startsWith(it) || body == it.trim() }
+        } else null
+
+        val hasRadioBrand = !explicitPodcastDomain && (
+            body.startsWith("rmf") || body.startsWith("eska") || body.startsWith("antyradio") ||
+                body.startsWith("vox") || body.startsWith("tok fm") || body.contains("radio zet")
+            )
+
+        val strictRadioOnly = (matchedRadioPrefix != null || hasRadioBrand) && !explicitPodcastDomain
+
+        if (strictRadioOnly) {
+            val cleanedStationQuery = stripAllRadioPrefixes(body)
+            if (cleanedStationQuery.length < 2) {
+                return buildOutcome(
+                    reply = "Jaką polską stację radiową mam włączyć?",
+                    action = "Dopytanie o nazwę stacji radiowej",
+                    intent = JoiIntentKey.RADIO_PLAY_STATION,
+                    slots = mapOf("incomplete" to body),
+                    startNs = startNs,
+                    stateBefore = stateBefore,
+                    expectFollowUp = true
+                )
+            }
+            return resolveAndPlayPolishRadioStrict(ctx, cleanedStationQuery, candidateRank, startNs, stateBefore)
+        }
+
+        val stationBody = stripAllRadioPrefixes(body)
+        val canonicalStation = if (!explicitPodcastDomain) {
+            JoiPolishGrammarCatalog.stationAliases[stationBody] ?: JoiPolishGrammarCatalog.stationAliases[body]
+        } else null
+
+        if (canonicalStation != null) {
+            val preset = Catalog.radios.firstOrNull { JoiPolishGrammarCatalog.foldPl(it.name) == JoiPolishGrammarCatalog.foldPl(canonicalStation) }
+            if (preset != null) {
+                RadioCommander.playRadioPreset(preset, speakConfirm = false)
+            } else {
+                RadioCommander.playOnlineRadioByName(canonicalStation, speakConfirm = false)
+            }
+            return buildOutcome(
+                reply = "Włączam $canonicalStation.",
+                action = "Włączono stację (alias): $canonicalStation",
+                intent = JoiIntentKey.RADIO_PLAY_STATION,
+                slots = mapOf("station" to canonicalStation, "sttRank" to candidateRank),
+                startNs = startNs,
+                stateBefore = stateBefore,
+                startedNewMedia = true
+            )
+        }
+
+        if (!explicitPodcastDomain) {
+            val exactPreset = Catalog.radios.firstOrNull { r ->
+                val rn = JoiPolishGrammarCatalog.foldPl(r.name)
+                rn == stationBody || r.keywords.any { kw -> kw == stationBody }
+            }
+            if (exactPreset != null) {
+                RadioCommander.playRadioPreset(exactPreset, speakConfirm = false)
+                return buildOutcome(
+                    reply = "Włączam ${exactPreset.name}.",
+                    action = "Włączono stację: ${exactPreset.name}",
+                    intent = JoiIntentKey.RADIO_PLAY_STATION,
+                    slots = mapOf("station" to exactPreset.name, "sttRank" to candidateRank),
+                    startNs = startNs,
+                    stateBefore = stateBefore,
+                    startedNewMedia = true
+                )
+            }
+        }
+
+        val dateSpec = JoiTimeAndDateParser.parseDateRange(rawPhrase)
+        val epNumber = JoiTimeAndDateParser.extractEpisodeNumber(rawPhrase)
+        val wantsLatest = body.contains("najnowsz") || body.contains("ostatni odcinek") || body.contains("nowy odcinek")
+        val wantsResume = foldedClean.startsWith("wznow ") || foldedClean.startsWith("dokoncz ") || foldedClean.startsWith("wroc do ")
+        val foreignCode = JoiPolishGrammarCatalog.detectForeignMode(foldedClean)
+
+        val strippedChannelCandidate = extractChannelNameFromPodcastCommand(body)
+        val isValidChannelQuery = strippedChannelCandidate.length >= 3 &&
+            !Regex("^(?:o\\s+)?\\d+\\s*(?:min|sek|godz).*").matches(strippedChannelCandidate)
+
+        val contextualPodcast: PodcastPreset? = when {
+            isValidChannelQuery -> withContext(Dispatchers.IO) {
+                val resolved = JoiContextSearchEngine.resolvePodcastChannel(ctx, strippedChannelCandidate, foreignCode)
+                if (resolved != null && foreignCode == null && looksLikeUnwantedForeignPodcast(resolved.name)) {
+                    null
+                } else {
+                    resolved
+                }
+            }
+            (dateSpec != null || epNumber != null || wantsLatest) ->
+                RadioCommander.currentPodcastPreset ?: lastDiscussedPodcast
+            else -> null
+        }
+
+        if (contextualPodcast != null) {
+            lastDiscussedPodcast = contextualPodcast
+
+            if (dateSpec != null) {
+                val eps = withContext(Dispatchers.IO) { RadioCommander.fetchPodcastEpisodesList(contextualPodcast, maxCount = 260) }
+                val page = JoiContextSearchEngine.searchEpisodesByDateRange(
+                    preset = contextualPodcast,
+                    episodes = eps,
+                    startMs = dateSpec.startMs,
+                    endMs = dateSpec.endMs,
+                    rangeLabel = dateSpec.spokenLabel
+                )
+                if (page.totalMatches == 0) {
+                    return buildOutcome(
+                        reply = "W okresie ${dateSpec.spokenLabel} nie znalazłam odcinków w ${contextualPodcast.name}.",
+                        action = "Brak odcinków z okresu ${dateSpec.spokenLabel} (${contextualPodcast.name})",
+                        intent = JoiIntentKey.PODCAST_PLAY_BY_DATE,
+                        slots = mapOf("podcast" to contextualPodcast.name, "period" to dateSpec.spokenLabel),
+                        startNs = startNs,
+                        stateBefore = stateBefore
+                    )
+                }
+                page.singleImmediateHit?.let { single ->
+                    if (single is JoiSearchCandidate.PodcastEpisodeHit) {
+                        RadioCommander.playPodcastEpisode(single.podcast, single.episode, autoResume = true, speakConfirm = false)
+                        return buildOutcome(
+                            reply = "Włączam odcinek ${contextualPodcast.name} (${dateSpec.spokenLabel}): ${single.episode.title}.",
+                            action = "Włączono odcinek z daty: ${single.episode.title}",
+                            intent = JoiIntentKey.PODCAST_PLAY_BY_DATE,
+                            slots = mapOf("podcast" to contextualPodcast.name, "period" to dateSpec.spokenLabel, "episode" to single.episode.title),
+                            startNs = startNs,
+                            stateBefore = stateBefore,
+                            startedNewMedia = true
+                        )
+                    }
+                }
+                val reply = formatPaginatedPrompt(page, isNextPage = false)
+                return buildOutcome(
+                    reply = reply,
+                    action = "Lista ${page.totalMatches} odcinków z okresu ${dateSpec.spokenLabel}",
+                    intent = JoiIntentKey.PODCAST_PLAY_BY_DATE,
+                    slots = mapOf("podcast" to contextualPodcast.name, "period" to dateSpec.spokenLabel, "matches" to page.totalMatches),
+                    startNs = startNs,
+                    stateBefore = stateBefore,
+                    expectFollowUp = true
+                )
+            }
+
+            if (epNumber != null) {
+                val eps = withContext(Dispatchers.IO) { RadioCommander.fetchPodcastEpisodesList(contextualPodcast, maxCount = 450) }
+                val byNum = JoiContextSearchEngine.findEpisodeByNumber(eps, epNumber)
+                return if (byNum != null) {
+                    RadioCommander.playPodcastEpisode(contextualPodcast, byNum, autoResume = true, speakConfirm = false)
+                    buildOutcome(
+                        reply = "Włączam ${contextualPodcast.name}, odcinek $epNumber: ${byNum.title}.",
+                        action = "Odcinek #$epNumber w ${contextualPodcast.name}",
+                        intent = JoiIntentKey.PODCAST_PLAY_BY_NUMBER,
+                        slots = mapOf("podcast" to contextualPodcast.name, "number" to epNumber, "episode" to byNum.title),
+                        startNs = startNs,
+                        stateBefore = stateBefore,
+                        startedNewMedia = true
+                    )
+                } else {
+                    buildOutcome(
+                        reply = "Nie znalazłam odcinka numer $epNumber na kanale ${contextualPodcast.name}.",
+                        action = "Brak odcinka #$epNumber w ${contextualPodcast.name}",
+                        intent = JoiIntentKey.PODCAST_PLAY_BY_NUMBER,
+                        slots = mapOf("podcast" to contextualPodcast.name, "number" to epNumber),
+                        startNs = startNs,
+                        stateBefore = stateBefore
+                    )
+                }
+            }
+
+            if (!wantsLatest) {
+                val saved = PodcastHistoryStore.getLatestForPodcast(ctx, contextualPodcast.name)
+                if (saved != null && (!saved.isCompleted || wantsResume)) {
+                    RadioCommander.resumeSavedPodcast(saved, speakConfirm = false)
+                    val min = (saved.positionMs / 60_000L).coerceAtLeast(1L)
+                    return buildOutcome(
+                        reply = "Wznawiam ${contextualPodcast.name} od $min minuty.",
+                        action = "Wznowiono ${contextualPodcast.name} (${saved.episodeTitle})",
+                        intent = JoiIntentKey.PODCAST_PLAY,
+                        slots = mapOf("podcast" to contextualPodcast.name, "resumeMin" to min),
+                        startNs = startNs,
+                        stateBefore = stateBefore,
+                        startedNewMedia = true
+                    )
+                }
+            }
+
+            val eps = withContext(Dispatchers.IO) { RadioCommander.fetchPodcastEpisodesList(contextualPodcast, maxCount = 30) }
+            if (eps.isNotEmpty()) {
+                RadioCommander.playPodcastEpisode(contextualPodcast, eps.first(), autoResume = true, speakConfirm = false)
+                return buildOutcome(
+                    reply = "Włączam najnowszy odcinek ${contextualPodcast.name}: ${eps.first().title}.",
+                    action = "Najnowszy odcinek ${contextualPodcast.name}",
+                    intent = if (wantsLatest) JoiIntentKey.PODCAST_PLAY_LATEST else JoiIntentKey.PODCAST_PLAY,
+                    slots = mapOf("podcast" to contextualPodcast.name, "episode" to eps.first().title, "sttRank" to candidateRank),
+                    startNs = startNs,
+                    stateBefore = stateBefore,
+                    startedNewMedia = true
+                )
+            }
+        }
+
+        if (explicitPodcastDomain) {
+            if (!allowFuzzyFallback) return null
+            return buildOutcome(
+                reply = "Nie znalazłam polskiego podcastu o nazwie ${strippedChannelCandidate.ifBlank { body }}.",
+                action = "Brak polskiego podcastu: $strippedChannelCandidate",
+                intent = JoiIntentKey.PODCAST_PLAY,
+                slots = mapOf("query" to strippedChannelCandidate),
+                startNs = startNs,
+                stateBefore = stateBefore
+            )
+        }
+
+        if (!allowFuzzyFallback) return null
+
+        val knownOnlineRadio = OnlineCatalogRepository.getAllKnownRadiosMerged(ctx).firstOrNull {
+            JoiPolishGrammarCatalog.foldPl(it.name).contains(stationBody) && stationBody.length >= 3
+        }
+        if (knownOnlineRadio != null) {
+            RadioCommander.playOnlineRadioDirect(knownOnlineRadio.name, knownOnlineRadio.subtitle, knownOnlineRadio.streamUrl, knownOnlineRadio.artworkUrl, speakConfirm = false)
+            return buildOutcome("Włączam ${knownOnlineRadio.name}.", "Włączono stację online: ${knownOnlineRadio.name}", JoiIntentKey.RADIO_PLAY_STATION, mapOf("station" to knownOnlineRadio.name), startNs, stateBefore, startedNewMedia = true)
+        }
+
+        if (hasPlayVerb && stationBody.length in 3..36) {
+            return resolveAndPlayPolishRadioStrict(ctx, stationBody, candidateRank, startNs, stateBefore)
+        }
+
+        return null
+    }
+
+    private suspend fun resolveAndPlayPolishRadioStrict(
+        ctx: Context,
+        cleanQuery: String,
+        rank: Int,
+        startNs: Long,
+        stateBefore: String
+    ): JoiRouterOutcome {
+        val foldedQ = JoiPolishGrammarCatalog.foldPl(cleanQuery)
+
+        val aliasHit = JoiPolishGrammarCatalog.stationAliases[foldedQ]
+        if (aliasHit != null) {
+            val preset = Catalog.radios.firstOrNull { JoiPolishGrammarCatalog.foldPl(it.name) == JoiPolishGrammarCatalog.foldPl(aliasHit) }
+            if (preset != null) {
+                RadioCommander.playRadioPreset(preset, speakConfirm = false)
+                return buildOutcome("Włączam ${preset.name}.", "Włączono stację: ${preset.name}", JoiIntentKey.RADIO_PLAY_STATION, mapOf("station" to preset.name, "sttRank" to rank), startNs, stateBefore, startedNewMedia = true)
+            }
+        }
+
+        val queryTokens = foldedQ.split(" ").filter { it.length >= 2 && it !in setOf("na", "fm") }
+        val cachedBest = OnlineCatalogRepository.getAllKnownRadiosMerged(ctx)
+            .map { st ->
+                val sn = JoiPolishGrammarCatalog.foldPl(st.name)
+                val matchedTokens = queryTokens.count { tok -> sn.contains(tok) }
+                val exactBonus = if (sn == foldedQ || sn == "radio $foldedQ") 10 else 0
+                (matchedTokens + exactBonus) to st
+            }
+            .filter { (score, _) -> score >= queryTokens.size.coerceAtLeast(1) }
+            .maxByOrNull { it.first }?.second
+
+        if (cachedBest != null) {
+            RadioCommander.playOnlineRadioDirect(cachedBest.name, cachedBest.subtitle, cachedBest.streamUrl, cachedBest.artworkUrl, speakConfirm = false)
+            return buildOutcome("Włączam ${cachedBest.name}.", "Włączono polską stację: ${cachedBest.name}", JoiIntentKey.RADIO_PLAY_STATION, mapOf("station" to cachedBest.name, "sttRank" to rank), startNs, stateBefore, startedNewMedia = true)
+        }
+
+        val searchVariants = buildList {
+            add(cleanQuery)
+            val withoutFmNa = foldedQ.replace(" fm ", " ").replace(" na ", " ").replace(Regex("\\s+"), " ").trim()
+            if (withoutFmNa != foldedQ && withoutFmNa.length >= 3) add(withoutFmNa)
+            if (!foldedQ.startsWith("radio ")) add("Radio $cleanQuery")
+        }.distinct()
+
+        val liveHit = withContext(Dispatchers.IO) {
+            for (variant in searchVariants) {
+                val results = RadioCommander.searchRadioBrowserStations(variant, limit = 10)
+                if (results.isNotEmpty()) {
+                    return@withContext results.first()
+                }
+            }
+            null
+        }
+
+        if (liveHit != null) {
+            RadioCommander.playOnlineRadioDirect(liveHit.name, liveHit.subtitle, liveHit.streamUrl, liveHit.artworkUrl, speakConfirm = false)
+            return buildOutcome(
+                reply = "Włączam ${liveHit.name}.",
+                action = "Włączono polską stację online: ${liveHit.name}",
+                intent = JoiIntentKey.RADIO_PLAY_STATION,
+                slots = mapOf("station" to liveHit.name, "query" to cleanQuery, "sttRank" to rank),
+                startNs = startNs,
+                stateBefore = stateBefore,
+                startedNewMedia = true
+            )
+        }
+
+        return buildOutcome(
+            reply = "Nie znalazłam polskiej stacji radiowej o nazwie $cleanQuery.",
+            action = "Brak polskiej stacji: $cleanQuery",
+            intent = JoiIntentKey.RADIO_PLAY_STATION,
+            slots = mapOf("query" to cleanQuery),
+            startNs = startNs,
+            stateBefore = stateBefore
+        )
+    }
+
+    private fun stripAllRadioPrefixes(input: String): String {
+        var s = input.trim()
+        var changed = true
+        while (changed) {
+            changed = false
+            for (p in strictRadioPrefixes) {
+                if (s == p.trim()) return ""
+                if (s.startsWith(p)) {
+                    s = s.removePrefix(p).trim()
+                    changed = true
+                }
+            }
+            if (s.startsWith("na ")) {
+                s = s.removePrefix("na ").trim()
+                changed = true
+            }
+        }
+        return s.trim()
+    }
+
+    private fun looksLikeUnwantedForeignPodcast(title: String): Boolean {
+        val low = " ${title.lowercase(Locale.ROOT)} "
+        val foreignStopWords = listOf(
+            " con ", " los ", " las ", " minutos ", " jesús", " episode ",
+            " daily news ", " podcast show ", " metrosports ", " español"
+        )
+        return foreignStopWords.any { low.contains(it) }
+    }
+
+    private fun formatPaginatedPrompt(page: JoiSearchPageResult, isNextPage: Boolean): String {
+        val listed = page.pageItems.mapIndexed { idx, item ->
+            "numer ${idx + 1}: ${item.spokenLabel}"
+        }.joinToString("; ")
+
+        val intro = if (isNextPage) {
+            "Kolejne propozycje: "
+        } else {
+            "Mam ${page.totalMatches} propozycji (${page.queryDescription}). Oto pierwsze: "
+        }
+        val tail = if (page.remainingAfterPage > 0) {
+            ". Który włączyć? Możesz też powiedzieć: podaj inne."
+        } else {
+            ". Który wybierasz?"
+        }
+        return intro + listed + tail
+    }
+
+    private suspend fun handleTeachAlias(
+        ctx: Context,
+        folded: String,
+        startNs: Long,
+        stateBefore: String
+    ): JoiRouterOutcome {
+        val body = folded
+            .removePrefix("zapamietaj ze ")
+            .removePrefix("zapamietaj ")
+            .removePrefix("naucz sie ze ")
+            .removePrefix("naucz sie ")
+            .trim()
+
+        val separators = listOf(" oznacza ", " znaczy ", " to jest ", " to podcast ", " to radio ", " to ")
+        var aliasKey = ""
+        var targetVal = ""
+        for (sep in separators) {
+            val idx = body.indexOf(sep)
+            if (idx > 0) {
+                aliasKey = body.substring(0, idx).trim()
+                targetVal = body.substring(idx + sep.length).trim()
+                if (sep == " to podcast ") targetVal = "podcast $targetVal"
+                if (sep == " to radio ") targetVal = "radio $targetVal"
                 break
             }
         }
-        q = q.removePrefix("mi ").removePrefix("teraz ").removePrefix("na ").trim()
 
-        // Usunięcie pełnych zwrotów domenowych („stację radiową”, „stację muzyczną”, „rozgłośnię” itd.)
-        for (phrase in (radioDomainPhrases + podcastDomainPhrases).sortedByDescending { it.length }) {
-            if (q == phrase) return ""
-            if (q.startsWith("$phrase ")) {
-                q = q.removePrefix("$phrase ").trim()
-            }
+        if (aliasKey.length < 2 || targetVal.length < 2) {
+            return buildOutcome("Powiedz na przykład: zapamiętaj Majcher to podcast Cyprian Majcher.", "Niepełna komenda aliasu", JoiIntentKey.LEARN_ALIAS, emptyMap(), startNs, stateBefore)
         }
 
-        if (domain == JoiMediaDomainLock.STRICT_POLISH_RADIO) {
-            q = q.removePrefix("stacje ")
-                .removePrefix("stacja ")
-                .removePrefix("radiowa ")
-                .removePrefix("muzyczna ")
-                .removePrefix("rozglosnie ")
-                .trim()
-            // Naprawa częstego błędu STT: „radio z na święta” -> „radio zet na święta”
-            if (q.startsWith("radio z ")) {
-                q = "radio zet " + q.removePrefix("radio z ").trim()
-            } else if (q == "radio z") {
-                q = "radio zet"
-            }
-        } else if (domain == JoiMediaDomainLock.STRICT_POLISH_PODCAST) {
-            if (!q.startsWith("radio naukowe")) {
-                q = q.removePrefix("podcast ")
-                    .removePrefix("podkast ")
-                    .removePrefix("kanal ")
-                    .trim()
-            }
+        val resolvedTarget = withContext(Dispatchers.IO) {
+            val podClean = targetVal.removePrefix("podcast ").trim()
+            val foundPod = JoiContextSearchEngine.resolvePodcastChannel(ctx, podClean)
+            if (foundPod != null) "podcast ${foundPod.name}" else targetVal
         }
 
-        return q.trim()
+        saveAlias(ctx, aliasKey, resolvedTarget)
+        val spokenTarget = resolvedTarget.removePrefix("podcast ").removePrefix("radio ")
+        return buildOutcome(
+            reply = "Zapamiętałam: $aliasKey to $spokenTarget.",
+            action = "Zapisano alias: $aliasKey -> $resolvedTarget",
+            intent = JoiIntentKey.LEARN_ALIAS,
+            slots = mapOf("alias" to aliasKey, "target" to resolvedTarget),
+            startNs = startNs,
+            stateBefore = stateBefore
+        )
     }
 
-    /**
-     * Dodatkowy filtr bezpieczeństwa JOI 4.0 odrzucający obcojęzyczne podcasty (hiszpańskie, angielskie, niemieckie),
-     * które czasem prześlizgują się przez polski sklep iTunes (np. „10 minutos con Jesús”, „618MetroSports Show”).
-     */
-    fun isStrictlyPolishPodcastCandidate(preset: PodcastPreset): Boolean {
-        val rawSample = " ${preset.name.lowercase(Locale("pl", "PL"))} ${preset.subtitle.lowercase(Locale("pl", "PL"))} "
-        val hasPolishChars = rawSample.any { it in "ąćęłńóśźż" }
-        if (hasPolishChars) return true
+    private fun extractChannelNameFromPodcastCommand(body: String): String {
+        var s = body
+            .removePrefix("najnowszy odcinek ")
+            .removePrefix("ostatni odcinek ")
+            .removePrefix("nowy odcinek ")
+            .removePrefix("polski podcast ")
+            .removePrefix("podcast ")
+            .removePrefix("podkast ")
+            .trim()
 
-        val foreignRedFlags = listOf(
-            " minutos ", " con ", " jesus", " la ", " el ", " los ", " del ", " para ",
-            "metrosports", " sports show", " show ", " episode ", " season ", " with ",
-            " the ", " daily ", " news ", " podcast about ", " hosted by ", " morning "
+        if ((s.startsWith("odcinek ") || s.startsWith("numer ") || s.startsWith("nr ")) && s.contains(" w ")) {
+            return s.substringAfter(" w ").trim()
+        }
+
+        val cutMarkers = listOf(
+            " odcinek ", " odc ", " numer ", " nr ", " z dnia ", " z okresu ",
+            " miedzy ", " sprzed ", " z wczoraj", " z dzisiaj", " z przedwczoraj",
+            " z zeszlego", " z tego ", " z ostatniego", " najnowszy", " ostatni"
         )
-        val normSample = " ${JoiPolishGrammarCatalog.foldPl("${preset.name} ${preset.subtitle}")} "
-        if (foreignRedFlags.any { normSample.contains(it) }) return false
+        for (m in cutMarkers) {
+            val idx = s.indexOf(m)
+            if (idx >= 2) {
+                s = s.substring(0, idx).trim()
+            }
+        }
+        if (s.startsWith("odcinek ") || s.startsWith("numer ") || s.startsWith("z ")) {
+            return ""
+        }
+        return s.trim()
+    }
 
-        return OnlineCatalogRepository.isPolishPodcast(preset.name, preset.subtitle, preset.feedUrl)
+    private fun matchesDirectPhrase(foldedInput: String, key: JoiIntentKey): Boolean {
+        val list = JoiPolishGrammarCatalog.directPhrases[key] ?: return false
+        return list.any { p ->
+            foldedInput == p || foldedInput.startsWith("$p ") || foldedInput.endsWith(" $p")
+        }
+    }
+
+    private fun hasLeadingPlayVerb(folded: String): Boolean =
+        JoiPolishGrammarCatalog.playVerbs.any { v -> folded == v || folded.startsWith("$v ") } ||
+            folded.startsWith("wznow ") || folded.startsWith("dokoncz ") || folded.startsWith("wroc do ")
+
+    private fun stripPlayVerbPrefix(folded: String): String {
+        var cur = folded.trim()
+        for (v in JoiPolishGrammarCatalog.playVerbs.sortedByDescending { it.length }) {
+            if (cur.startsWith("$v ")) {
+                cur = cur.removePrefix("$v ").trim()
+                break
+            }
+        }
+        cur = cur.removePrefix("wznow ").removePrefix("dokoncz ").removePrefix("wroc do ").removePrefix("mi ").trim()
+        return cur
+    }
+
+    private fun stripWakeWords(raw: String): String {
+        var working = raw.trim()
+        val prefixes = listOf(
+            "hej joi", "halo joi", "sluchaj joi", "ok joi", "okej joi",
+            "joi", "dzoj", "dzoi", "joy", "joie", "joja", "joji", "jola", "joli"
+        )
+        val norm = JoiPolishGrammarCatalog.foldPl(working)
+        for (p in prefixes) {
+            if (norm == p) return ""
+            if (norm.startsWith("$p ")) {
+                val dropCount = p.split(" ").size
+                val origWords = working.split(Regex("\\s+"))
+                return if (origWords.size > dropCount) {
+                    origWords.drop(dropCount).joinToString(" ").trim(',', '.', '!', '?', ' ', '-')
+                } else ""
+            }
+        }
+        return working
+    }
+
+    private fun buildOutcome(
+        reply: String,
+        action: String,
+        intent: JoiIntentKey,
+        slots: Map<String, Any?>,
+        startNs: Long,
+        stateBefore: String,
+        expectFollowUp: Boolean = false,
+        startedNewMedia: Boolean = false,
+        explicitStopOrPause: Boolean = false,
+        confidence: Float = 0.96f
+    ): JoiRouterOutcome {
+        val latencyMs = ((System.nanoTime() - startNs) / 1_000_000L).coerceAtLeast(0L)
+        val diagJson = JoiContextSearchEngine.buildJoi4ToolDiagnosticJson(
+            intent = intent,
+            slots = slots,
+            confidence = confidence,
+            latencyMs = latencyMs
+        )
+        return JoiRouterOutcome(
+            spokenReply = reply,
+            executedActionSummary = action,
+            expectFollowUpAnswer = expectFollowUp,
+            startedNewMedia = startedNewMedia,
+            explicitStopOrPause = explicitStopOrPause,
+            matchedIntent = intent,
+            nluDiagnosticJson = diagJson,
+            stateSnapshotBeforeJson = stateBefore
+        )
+    }
+
+    private fun buildUnknownOutcome(
+        rawText: String,
+        startNs: Long,
+        stateBefore: String
+    ): JoiRouterOutcome {
+        val latencyMs = ((System.nanoTime() - startNs) / 1_000_000L).coerceAtLeast(0L)
+        val diag = JoiContextSearchEngine.buildJoi4ToolDiagnosticJson(
+            intent = JoiIntentKey.UNKNOWN,
+            slots = mapOf("unmatched" to rawText),
+            confidence = 0.0f,
+            latencyMs = latencyMs,
+            note = "Brak dopasowania w JOI 4.0"
+        )
+        return JoiRouterOutcome(
+            spokenReply = "Nie rozpoznałam tego polecenia. Powiedz nazwę polskiej stacji, podcastu albo komendę.",
+            executedActionSummary = "Nierozpoznana komenda: „$rawText”",
+            matchedIntent = JoiIntentKey.UNKNOWN,
+            nluDiagnosticJson = diag,
+            stateSnapshotBeforeJson = stateBefore
+        )
+    }
+
+    private fun saveAlias(ctx: Context, keyNorm: String, targetVal: String) {
+        val prefs = ctx.getSharedPreferences(PREF_BRAIN, Context.MODE_PRIVATE)
+        val obj = runCatching { JSONObject(prefs.getString(KEY_ALIASES, "{}").orEmpty()) }.getOrDefault(JSONObject())
+        obj.put(JoiPolishGrammarCatalog.foldPl(keyNorm), targetVal.trim())
+        prefs.edit().putString(KEY_ALIASES, obj.toString()).apply()
+        trimBrainIfNeeded(ctx)
+    }
+
+    private fun applySavedAliases(ctx: Context, rawInput: String): String {
+        val rawJson = ctx.getSharedPreferences(PREF_BRAIN, Context.MODE_PRIVATE).getString(KEY_ALIASES, null) ?: return rawInput
+        val obj = runCatching { JSONObject(rawJson) }.getOrNull() ?: return rawInput
+        var working = " ${JoiPolishGrammarCatalog.foldPl(rawInput)} "
+        var replaced = false
+        val keys = obj.keys().asSequence().toList().sortedByDescending { it.length }
+        for (k in keys) {
+            val target = obj.optString(k).trim()
+            if (k.isNotBlank() && target.isNotBlank() && working.contains(" $k ")) {
+                working = working.replaceFirst(" $k ", " $target ")
+                replaced = true
+            }
+        }
+        return if (replaced) working.trim() else rawInput
+    }
+
+    private fun trimBrainIfNeeded(ctx: Context) {
+        runCatching {
+            val prefs = ctx.getSharedPreferences(PREF_BRAIN, Context.MODE_PRIVATE)
+            val raw = prefs.getString(KEY_ALIASES, null) ?: return
+            if (raw.toByteArray(Charsets.UTF_8).size <= MAX_BRAIN_BYTES) return
+            val obj = JSONObject(raw)
+            val keys = obj.keys().asSequence().toList()
+            for (k in keys.take(keys.size / 3)) obj.remove(k)
+            prefs.edit().putString(KEY_ALIASES, obj.toString()).apply()
+        }
     }
 }
