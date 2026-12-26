@@ -1,3 +1,5 @@
+Plik 2A: app/src/main/java/pl/majsterradio/MajsterCarHudCoverRenderer.kt
+
 package pl.majsterradio
 
 import android.content.Context
@@ -5,22 +7,15 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Color
-import android.graphics.LinearGradient
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.RectF
-import android.graphics.Shader
 import android.graphics.Typeface
 import android.os.Build
 import android.util.LruCache
 import java.io.ByteArrayOutputStream
-import java.text.SimpleDateFormat
-import java.util.Date
-import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
-import kotlin.math.cos
 import kotlin.math.max
-import kotlin.math.sin
 
 /**
  * Mostek rozszerzający PodcastHistoryStore dla zakładek z trasy (MajsterCarTelemetryAndBookmarks).
@@ -48,16 +43,14 @@ fun PodcastHistoryStore.saveProgress(
 }
 
 /**
- * Generator żywych okładek pokładowych „Dynamic HUD Cover 2049” dla Android Auto
- * oraz ikon nowych folderów samochodowych (Teraz na antenie, Dopasuj do trasy, Zakładki).
- *
- * Nakłada na okładkę utworu / stacji / podcastu czytelny górny pasek statusu
- * oraz dolny dok telemetryczny GPS (km/h, wysokość m n.p.m., kierunek i pozycja N/E)
- * z pamięcią podręczną 0 ms, aby nie obciążać CPU podczas jazdy.
+ * Pełnokadrowy renderer okładki Android Auto (720x720 px) dla aplikacji 2049:
+ * - Zero ciemnych pasów, ramek i prostokątów tła zasłaniających okładkę albumu lub podcastu,
+ * - Powiększona prędkość GPS (km/h) bez tła oraz mniejsza wysokość n.p.m. bez tła,
+ *   rysowane z subtelnym obrysem kontrastowym (czytelne zarówno na jasnych, jak i ciemnych okładkach).
  */
 object MajsterCarHudCoverRenderer {
 
-    private const val COVER_SIZE_PX = 480
+    private const val COVER_SIZE_PX = 720
 
     const val ICON_LIVE_RADAR = "ICON_LIVE_RADAR"
     const val ICON_ROUTE_TIMER = "ICON_ROUTE_TIMER"
@@ -69,9 +62,6 @@ object MajsterCarHudCoverRenderer {
     @Volatile private var lastHudSignature: String = ""
     @Volatile private var lastHudBytes: ByteArray? = null
 
-    /**
-     * Renderuje okładkę 480x480 px z nałożonym HUD-em K-2049 dla Android Auto.
-     */
     fun renderCarHudArtwork(
         context: Context,
         baseKey: String,
@@ -84,20 +74,15 @@ object MajsterCarHudCoverRenderer {
         remainingMinutes: Int = 0
     ): ByteArray? {
         val snap = MajsterCarTelemetryAndBookmarks.latestSnapshot
-        val quantSpeed = (snap.speedKmh / 2) * 2
-        val quantAlt = snap.altitudeMeters?.let { (it / 4) * 4 } ?: Int.MIN_VALUE
-        val quantProg = (progressFraction.coerceIn(0f, 1f) * 50f).toInt()
-        val clockStr = SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date())
+        val quantSpeed = snap.speedKmh
+        val quantAlt = snap.altitudeMeters?.let { (it / 2) * 2 } ?: Int.MIN_VALUE
         val antiAdBucket = if (antiAdRemainingSec > 0) (antiAdRemainingSec / 5) else 0
 
         val signature = buildString {
             append(baseKey).append('|')
             append(isPodcast).append('|').append(isOfflineFile).append('|')
             append(antiAdBucket).append('|').append(tunnelFallbackActive).append('|')
-            append(quantProg).append('|').append(remainingMinutes).append('|')
-            append(snap.hasFix).append('|').append(quantSpeed).append('|')
-            append(quantAlt).append('|').append(snap.formatCoordsHud()).append('|')
-            append(clockStr)
+            append(snap.hasFix).append('|').append(quantSpeed).append('|').append(quantAlt)
         }
 
         if (signature == lastHudSignature) {
@@ -110,7 +95,7 @@ object MajsterCarHudCoverRenderer {
         val w = COVER_SIZE_PX.toFloat()
         val h = COVER_SIZE_PX.toFloat()
 
-        // 1. Tło i wycentrowana okładka bazowa
+        // 1. Pełnokadrowa okładka 1:1 (100% powierzchni, bez ciemnych belek góra/dół)
         canvas.drawColor(Color.parseColor("#070D17"))
         val scale = max(w / baseBmp.width.coerceAtLeast(1), h / baseBmp.height.coerceAtLeast(1))
         val dw = baseBmp.width * scale
@@ -124,146 +109,92 @@ object MajsterCarHudCoverRenderer {
             Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
         )
 
-        // 2. Górna winieta + plakietka statusu systemu 2049
-        val topGradPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            shader = LinearGradient(
-                0f, 0f, 0f, h * 0.19f,
-                Color.argb(215, 5, 10, 20),
-                Color.TRANSPARENT,
-                Shader.TileMode.CLAMP
-            )
-        }
-        canvas.drawRect(0f, 0f, w, h * 0.19f, topGradPaint)
-
-        val (badgeText, badgeColorHex) = when {
+        // 2. Opcjonalny dyskretny napis statusu bez tła wyłącznie podczas Anty-Reklamy lub Trybu Tunel
+        when {
             antiAdRemainingSec > 0 -> {
                 val mm = antiAdRemainingSec / 60
                 val ss = antiAdRemainingSec % 60
-                "⏭ ANTY-REKLAMA • %d:%02d".format(mm, ss) to "#FFB300"
+                drawOutlinedText(
+                    canvas = canvas,
+                    text = "⏭ ANTY-REKLAMA %d:%02d".format(mm, ss),
+                    x = 26f,
+                    y = 52f,
+                    textSizePx = 28f,
+                    fillColor = Color.parseColor("#FFD54F"),
+                    align = Paint.Align.LEFT,
+                    strokeWidthPx = 6.5f
+                )
             }
-            tunnelFallbackActive -> "⬇ TRYB TUNEL / OFFLINE" to "#34D399"
-            isPodcast && isOfflineFile -> "⬇ OFFLINE • PODCAST" to "#38BDF8"
-            isPodcast -> "▶ PODCAST • 2049" to "#38BDF8"
-            else -> "● LIVE RDS • 2049" to "#00DCEB"
-        }
-        val accentColor = Color.parseColor(badgeColorHex)
-
-        val pillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.argb(205, 8, 15, 28)
-            style = Paint.Style.FILL
-        }
-        val pillStroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = accentColor
-            style = Paint.Style.STROKE
-            strokeWidth = 2f
-        }
-        val badgeTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = accentColor
-            textSize = 18.5f
-            typeface = Typeface.create("sans-serif-condensed", Typeface.BOLD)
-        }
-        val pillWidth = (badgeTextPaint.measureText(badgeText) + 28f).coerceAtMost(w * 0.72f)
-        val pillRect = RectF(16f, 14f, 16f + pillWidth, 48f)
-        canvas.drawRoundRect(pillRect, 17f, 17f, pillPaint)
-        canvas.drawRoundRect(pillRect, 17f, 17f, pillStroke)
-        canvas.drawText(badgeText, 30f, 37.5f, badgeTextPaint)
-
-        // Zegar w prawym górnym rogu HUD
-        val clockPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.parseColor("#E2E8F0")
-            textSize = 20f
-            textAlign = Paint.Align.RIGHT
-            typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
-            setShadowLayer(4f, 0f, 1f, Color.BLACK)
-        }
-        canvas.drawText(clockStr, w - 18f, 38f, clockPaint)
-
-        // 3. Dolny dok telemetryczny GPS + wysokość n.p.m. + pasek postępu
-        val dockTop = h * 0.79f
-        val dockBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            shader = LinearGradient(
-                0f, dockTop - 22f, 0f, h,
-                intArrayOf(Color.TRANSPARENT, Color.argb(232, 6, 12, 24), Color.argb(248, 4, 8, 17)),
-                floatArrayOf(0f, 0.24f, 1f),
-                Shader.TileMode.CLAMP
-            )
-        }
-        canvas.drawRect(0f, dockTop - 22f, w, h, dockBgPaint)
-
-        // Linia odcięcia HUD / pasek postępu odcinka podcastu
-        val lineY = dockTop + 4f
-        val trackLinePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.argb(95, 56, 189, 248)
-            strokeWidth = if (isPodcast) 5f else 2f
-        }
-        canvas.drawLine(16f, lineY, w - 16f, lineY, trackLinePaint)
-
-        if (isPodcast && progressFraction > 0.005f) {
-            val progPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                color = accentColor
-                strokeWidth = 5f
+            tunnelFallbackActive -> {
+                drawOutlinedText(
+                    canvas = canvas,
+                    text = "⬇ TRYB TUNEL OFFLINE",
+                    x = 26f,
+                    y = 52f,
+                    textSizePx = 26f,
+                    fillColor = Color.parseColor("#34D399"),
+                    align = Paint.Align.LEFT,
+                    strokeWidthPx = 6f
+                )
             }
-            val fillEnd = 16f + (w - 32f) * progressFraction.coerceIn(0f, 1f)
-            canvas.drawLine(16f, lineY, fillEnd, lineY, progPaint)
         }
 
-        // Dane GPS: prędkość km/h + wysokość n.p.m. (wiersz 1) oraz współrzędne / pozostały czas (wiersz 2)
-        val primaryTelemetryPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.WHITE
-            textSize = 24f
-            typeface = Typeface.create("sans-serif-condensed", Typeface.BOLD)
-        }
-        val altPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.parseColor("#FFD54F")
-            textSize = 22.5f
-            textAlign = Paint.Align.RIGHT
-            typeface = Typeface.create("sans-serif-condensed", Typeface.BOLD)
-        }
-        val secondaryPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.parseColor("#94A3B8")
-            textSize = 17.5f
-            typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
-        }
-
+        // 3. Telemetria GPS całkowicie bez tła:
+        //    - Powiększona prędkość (km/h) w lewym dolnym narożniku,
+        //    - Mniejsza wysokość n.p.m. w prawym dolnym narożniku.
         if (snap.hasFix) {
-            val speedLabel = "⚡ ${snap.speedKmh} km/h"
-            val altLabel = snap.altitudeMeters?.let { "▲ $it m n.p.m." } ?: "▲ -- m n.p.m."
-            canvas.drawText(speedLabel, 18f, dockTop + 37f, primaryTelemetryPaint)
-            canvas.drawText(altLabel, w - 18f, dockTop + 37f, altPaint)
+            val speedNumber = snap.speedKmh.toString()
+            val speedNumberSize = 104f
+            val speedUnitSize = 36f
+            val baselineY = h - 26f
 
-            val bottomLine = buildString {
-                append(snap.formatCoordsHud())
-                if (isPodcast && remainingMinutes > 0) {
-                    append("  •  -${remainingMinutes} min")
-                }
+            val numWidth = drawOutlinedText(
+                canvas = canvas,
+                text = speedNumber,
+                x = 26f,
+                y = baselineY,
+                textSizePx = speedNumberSize,
+                fillColor = Color.WHITE,
+                align = Paint.Align.LEFT,
+                strokeWidthPx = 9.5f,
+                extraBold = true
+            )
+
+            drawOutlinedText(
+                canvas = canvas,
+                text = "km/h",
+                x = 26f + numWidth + 10f,
+                y = baselineY - 6f,
+                textSizePx = speedUnitSize,
+                fillColor = Color.parseColor("#7DD3FC"),
+                align = Paint.Align.LEFT,
+                strokeWidthPx = 6.5f,
+                extraBold = false
+            )
+
+            snap.altitudeMeters?.let { altM ->
+                drawOutlinedText(
+                    canvas = canvas,
+                    text = "▲ $altM m n.p.m.",
+                    x = w - 26f,
+                    y = baselineY - 6f,
+                    textSizePx = 31f,
+                    fillColor = Color.parseColor("#FDE68A"),
+                    align = Paint.Align.RIGHT,
+                    strokeWidthPx = 6.5f,
+                    extraBold = false
+                )
             }
-            canvas.drawText(bottomLine, 18f, dockTop + 66f, secondaryPaint)
-        } else {
-            val noFixLeft = if (MajsterCarTelemetryAndBookmarks.hasLocationPermission(context)) {
-                "📡 GPS: SZUKANIE SATELITÓW..."
-            } else {
-                "📡 GPS: ZEZWÓL W TELEFONIE"
-            }
-            canvas.drawText(noFixLeft, 18f, dockTop + 37f, primaryTelemetryPaint)
-            val rightInfo = if (isPodcast && remainingMinutes > 0) {
-                "POZOSTAŁO: ${remainingMinutes} MIN"
-            } else {
-                "K-2049 TELEMETRY"
-            }
-            canvas.drawText(rightInfo, 18f, dockTop + 66f, secondaryPaint)
         }
 
-        // Narożne znaczniki celownika HUD
-        drawHudCornerBrackets(canvas, w, h, accentColor)
-
-        val bos = ByteArrayOutputStream(32 * 1024)
+        val bos = ByteArrayOutputStream(48 * 1024)
         @Suppress("DEPRECATION")
         val fmt = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             Bitmap.CompressFormat.WEBP_LOSSY
         } else {
             Bitmap.CompressFormat.JPEG
         }
-        outBmp.compress(fmt, 86, bos)
+        outBmp.compress(fmt, 88, bos)
         outBmp.recycle()
 
         val encoded = bos.toByteArray()
@@ -276,8 +207,50 @@ object MajsterCarHudCoverRenderer {
     }
 
     /**
-     * Generuje czyste, białe ikony 144x144 px dla nowych zakładek Android Auto.
+     * Rysuje tekst bez żadnego prostokątnego tła — używa obrysu wokół samych liter oraz miękkiego cienia,
+     * dzięki czemu cyfry są ostre jak brzytwa nawet na jasnej okładce i nie zasłaniają grafiki.
      */
+    private fun drawOutlinedText(
+        canvas: Canvas,
+        text: String,
+        x: Float,
+        y: Float,
+        textSizePx: Float,
+        fillColor: Int,
+        align: Paint.Align,
+        strokeWidthPx: Float,
+        extraBold: Boolean = false
+    ): Float {
+        val tf = Typeface.create(
+            if (extraBold) "sans-serif-black" else "sans-serif-condensed",
+            Typeface.BOLD
+        )
+
+        val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            typeface = tf
+            textSize = textSizePx
+            textAlign = align
+            style = Paint.Style.STROKE
+            strokeWidth = strokeWidthPx
+            strokeJoin = Paint.Join.ROUND
+            strokeCap = Paint.Cap.ROUND
+            color = Color.argb(215, 4, 9, 18)
+            setShadowLayer(8f, 0f, 2f, Color.argb(190, 0, 0, 0))
+        }
+
+        val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            typeface = tf
+            textSize = textSizePx
+            textAlign = align
+            style = Paint.Style.FILL
+            color = fillColor
+        }
+
+        canvas.drawText(text, x, y, strokePaint)
+        canvas.drawText(text, x, y, fillPaint)
+        return fillPaint.measureText(text)
+    }
+
     fun getCarFolderIconBytes(type: String): ByteArray {
         tabIconCache[type]?.let { return it }
         val size = 144
@@ -346,21 +319,505 @@ object MajsterCarHudCoverRenderer {
             }
         }.getOrNull()
     }
+}
 
-    private fun drawHudCornerBrackets(c: Canvas, w: Float, h: Float, accentColor: Int) {
-        val p = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.argb(170, Color.red(accentColor), Color.green(accentColor), Color.blue(accentColor))
-            style = Paint.Style.STROKE
-            strokeWidth = 2.5f
+
+Plik 2B: app/src/main/java/pl/majsterradio/MajsterCarCoPilotEngine.kt
+
+package pl.majsterradio
+
+import android.content.Context
+import android.os.Handler
+import android.os.Looper
+import androidx.media3.common.PlaybackException
+import androidx.media3.common.Player
+import kotlinx.coroutines.CoroutineExceptionHandler
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import java.util.Locale
+
+data class CarLiveRadarItem(
+    val stationName: String,
+    val stationSubtitle: String,
+    val streamUrl: String,
+    val stationArtworkUrl: String,
+    val track: RdsTrackInfo,
+    val isCatalogPreset: Boolean
+)
+
+data class CarRoutePodcastFit(
+    val preset: PodcastPreset,
+    val episode: EpisodeItem,
+    val remainingMinutes: Int,
+    val resumeFromMinutes: Int,
+    val isOffline: Boolean
+)
+
+/**
+ * Silnik Co-Pilota K-2049 dla Android Auto (z wbudowanym Hotfixem wątku Main):
+ * 1. Startup Android Auto: odtwarza wyłącznie oryginalny dźwięk `res/raw/joi_startup.mp3` (bez mówionego TTS),
+ *    a kolejne wywołania Joi w trakcie jazdy grają krótki syntetyczny akord Emanatora.
+ * 2. „⏭ Anty-Reklama” — przeskok na stację z muzyką w RDS + powrót po 3,5 min.
+ * 3. „Zero Ciszy w Tunelu i Lesie” — bezpieczny wątkowo fallback na pobrany podcast Offline.
+ * 4. Skaner „🟢 Teraz na antenie (Live RDS)” oraz filtr „⏱ Dopasuj do trasy”.
+ */
+object MajsterCarCoPilotEngine {
+
+    private const val PREF_COPILOT = "k2049_car_copilot_prefs"
+    private const val KEY_LAST_IGNITION_EPOCH = "last_ignition_epoch_ms"
+    private const val ANTI_AD_DURATION_SEC = 210
+    private const val IGNITION_COOLDOWN_MS = 25L * 60L * 1000L
+    private const val LIVE_RADAR_CACHE_TTL_MS = 35_000L
+
+    private data class SavedStationSnapshot(
+        val name: String,
+        val subtitle: String,
+        val streamUrl: String,
+        val artworkUrl: String,
+        val preset: RadioPreset?
+    )
+
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val safeErrorHandler = CoroutineExceptionHandler { _, _ -> }
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO + safeErrorHandler)
+
+    @Volatile var isCarSessionConnected: Boolean = false
+        private set
+
+    @Volatile var antiAdRemainingSec: Int = 0
+        private set
+
+    @Volatile var tunnelFallbackActive: Boolean = false
+        private set
+
+    var onHudStateChanged: (() -> Unit)? = null
+
+    private var bufferingCheckJob: Job? = null
+    private var antiAdOriginStation: SavedStationSnapshot? = null
+    private var antiAdCountdownJob: Job? = null
+
+    private var tunnelOriginStation: SavedStationSnapshot? = null
+    private var tunnelMonitorJob: Job? = null
+    private var attachedPlayer: Player? = null
+
+    @Volatile private var cachedRadarItems: List<CarLiveRadarItem> = emptyList()
+    @Volatile private var cachedRadarTimestampMs: Long = 0L
+
+    private val playerWatchdogListener = object : Player.Listener {
+        override fun onPlayerError(error: PlaybackException) {
+            val ctx = RadioCommander.appContext ?: return
+            if (!isCarSessionConnected && !RadioCommander.isCarUiMode(ctx)) return
+            if (!RadioCommander.hasActiveInternet(ctx)) {
+                mainHandler.post { triggerTunnelOfflineFallback(ctx) }
+            }
         }
-        val m = 8f
-        val len = 20f
-        // Lewy dół i prawy dół
-        c.drawLine(m, h - m - len, m, h - m, p)
-        c.drawLine(m, h - m, m + len, h - m, p)
-        c.drawLine(w - m - len, h - m, w - m, h - m, p)
-        c.drawLine(w - m, h - m - len, w - m, h - m, p)
+
+        override fun onPlaybackStateChanged(playbackState: Int) {
+            val ctx = RadioCommander.appContext ?: return
+            if (!isCarSessionConnected && !RadioCommander.isCarUiMode(ctx)) return
+
+            bufferingCheckJob?.cancel()
+            if (playbackState == Player.STATE_BUFFERING && !RadioCommander.isPodcastMode) {
+                bufferingCheckJob = scope.launch {
+                    delay(8_500L)
+                    if (!RadioCommander.hasActiveInternet(ctx)) {
+                        withContext(Dispatchers.Main) {
+                            val p = RadioCommander.player
+                            if (p != null &&
+                                p.playbackState == Player.STATE_BUFFERING &&
+                                !RadioCommander.isPodcastMode &&
+                                !RadioCommander.hasActiveInternet(ctx)
+                            ) {
+                                triggerTunnelOfflineFallback(ctx)
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
-    private fun unusedMathGuard(): Float = (cos(0.0) + sin(0.0)).toFloat()
+    fun attachPlayerWatchdog(player: Player) {
+        mainHandler.post {
+            runCatching {
+                if (attachedPlayer === player) return@post
+                attachedPlayer?.removeListener(playerWatchdogListener)
+                attachedPlayer = player
+                player.addListener(playerWatchdogListener)
+            }
+        }
+    }
+
+    /**
+     * Wywoływane przy podłączeniu Android Auto: uruchamia telemetrię GPS oraz (raz na trasę)
+     * odtwarza oryginalny dźwięk startowy `joi_startup.mp3` bez głosowego powitania TTS.
+     */
+    fun onCarConnected(context: Context) {
+        val app = context.applicationContext
+        val wasConnected = isCarSessionConnected
+        isCarSessionConnected = true
+        MajsterCarTelemetryAndBookmarks.startCarTelemetryIfPermitted(app)
+
+        val prefs = app.getSharedPreferences(PREF_COPILOT, Context.MODE_PRIVATE)
+        val lastEpoch = prefs.getLong(KEY_LAST_IGNITION_EPOCH, 0L)
+        val nowEpoch = System.currentTimeMillis()
+
+        if (!wasConnected && (lastEpoch == 0L || nowEpoch - lastEpoch > IGNITION_COOLDOWN_MS)) {
+            prefs.edit().putLong(KEY_LAST_IGNITION_EPOCH, nowEpoch).apply()
+            JoiVoiceEngine.playCarWelcomeStartupSound(app)
+        }
+    }
+
+    fun onCarDisconnected() {
+        isCarSessionConnected = false
+        bufferingCheckJob?.cancel()
+        MajsterCarTelemetryAndBookmarks.stopCarTelemetry()
+    }
+
+    fun toggleAntiAdJump(context: Context) {
+        val app = context.applicationContext
+        if (antiAdRemainingSec > 0 && antiAdOriginStation != null) {
+            val origin = antiAdOriginStation
+            cancelAntiAdState()
+            if (origin != null) {
+                restoreStationSnapshot(origin)
+                JoiAssistant.speak(app, "Wracam na ${origin.name}.")
+            }
+            return
+        }
+
+        if (RadioCommander.isPodcastMode) {
+            RadioCommander.seekRelativeMs(60_000L)
+            JoiAssistant.speak(app, "Pomijam minutę reklamy.")
+            return
+        }
+
+        val origin = captureCurrentRadioSnapshot(app) ?: return
+        antiAdOriginStation = origin
+        antiAdRemainingSec = ANTI_AD_DURATION_SEC
+        notifyHudChanged()
+
+        scope.launch {
+            val musicTarget = findPlayingMusicStationExcluding(app, origin.name)
+            withContext(Dispatchers.Main) {
+                if (musicTarget != null) {
+                    val preset = Catalog.radios.firstOrNull { it.name.equals(musicTarget.stationName, ignoreCase = true) }
+                    if (preset != null) {
+                        RadioCommander.playRadioPreset(preset, speakConfirm = false)
+                    } else {
+                        RadioCommander.playOnlineRadioDirect(
+                            name = musicTarget.stationName,
+                            subtitle = musicTarget.stationSubtitle,
+                            streamUrl = musicTarget.streamUrl,
+                            artworkUrl = musicTarget.stationArtworkUrl,
+                            speakConfirm = false
+                        )
+                    }
+                    JoiAssistant.speak(app, "Przeczekujemy reklamy na ${musicTarget.stationName}.")
+                } else {
+                    RadioCommander.nextRadioPreset(speakConfirm = false)
+                    JoiAssistant.speak(app, "Przełączam na ${RadioCommander.currentStationTitle}.")
+                }
+            }
+            startAntiAdCountdown(app)
+        }
+    }
+
+    fun cancelAntiAdState() {
+        antiAdCountdownJob?.cancel()
+        antiAdCountdownJob = null
+        antiAdOriginStation = null
+        if (antiAdRemainingSec != 0) {
+            antiAdRemainingSec = 0
+            notifyHudChanged()
+        }
+    }
+
+    private fun startAntiAdCountdown(app: Context) {
+        antiAdCountdownJob?.cancel()
+        antiAdCountdownJob = scope.launch {
+            var rem = ANTI_AD_DURATION_SEC
+            while (isActive && rem > 0) {
+                antiAdRemainingSec = rem
+                if (rem % 5 == 0 || rem <= 5) notifyHudChanged()
+                delay(1_000L)
+                rem--
+            }
+            if (!isActive) return@launch
+            val origin = antiAdOriginStation
+            antiAdOriginStation = null
+            antiAdRemainingSec = 0
+            withContext(Dispatchers.Main) {
+                notifyHudChanged()
+                if (origin != null && !RadioCommander.isPodcastMode) {
+                    restoreStationSnapshot(origin)
+                    JoiAssistant.speak(app, "Wracam na ${origin.name}.")
+                }
+            }
+        }
+    }
+
+    private fun triggerTunnelOfflineFallback(context: Context) {
+        if (tunnelFallbackActive) return
+        val app = context.applicationContext
+        val offlineList = MajsterOfflineStore.getAllEntries(app)
+        if (offlineList.isEmpty()) return
+
+        val pickedOffline = offlineList.firstOrNull { entry ->
+            !PodcastHistoryStore.isEpisodeCompleted(app, entry.audioUrl, entry.episodeTitle)
+        } ?: offlineList.first()
+
+        if (!RadioCommander.isPodcastMode) {
+            tunnelOriginStation = captureCurrentRadioSnapshot(app)
+        }
+        tunnelFallbackActive = true
+        notifyHudChanged()
+
+        val preset = pickedOffline.toPodcastPreset(app)
+        val ep = pickedOffline.toEpisodeItem()
+        RadioCommander.playPodcastEpisode(preset, ep, autoResume = true, speakConfirm = false)
+        JoiAssistant.speak(app, "Brak zasięgu. Włączam pobrany odcinek ${preset.name}.")
+
+        tunnelMonitorJob?.cancel()
+        tunnelMonitorJob = scope.launch {
+            var stableOnlineChecks = 0
+            while (isActive && tunnelFallbackActive) {
+                delay(6_000L)
+                if (RadioCommander.hasActiveInternet(app)) {
+                    stableOnlineChecks++
+                    if (stableOnlineChecks >= 2) {
+                        val origin = tunnelOriginStation
+                        tunnelFallbackActive = false
+                        tunnelOriginStation = null
+                        withContext(Dispatchers.Main) {
+                            notifyHudChanged()
+                            if (origin != null && RadioCommander.isPodcastMode &&
+                                RadioCommander.currentEpisodeItem?.audioUrl == ep.audioUrl
+                            ) {
+                                restoreStationSnapshot(origin)
+                                JoiAssistant.speak(app, "Zasięg wrócił. Przywracam ${origin.name}.")
+                            }
+                        }
+                        break
+                    }
+                } else {
+                    stableOnlineChecks = 0
+                }
+            }
+        }
+    }
+
+    suspend fun scanLiveStationsRadar(context: Context): List<CarLiveRadarItem> = coroutineScope {
+        val now = System.currentTimeMillis()
+        if (cachedRadarItems.isNotEmpty() && now - cachedRadarTimestampMs < LIVE_RADAR_CACHE_TTL_MS) {
+            return@coroutineScope cachedRadarItems
+        }
+
+        data class ProbeTarget(
+            val name: String,
+            val sub: String,
+            val url: String,
+            val artUrl: String,
+            val isCatalog: Boolean
+        )
+
+        val targets = ArrayList<ProbeTarget>(18)
+        val seen = HashSet<String>()
+
+        FavoritesAndRecentsStore.getFavoriteRadios(context).forEach { fav ->
+            val cat = Catalog.radios.firstOrNull { it.name.equals(fav.name, ignoreCase = true) }
+            val url = cat?.streamUrl ?: fav.streamUrl
+            if (url.startsWith("http") && seen.add(normalizePl(fav.name))) {
+                targets.add(ProbeTarget(fav.name, fav.subtitle, url, fav.artworkUrl, cat != null))
+            }
+        }
+        Catalog.radios.forEach { r ->
+            if (targets.size < 16 && r.streamUrl.startsWith("http") && seen.add(normalizePl(r.name))) {
+                targets.add(ProbeTarget(r.name, r.subtitle, r.streamUrl, r.artworkUrl, true))
+            }
+        }
+
+        val scanned = targets.map { t ->
+            async(Dispatchers.IO) {
+                val raw = withTimeoutOrNull(2_400L) {
+                    RadioRdsAndTrackArtEngine.probeIcyStreamTitleOnce(t.url)
+                }
+                val cleanTrack = if (!raw.isNullOrBlank()) {
+                    RadioRdsAndTrackArtEngine.parseAndCleanRdsTrack(raw, t.name)
+                } else null
+
+                if (cleanTrack != null) {
+                    val songArt = RadioRdsAndTrackArtEngine.fetchTrackArtworkUrl(cleanTrack.artist, cleanTrack.title)
+                    if (songArt.startsWith("https://")) {
+                        OnlineArtworkCache.prefetchUrlsInBackground(context, listOf(songArt), 360)
+                    }
+                    CarLiveRadarItem(
+                        stationName = t.name,
+                        stationSubtitle = t.sub,
+                        streamUrl = t.url,
+                        stationArtworkUrl = t.artUrl,
+                        track = if (songArt.isNotBlank()) cleanTrack.copy(artworkUrl = songArt) else cleanTrack,
+                        isCatalogPreset = t.isCatalog
+                    )
+                } else null
+            }
+        }.awaitAll().filterNotNull()
+
+        if (scanned.isNotEmpty()) {
+            cachedRadarItems = scanned
+            cachedRadarTimestampMs = System.currentTimeMillis()
+        }
+        scanned
+    }
+
+    suspend fun findEpisodesForRouteBucket(context: Context, bucketId: String): List<CarRoutePodcastFit> {
+        val rangeMin: IntRange = when (bucketId) {
+            "15" -> 3..18
+            "30" -> 16..35
+            "60" -> 34..65
+            else -> 60..420
+        }
+
+        val fits = ArrayList<CarRoutePodcastFit>()
+        val seenUrls = HashSet<String>()
+
+        MajsterOfflineStore.getAllEntries(context).forEach { off ->
+            val saved = PodcastHistoryStore.getForEpisode(context, off.audioUrl, off.episodeTitle)
+            if (saved?.isCompleted == true) return@forEach
+            val remMin = computeRemainingMinutes(off.toEpisodeItem(), saved)
+            if (remMin in rangeMin && seenUrls.add(off.audioUrl)) {
+                fits.add(
+                    CarRoutePodcastFit(
+                        preset = off.toPodcastPreset(context),
+                        episode = off.toEpisodeItem(),
+                        remainingMinutes = remMin,
+                        resumeFromMinutes = ((saved?.positionMs ?: 0L) / 60_000L).toInt(),
+                        isOffline = true
+                    )
+                )
+            }
+        }
+
+        PodcastHistoryStore.getAll(context).take(25).forEach { s ->
+            if (s.isCompleted || s.audioUrl.isBlank()) return@forEach
+            val ep = EpisodeItem(s.episodeTitle, s.audioUrl, durationMs = s.durationMs, artworkUrl = s.artworkUrl)
+            val remMin = computeRemainingMinutes(ep, s)
+            if (remMin in rangeMin && seenUrls.add(s.audioUrl)) {
+                val preset = OnlineCatalogRepository.resolveOrBuildPodcastPreset(context, s.podcastName, s.artworkUrl)
+                fits.add(
+                    CarRoutePodcastFit(
+                        preset = preset,
+                        episode = ep,
+                        remainingMinutes = remMin,
+                        resumeFromMinutes = (s.positionMs / 60_000L).toInt(),
+                        isOffline = MajsterOfflineStore.isDownloaded(context, s.audioUrl)
+                    )
+                )
+            }
+        }
+
+        val favChannels = FavoritesAndRecentsStore.getFavoritePodcastsList(context).ifEmpty { Catalog.podcasts.take(5) }
+        for (pod in favChannels.take(6)) {
+            val eps = RadioCommander.getCachedEpisodesInstant(pod.name)
+                ?: if (RadioCommander.hasActiveInternet(context)) RadioCommander.fetchPodcastEpisodesList(pod, maxCount = 18)
+                else emptyList()
+
+            for (ep in eps.take(12)) {
+                if (!seenUrls.contains(ep.audioUrl)) {
+                    val saved = PodcastHistoryStore.getForEpisode(context, ep.audioUrl, ep.title)
+                    if (saved?.isCompleted == true) continue
+                    val remMin = computeRemainingMinutes(ep, saved)
+                    if (remMin in rangeMin && seenUrls.add(ep.audioUrl)) {
+                        fits.add(
+                            CarRoutePodcastFit(
+                                preset = pod,
+                                episode = ep,
+                                remainingMinutes = remMin,
+                                resumeFromMinutes = ((saved?.positionMs ?: 0L) / 60_000L).toInt(),
+                                isOffline = MajsterOfflineStore.isDownloaded(context, ep.audioUrl)
+                            )
+                        )
+                    }
+                }
+            }
+            if (fits.size >= 24) break
+        }
+
+        return fits.sortedWith(
+            compareByDescending<CarRoutePodcastFit> { it.isOffline }
+                .thenByDescending { it.resumeFromMinutes > 0 }
+                .thenBy { it.remainingMinutes }
+        ).take(25)
+    }
+
+    private fun computeRemainingMinutes(ep: EpisodeItem, saved: SavedProgress?): Int {
+        val totalMs = when {
+            ep.durationMs > 0L -> ep.durationMs
+            (saved?.durationMs ?: 0L) > 0L -> saved!!.durationMs
+            else -> {
+                val m = Regex("(\\d{1,3})\\s*min").find(ep.durationLabel.lowercase(Locale.ROOT))
+                    ?.groupValues?.get(1)?.toLongOrNull() ?: 0L
+                m * 60_000L
+            }
+        }
+        if (totalMs <= 0L) return 0
+        val posMs = (saved?.positionMs ?: 0L).coerceIn(0L, totalMs)
+        return ((totalMs - posMs) / 60_000L).toInt().coerceAtLeast(1)
+    }
+
+    private suspend fun findPlayingMusicStationExcluding(context: Context, excludedName: String): CarLiveRadarItem? {
+        val radar = scanLiveStationsRadar(context)
+        val normEx = normalizePl(excludedName)
+        return radar.firstOrNull { normalizePl(it.stationName) != normEx }
+    }
+
+    private fun captureCurrentRadioSnapshot(context: Context): SavedStationSnapshot? {
+        val curName = RadioCommander.currentStationTitle.trim()
+        if (curName.isBlank()) return null
+        val preset = Catalog.radios.firstOrNull { it.name.equals(curName, ignoreCase = true) }
+        if (preset != null) {
+            return SavedStationSnapshot(preset.name, preset.subtitle, preset.streamUrl, preset.artworkUrl, preset)
+        }
+        val rec = FavoritesAndRecentsStore.getRecentRadios(context).firstOrNull {
+            it.name.equals(curName, ignoreCase = true)
+        }
+        val url = rec?.streamUrl.orEmpty()
+        return if (url.startsWith("http")) {
+            SavedStationSnapshot(curName, rec?.subtitle.orEmpty(), url, rec?.artworkUrl.orEmpty(), null)
+        } else {
+            val fallback = Catalog.radios.first()
+            SavedStationSnapshot(fallback.name, fallback.subtitle, fallback.streamUrl, fallback.artworkUrl, fallback)
+        }
+    }
+
+    private fun restoreStationSnapshot(snap: SavedStationSnapshot) {
+        if (snap.preset != null) {
+            RadioCommander.playRadioPreset(snap.preset, speakConfirm = false)
+        } else if (snap.streamUrl.startsWith("http")) {
+            RadioCommander.playOnlineRadioDirect(
+                name = snap.name,
+                subtitle = snap.subtitle,
+                streamUrl = snap.streamUrl,
+                artworkUrl = snap.artworkUrl,
+                speakConfirm = false
+            )
+        }
+    }
+
+    private fun notifyHudChanged() {
+        mainHandler.post {
+            onHudStateChanged?.invoke()
+            RadioCommander.onLiveMetadataChanged?.invoke()
+        }
+    }
 }
