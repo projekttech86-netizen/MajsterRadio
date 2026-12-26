@@ -2,30 +2,29 @@ package pl.majsterradio
 
 import android.content.Context
 import android.media.AudioAttributes
+import android.media.AudioDeviceInfo
 import android.media.AudioFormat
+import android.media.AudioManager
 import android.media.AudioTrack
 import android.media.MediaPlayer
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
 import android.speech.tts.Voice
-import kotlinx.coroutines.CoroutineScope
 import android.util.Log
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-import org.json.JSONObject
 import java.io.File
-import java.net.HttpURLConnection
-import java.net.URL
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
-import java.security.MessageDigest
 import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
@@ -37,22 +36,22 @@ import kotlin.math.sin
 import kotlin.math.sqrt
 
 /**
- * Silnik głosu Joi K-2049 („Ana de Armas PL”):
- * 1) Automatyczny dobór najcieplejszego polskiego głosu żeńskiego Neural/WaveNet w Google TTS,
- * 2) Synteza do WAV + filmowy procesor akustyczny Emanator DSP (ciepły dół, miękka góra,
- *    subtelna przestrzeń hologramu, pre-roll 110 ms pod słuchawki BT A2DP, realna fala RMS),
- * 3) Opcjonalny tryb klonu głosu AI 1:1 (ElevenLabs Flash v2.5 Multilingual PL) z trwałym cache'em MP3,
- * 4) Syntezowany 4-nutowy sygnał Emanatora z filmu Blade Runner 2049 (B4 - D5 - F#5 - E5).
+ * Silnik głosu i sygnałów dźwiękowych JOI 4.0 (100% lokalny, bez zewnętrznych kluczy API):
+ * 1) Ciepły polski głos żeński Neural/WaveNet + filmowy procesor Emanator DSP,
+ * 2) Twardy routing Bluetooth A2DP / BLE / Wired (`setPreferredDevice` + oczekiwanie na wyjście z HFP/SCO),
+ *    dzięki czemu odpowiedź Joi po komendzie ze słuchawek nigdy nie ucieka na głośnik smartfona,
+ * 3) Logika sygnałów wywołania:
+ *    - Słuchawki: za każdym razem syntetyczny 4-nutowy akord Emanatora,
+ *    - Samochód (Android Auto): na powitanie oryginalny `res/raw/joi_startup.mp3`, potem w trasie syntetyczny akord,
+ *    - Smartfon: pierwsze wywołanie po uruchomieniu aplikacji gra oryginalny `joi_startup.mp3`, a kolejne syntetyczny akord.
  */
 object JoiVoiceEngine {
 
     private const val TAG = "JoiVoiceEngine"
     private const val PREF_VOICE_CFG = "k2049_joi_voice_engine_v1"
-    private const val KEY_ELEVEN_API_KEY = "eleven_api_key"
-    private const val KEY_ELEVEN_VOICE_ID = "eleven_voice_id"
-    private const val KEY_CLOUD_VOICE_ENABLED = "cloud_voice_enabled"
     private const val KEY_EMANATOR_DSP_ENABLED = "emanator_dsp_enabled"
     private const val GOOGLE_TTS_PACKAGE = "com.google.android.tts"
+    private const val RAW_STARTUP_RESOURCE_NAME = "joi_startup"
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -66,8 +65,20 @@ object JoiVoiceEngine {
     @Volatile var selectedVoiceSummary: String = "Inicjalizacja..."
         private set
 
+    /**
+     * Pilnuje, aby w trybie smartfona (bez słuchawek i poza Android Auto) oryginalny
+     * plik `joi_startup.mp3` zagrał tylko przy pierwszym wywołaniu od uruchomienia aplikacji.
+     */
+    @Volatile private var hasPlayedPhoneOriginalStartupInProcess: Boolean = false
+
+    /**
+     * Znacznik czasu ostatniego zamknięcia profilu mikrofonu BT (SCO / MODE_IN_COMMUNICATION),
+     * wykorzystywany do odczekania na pełny powrót słuchawek do profilu stereo A2DP.
+     */
+    @Volatile private var lastBtMicClosedElapsedMs: Long = 0L
+
     private var activeAudioTrack: AudioTrack? = null
-    private var activeMediaPlayer: MediaPlayer? = null
+    private var activePromptPlayer: MediaPlayer? = null
     private var playbackJob: Job? = null
     private val pendingSynthCallbacks = ConcurrentHashMap<String, (Boolean, File) -> Unit>()
 
@@ -100,13 +111,34 @@ object JoiVoiceEngine {
         }, GOOGLE_TTS_PACKAGE)
     }
 
+    /**
+     * Rejestruje moment zamknięcia mikrofonu Bluetooth HFP/SCO przez JoiAssistant,
+     * aby odpowiedź głosowa zaczekała na stabilny powrót kanału A2DP słuchawek.
+     */
+    fun noteBluetoothMicClosed() {
+        lastBtMicClosedElapsedMs = SystemClock.elapsedRealtime()
+    }
+
+    /**
+     * Zachowane dla pełnej kompatybilności sygnatur (JOI 4.0 działa w 100% lokalnie bez kluczy API).
+     */
+    fun isCloudVoiceConfigured(@Suppress("UNUSED_PARAMETER") context: Context): Boolean = false
+
+    fun isEmanatorDspEnabled(context: Context): Boolean =
+        context.applicationContext.getSharedPreferences(PREF_VOICE_CFG, Context.MODE_PRIVATE)
+            .getBoolean(KEY_EMANATOR_DSP_ENABLED, true)
+
+    fun setEmanatorDspEnabled(context: Context, enabled: Boolean) {
+        context.applicationContext.getSharedPreferences(PREF_VOICE_CFG, Context.MODE_PRIVATE)
+            .edit().putBoolean(KEY_EMANATOR_DSP_ENABLED, enabled).apply()
+    }
+
     private fun configureEngine(engine: TextToSpeech?) {
         if (engine == null) return
         val plLocale = Locale.forLanguageTag("pl-PL")
         val langRes = engine.setLanguage(plLocale)
         isReady = langRes != TextToSpeech.LANG_MISSING_DATA && langRes != TextToSpeech.LANG_NOT_SUPPORTED
 
-        // Prozodia inspirowana filmową Joi: spokojniejsza, ciepła, blisko mikrofonu
         engine.setSpeechRate(0.93f)
         engine.setPitch(0.96f)
         engine.setAudioAttributes(
@@ -177,64 +209,239 @@ object JoiVoiceEngine {
     }
 
     // =========================================================================
-    // KONFIGURACJA KLONU GŁOSU AI (ELEVENLABS FLASH v2.5 + CACHE) I EMANATOR DSP
+    // ROUTING SŁUCHAWEK BLUETOOTH / PRZEWODOWYCH (NAPRAWA UCIEKANIA NA GŁOŚNIK)
     // =========================================================================
 
-    fun isEmanatorDspEnabled(context: Context): Boolean =
-        context.applicationContext.getSharedPreferences(PREF_VOICE_CFG, Context.MODE_PRIVATE)
-            .getBoolean(KEY_EMANATOR_DSP_ENABLED, true)
-
-    fun setEmanatorDspEnabled(context: Context, enabled: Boolean) {
-        context.applicationContext.getSharedPreferences(PREF_VOICE_CFG, Context.MODE_PRIVATE)
-            .edit().putBoolean(KEY_EMANATOR_DSP_ENABLED, enabled).apply()
+    /**
+     * Zwraca aktywne wyjście słuchawkowe (Bluetooth A2DP, BLE Headset/Audio lub słuchawki przewodowe/USB),
+     * z wyłączeniem trybu samochodowego Android Auto.
+     */
+    fun findConnectedHeadsetOutputDevice(context: Context): AudioDeviceInfo? {
+        if (RadioCommander.isCarUiMode(context) || MajsterCarCoPilotEngine.isCarSessionConnected) {
+            return null
+        }
+        return try {
+            val am = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return null
+            val outputs = am.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
+            outputs.firstOrNull { it.type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP }
+                ?: outputs.firstOrNull {
+                    Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+                        (it.type == AudioDeviceInfo.TYPE_BLE_HEADSET || it.type == AudioDeviceInfo.TYPE_BLE_SPEAKER)
+                }
+                ?: outputs.firstOrNull {
+                    it.type == AudioDeviceInfo.TYPE_WIRED_HEADSET ||
+                        it.type == AudioDeviceInfo.TYPE_WIRED_HEADPHONES ||
+                        it.type == AudioDeviceInfo.TYPE_USB_HEADSET
+                }
+        } catch (_: Throwable) {
+            null
+        }
     }
 
-    fun isCloudVoiceConfigured(context: Context): Boolean {
-        val prefs = context.applicationContext.getSharedPreferences(PREF_VOICE_CFG, Context.MODE_PRIVATE)
-        return prefs.getBoolean(KEY_CLOUD_VOICE_ENABLED, false) &&
-            prefs.getString(KEY_ELEVEN_API_KEY, "").orEmpty().length > 10 &&
-            prefs.getString(KEY_ELEVEN_VOICE_ID, "").orEmpty().length > 5
-    }
+    /**
+     * Wymusza wyjście z trybu rozmowy SCO/HFP i czeka (maks. ~900 ms) aż słuchawki Bluetooth
+     * zgłoszą gotowy profil muzyczny A2DP/BLE, po czym zwraca docelowy obiekt AudioDeviceInfo.
+     */
+    private fun prepareAndAwaitHeadsetOutputBlocking(context: Context): AudioDeviceInfo? {
+        if (RadioCommander.isCarUiMode(context) || MajsterCarCoPilotEngine.isCarSessionConnected) {
+            return null
+        }
+        val am = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return null
+        var forcedCloseNow = false
 
-    fun saveCloudVoiceConfig(context: Context, apiKey: String, voiceId: String, enabled: Boolean) {
-        context.applicationContext.getSharedPreferences(PREF_VOICE_CFG, Context.MODE_PRIVATE)
-            .edit()
-            .putString(KEY_ELEVEN_API_KEY, apiKey.trim())
-            .putString(KEY_ELEVEN_VOICE_ID, voiceId.trim())
-            .putBoolean(KEY_CLOUD_VOICE_ENABLED, enabled)
-            .apply()
-    }
+        runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && am.communicationDevice != null) {
+                am.clearCommunicationDevice()
+                forcedCloseNow = true
+            }
+            @Suppress("DEPRECATION")
+            if (am.isBluetoothScoOn) {
+                am.isBluetoothScoOn = false
+                am.stopBluetoothSco()
+                forcedCloseNow = true
+            }
+            if (am.mode != AudioManager.MODE_NORMAL) {
+                am.mode = AudioManager.MODE_NORMAL
+                forcedCloseNow = true
+            }
+        }
+        if (forcedCloseNow) {
+            lastBtMicClosedElapsedMs = SystemClock.elapsedRealtime()
+        }
 
-    fun getCloudVoiceCredentials(context: Context): Triple<String, String, Boolean> {
-        val p = context.applicationContext.getSharedPreferences(PREF_VOICE_CFG, Context.MODE_PRIVATE)
-        return Triple(
-            p.getString(KEY_ELEVEN_API_KEY, "").orEmpty(),
-            p.getString(KEY_ELEVEN_VOICE_ID, "").orEmpty(),
-            p.getBoolean(KEY_CLOUD_VOICE_ENABLED, false)
-        )
-    }
+        val headsetExpected = JoiHeadsetDetector.isHeadsetWithMicConnected(context) ||
+            findConnectedHeadsetOutputDevice(context) != null
+        if (!headsetExpected) return null
 
-    fun clearCachedCloudAudio(context: Context): Int {
-        val dir = File(context.applicationContext.filesDir, "joi_voice_cache")
-        val files = dir.listFiles() ?: return 0
-        var removed = 0
-        files.forEach { if (it.delete()) removed++ }
-        return removed
-    }
+        // Po zamknięciu mikrofonu BT słuchawki potrzebują ok. 620-850 ms na otwarcie strumienia A2DP
+        val minSettleAfterScoMs = 680L
+        val sinceScoClose = SystemClock.elapsedRealtime() - lastBtMicClosedElapsedMs
+        if (sinceScoClose in 0L until minSettleAfterScoMs) {
+            runCatching { Thread.sleep(minSettleAfterScoMs - sinceScoClose) }
+        }
 
-    fun getCachedCloudPhrasesCount(context: Context): Int {
-        val dir = File(context.applicationContext.filesDir, "joi_voice_cache")
-        return dir.listFiles()?.size ?: 0
+        var attempt = 0
+        var outDev = findConnectedHeadsetOutputDevice(context)
+        while (outDev == null && attempt < 6) {
+            runCatching { Thread.sleep(65L) }
+            outDev = findConnectedHeadsetOutputDevice(context)
+            attempt++
+        }
+        return outDev
     }
 
     // =========================================================================
-    // ODTWARZANIE GŁOSU JOI (CLOUD AI CACHE -> LOKALNY NEURAL + EMANATOR DSP)
+    // LOGIKA SYGNAŁÓW STARTOWYCH (ORYGINALNY MP3 vs SYNTETYCZNY AKORD EMANATORA)
+    // =========================================================================
+
+    /**
+     * Odtwarza odpowiedni sygnał wywołania Joi zgodnie z kontekstem urządzenia i wywołuje [onFinished]
+     * dopiero po wybrzmieniu dźwięku (aby SpeechRecognizer nie uciął ani nie nagrał dżingla):
+     * - Słuchawki (`isHeadsetRoute == true`): ZAWSZE syntetyczny akord Emanatora.
+     * - Samochód (`isCarRoute == true`): podczas wywołania komendy ZAWSZE syntetyczny akord Emanatora.
+     * - Smartfon: PIERWSZE wywołanie po uruchomieniu aplikacji gra oryginalny `joi_startup.mp3`,
+     *   a każde kolejne wywołanie gra syntetyczny akord Emanatora.
+     */
+    fun playActivationPrompt(
+        context: Context,
+        isHeadsetRoute: Boolean,
+        isCarRoute: Boolean,
+        onFinished: () -> Unit
+    ) {
+        val app = context.applicationContext
+        appCtx = app
+        stopPromptPlayerOnly()
+
+        val shouldUseOriginalMp3 = !isHeadsetRoute &&
+            !isCarRoute &&
+            !hasPlayedPhoneOriginalStartupInProcess &&
+            resolveRawStartupResId(app) != 0
+
+        if (shouldUseOriginalMp3) {
+            hasPlayedPhoneOriginalStartupInProcess = true
+            playRawStartupMp3Internal(app, routeToHeadset = false, onFinished = onFinished)
+        } else {
+            ioScope.launch {
+                playEmanatorChimeBlocking(app)
+                mainHandler.post { onFinished() }
+            }
+        }
+    }
+
+    /**
+     * Odtwarza oryginalny dźwięk powitalny `res/raw/joi_startup.mp3` przy starcie Android Auto
+     * (z bezpiecznym fallbackiem do syntetycznego akordu, jeśli plik MP3 nie został jeszcze dodany do res/raw).
+     */
+    fun playCarWelcomeStartupSound(context: Context, onFinished: (() -> Unit)? = null) {
+        val app = context.applicationContext
+        appCtx = app
+        stopPromptPlayerOnly()
+
+        if (resolveRawStartupResId(app) != 0) {
+            playRawStartupMp3Internal(app, routeToHeadset = false) {
+                onFinished?.invoke()
+            }
+        } else {
+            ioScope.launch {
+                playEmanatorChimeBlocking(app)
+                if (onFinished != null) {
+                    mainHandler.post { onFinished() }
+                }
+            }
+        }
+    }
+
+    private fun resolveRawStartupResId(context: Context): Int =
+        runCatching {
+            context.resources.getIdentifier(RAW_STARTUP_RESOURCE_NAME, "raw", context.packageName)
+        }.getOrDefault(0)
+
+    private fun playRawStartupMp3Internal(
+        context: Context,
+        routeToHeadset: Boolean,
+        onFinished: () -> Unit
+    ) {
+        val resId = resolveRawStartupResId(context)
+        if (resId == 0) {
+            ioScope.launch {
+                playEmanatorChimeBlocking(context)
+                mainHandler.post { onFinished() }
+            }
+            return
+        }
+
+        ioScope.launch {
+            val preferredOut = if (routeToHeadset) prepareAndAwaitHeadsetOutputBlocking(context) else null
+            mainHandler.post {
+                var callbackFired = false
+                val finishOnce = {
+                    if (!callbackFired) {
+                        callbackFired = true
+                        stopPromptPlayerOnly()
+                        onFinished()
+                    }
+                }
+
+                val afd = runCatching { context.resources.openRawResourceFd(resId) }.getOrNull()
+                if (afd == null) {
+                    ioScope.launch {
+                        playEmanatorChimeBlocking(context)
+                        mainHandler.post { finishOnce() }
+                    }
+                    return@post
+                }
+
+                try {
+                    val mp = MediaPlayer()
+                    activePromptPlayer = mp
+                    mp.setAudioAttributes(
+                        AudioAttributes.Builder()
+                            .setUsage(AudioAttributes.USAGE_MEDIA)
+                            .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                            .build()
+                    )
+                    mp.setDataSource(afd.fileDescriptor, afd.startOffset, afd.length)
+                    runCatching { afd.close() }
+                    if (preferredOut != null) {
+                        runCatching { mp.setPreferredDevice(preferredOut) }
+                    }
+                    mp.setOnCompletionListener { finishOnce() }
+                    mp.setOnErrorListener { _, _, _ ->
+                        finishOnce()
+                        true
+                    }
+                    mp.prepare()
+                    val safeMaxWaitMs = (mp.duration.coerceIn(1_200, 6_500) + 350).toLong()
+                    mp.start()
+                    mainHandler.postDelayed({ finishOnce() }, safeMaxWaitMs)
+                } catch (_: Throwable) {
+                    runCatching { afd.close() }
+                    finishOnce()
+                }
+            }
+        }
+    }
+
+    private fun stopPromptPlayerOnly() {
+        val mp = activePromptPlayer
+        activePromptPlayer = null
+        if (mp != null) {
+            runCatching {
+                if (mp.isPlaying) mp.stop()
+            }
+            runCatching { mp.release() }
+        }
+    }
+
+    // =========================================================================
+    // MÓWIENIE GŁOSEM JOI (LOKALNY NEURAL PL + EMANATOR DSP + LOCK SŁUCHAWEK BT)
     // =========================================================================
 
     fun stopSpeaking() {
         playbackJob?.cancel()
         playbackJob = null
         pendingSynthCallbacks.clear()
+        stopPromptPlayerOnly()
         runCatching { tts?.stop() }
         runCatching {
             activeAudioTrack?.pause()
@@ -242,11 +449,6 @@ object JoiVoiceEngine {
             activeAudioTrack?.release()
         }
         activeAudioTrack = null
-        runCatching {
-            activeMediaPlayer?.stop()
-            activeMediaPlayer?.release()
-        }
-        activeMediaPlayer = null
     }
 
     fun speakJoi(
@@ -267,14 +469,6 @@ object JoiVoiceEngine {
         }
 
         playbackJob = ioScope.launch {
-            if (isCloudVoiceConfigured(app)) {
-                val mp3File = resolveOrFetchCloudVoiceMp3(app, shapedText)
-                if (mp3File != null && mp3File.exists() && isActive) {
-                    playCachedMp3WithEnvelope(mp3File, onStarted, onVisualizerRms, onCompleted)
-                    return@launch
-                }
-            }
-
             val engine = tts
             if (engine == null || !isReady) {
                 mainHandler.post { onCompleted() }
@@ -291,6 +485,7 @@ object JoiVoiceEngine {
                 } else {
                     ioScope.launch {
                         playWavThroughEmanatorDsp(
+                            context = app,
                             wavFile = wavFile,
                             applyDsp = isEmanatorDspEnabled(app),
                             onStarted = onStarted,
@@ -313,9 +508,6 @@ object JoiVoiceEngine {
         }
     }
 
-    /**
-     * Wygładza polską fonetykę skrótów radiowych i dodaje miękkie pauzy oddechowe w stylu Joi.
-     */
     fun shapePolishIntonationForJoi(raw: String): String {
         return raw.trim()
             .replace("RMF FM", "er em ef, ef em", ignoreCase = true)
@@ -329,11 +521,8 @@ object JoiVoiceEngine {
             .replace(Regex("\\s+"), " ")
     }
 
-    // =========================================================================
-    // PROCESOR AKUSTYCZNY EMANATOR DSP + STREAMING PCM Z PRE-ROLLEM BLUETOOTH
-    // =========================================================================
-
     private fun playWavThroughEmanatorDsp(
+        context: Context,
         wavFile: File,
         applyDsp: Boolean,
         onStarted: () -> Unit,
@@ -347,12 +536,16 @@ object JoiVoiceEngine {
             return
         }
 
+        // Przed utworzeniem AudioTrack czekamy na pełne przełączenie słuchawek z HFP/SCO na A2DP
+        val targetHeadsetDevice = prepareAndAwaitHeadsetOutputBlocking(context)
+
         val sr = parsed.sampleRate.coerceIn(16000, 48000)
         val processed = if (applyDsp) applyEmanatorVoiceCharacter(parsed.samples, sr) else parsed.samples
 
-        // 110 ms ciszy rozbiegowej pod słuchawki Bluetooth A2DP, by nie ucinało początku „Tak, słucham?”
-        val preRollSamples = (sr * 0.11f).toInt()
-        val tailSamples = (sr * 0.06f).toInt()
+        // Dłuższy pre-roll ciszy (185 ms) dla słuchawek BT gwarantuje brak ucięcia pierwszej sylaby
+        val preRollSec = if (targetHeadsetDevice != null) 0.185f else 0.09f
+        val preRollSamples = (sr * preRollSec).toInt()
+        val tailSamples = (sr * 0.07f).toInt()
         val finalPcm = ShortArray(preRollSamples + processed.size + tailSamples)
         System.arraycopy(processed, 0, finalPcm, preRollSamples, processed.size)
 
@@ -386,6 +579,11 @@ object JoiVoiceEngine {
             runCatching { track?.release() }
             mainHandler.post { onCompleted() }
             return
+        }
+
+        // Twarde przypięcie wyjścia do słuchawek — odpowiedź nigdy nie pójdzie na głośnik telefonu!
+        if (targetHeadsetDevice != null) {
+            runCatching { track.setPreferredDevice(targetHeadsetDevice) }
         }
 
         activeAudioTrack = track
@@ -422,13 +620,6 @@ object JoiVoiceEngine {
         }
     }
 
-    /**
-     * Nadaje syntetycznemu głosowi ciepłą, bliską barwę filmowego Emanatora K-2049:
-     * 1) Ocieplenie niskiego środka (~240 Hz),
-     * 2) Zmiękczenie cyfrowej szorstkości wysokiego pasma (one-pole de-harshing),
-     * 3) Subtelne wczesne odbicie przestrzeni hologramu (~23 ms, mix 8.5%),
-     * 4) Miękkie nasycenie (soft-limiter) chroniące przed przesterowaniem.
-     */
     private fun applyEmanatorVoiceCharacter(input: ShortArray, sampleRate: Int): ShortArray {
         val out = ShortArray(input.size)
         val delaySamples = (sampleRate * 0.023f).toInt().coerceAtLeast(64)
@@ -503,144 +694,45 @@ object JoiVoiceEngine {
     }
 
     // =========================================================================
-    // KLIENT KLONU GŁOSU AI 1:1 (ELEVENLABS FLASH v2.5 PL) + TRWAŁY CACHE MP3
-    // =========================================================================
-
-    private fun resolveOrFetchCloudVoiceMp3(context: Context, text: String): File? {
-        val (apiKey, voiceId, enabled) = getCloudVoiceCredentials(context)
-        if (!enabled || apiKey.isBlank() || voiceId.isBlank()) return null
-
-        val cacheDir = File(context.applicationContext.filesDir, "joi_voice_cache").apply { mkdirs() }
-        val hash = sha256Short("$voiceId|${text.lowercase(Locale("pl", "PL"))}")
-        val cachedFile = File(cacheDir, "joi_$hash.mp3")
-        if (cachedFile.exists() && cachedFile.length() > 256L) {
-            return cachedFile
-        }
-        if (!RadioCommander.hasActiveInternet(context)) return null
-
-        return try {
-            val endpoint = URL("https://api.elevenlabs.io/v1/text-to-speech/$voiceId?output_format=mp3_44100_128")
-            val payload = JSONObject().apply {
-                put("text", text)
-                put("model_id", "eleven_flash_v2_5")
-                put("language_code", "pl")
-                put("voice_settings", JSONObject().apply {
-                    put("stability", 0.46)
-                    put("similarity_boost", 0.88)
-                    put("style", 0.22)
-                    put("use_speaker_boost", true)
-                })
-            }.toString().toByteArray(Charsets.UTF_8)
-
-            val conn = (endpoint.openConnection() as HttpURLConnection).apply {
-                requestMethod = "POST"
-                connectTimeout = 4500
-                readTimeout = 7500
-                doInput = true
-                doOutput = true
-                setRequestProperty("xi-api-key", apiKey)
-                setRequestProperty("Content-Type", "application/json")
-                setRequestProperty("Accept", "audio/mpeg")
-            }
-
-            conn.outputStream.use { it.write(payload) }
-            if (conn.responseCode in 200..299) {
-                val temp = File(cacheDir, "tmp_$hash.mp3")
-                conn.inputStream.use { input ->
-                    temp.outputStream().use { out -> input.copyTo(out) }
-                }
-                if (temp.length() > 256L) {
-                    temp.renameTo(cachedFile)
-                    return cachedFile
-                }
-                temp.delete()
-            }
-            conn.disconnect()
-            null
-        } catch (_: Throwable) {
-            null
-        }
-    }
-
-    private suspend fun playCachedMp3WithEnvelope(
-        mp3File: File,
-        onStarted: () -> Unit,
-        onVisualizerRms: (Float) -> Unit,
-        onCompleted: () -> Unit
-    ) {
-        var finished = false
-        val mp = MediaPlayer()
-        activeMediaPlayer = mp
-        try {
-            mp.setAudioAttributes(
-                AudioAttributes.Builder()
-                    .setUsage(AudioAttributes.USAGE_MEDIA)
-                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-                    .build()
-            )
-            mp.setDataSource(mp3File.absolutePath)
-            mp.setOnCompletionListener { finished = true }
-            mp.setOnErrorListener { _, _, _ ->
-                finished = true
-                true
-            }
-            mp.prepare()
-            mainHandler.post { onStarted() }
-            mp.start()
-
-            var tick = 0
-            while (!finished && activeMediaPlayer === mp && mp.isPlaying) {
-                val env = (0.28f + 0.44f * abs(sin(tick * 0.51)).toFloat() +
-                    0.18f * abs(sin(tick * 1.19)).toFloat()).coerceIn(0.12f, 0.94f)
-                mainHandler.post { onVisualizerRms(env) }
-                tick++
-                delay(50L)
-            }
-        } catch (_: Throwable) {
-        } finally {
-            if (activeMediaPlayer === mp) activeMediaPlayer = null
-            runCatching { mp.release() }
-            mainHandler.post {
-                onVisualizerRms(0f)
-                onCompleted()
-            }
-        }
-    }
-
-    // =========================================================================
-    // FILMOWY DZWONEK EMANATORA K-2049 (4 NUTY: B4 - D5 - F#5 - E5)
+    // SYNTETYCZNY 4-NUTOWY AKORD EMANATORA (B4 - D5 - F#5 - E5)
     // =========================================================================
 
     fun playEmanatorChime() {
+        val ctx = appCtx ?: RadioCommander.appContext
         ioScope.launch {
-            runCatching {
-                val sr = 24000
-                val notesHz = floatArrayOf(493.88f, 587.33f, 739.99f, 659.25f)
-                val noteDurSec = 0.085f
-                val noteSamples = (sr * noteDurSec).toInt()
-                val tailSamples = (sr * 0.14f).toInt()
-                val preRoll = (sr * 0.05f).toInt()
-                val total = preRoll + notesHz.size * noteSamples + tailSamples
-                val pcm = ShortArray(total)
+            playEmanatorChimeBlocking(ctx)
+        }
+    }
 
-                for (nIdx in notesHz.indices) {
-                    val freq = notesHz[nIdx]
-                    val startIdx = preRoll + nIdx * noteSamples
-                    val span = noteSamples + tailSamples
-                    for (i in 0 until span) {
-                        val pos = startIdx + i
-                        if (pos >= total) break
-                        val t = i.toFloat() / sr.toFloat()
-                        val attack = (i.toFloat() / (sr * 0.008f)).coerceIn(0f, 1f)
-                        val decay = exp(-t * 13.5).toFloat()
-                        val sample = (sin(2.0 * PI * freq * t) * 0.75 +
-                            sin(2.0 * PI * freq * 2.0 * t) * 0.25).toFloat()
-                        val mixed = pcm[pos] + (sample * attack * decay * 9200f).toInt()
-                        pcm[pos] = mixed.coerceIn(-32767, 32767).toShort()
-                    }
+    private fun playEmanatorChimeBlocking(context: Context?) {
+        runCatching {
+            val sr = 24000
+            val notesHz = floatArrayOf(493.88f, 587.33f, 739.99f, 659.25f)
+            val noteDurSec = 0.085f
+            val noteSamples = (sr * noteDurSec).toInt()
+            val tailSamples = (sr * 0.14f).toInt()
+            val preRoll = (sr * 0.06f).toInt()
+            val total = preRoll + notesHz.size * noteSamples + tailSamples
+            val pcm = ShortArray(total)
+
+            for (nIdx in notesHz.indices) {
+                val freq = notesHz[nIdx]
+                val startIdx = preRoll + nIdx * noteSamples
+                val span = noteSamples + tailSamples
+                for (i in 0 until span) {
+                    val pos = startIdx + i
+                    if (pos >= total) break
+                    val t = i.toFloat() / sr.toFloat()
+                    val attack = (i.toFloat() / (sr * 0.008f)).coerceIn(0f, 1f)
+                    val decay = exp(-t * 13.5).toFloat()
+                    val sample = (sin(2.0 * PI * freq * t) * 0.75 +
+                        sin(2.0 * PI * freq * 2.0 * t) * 0.25).toFloat()
+                    val mixed = pcm[pos] + (sample * attack * decay * 9200f).toInt()
+                    pcm[pos] = mixed.coerceIn(-32767, 32767).toShort()
                 }
-                playShortPcmOneShot(pcm, sr)
             }
+            val headsetOut = if (context != null) findConnectedHeadsetOutputDevice(context) else null
+            playShortPcmOneShot(pcm, sr, headsetOut)
         }
     }
 
@@ -655,12 +747,18 @@ object JoiVoiceEngine {
                     val env = sin(PI * i.toDouble() / len.toDouble()).toFloat()
                     pcm[i] = (sin(2.0 * PI * 880.0 * t).toFloat() * env * 5200f).toInt().toShort()
                 }
-                playShortPcmOneShot(pcm, sr)
+                val ctx = appCtx ?: RadioCommander.appContext
+                val headsetOut = if (ctx != null) findConnectedHeadsetOutputDevice(ctx) else null
+                playShortPcmOneShot(pcm, sr, headsetOut)
             }
         }
     }
 
-    private fun playShortPcmOneShot(pcm: ShortArray, sampleRate: Int) {
+    private fun playShortPcmOneShot(
+        pcm: ShortArray,
+        sampleRate: Int,
+        preferredDevice: AudioDeviceInfo? = null
+    ) {
         val byteLen = pcm.size * 2
         val track = AudioTrack.Builder()
             .setAudioAttributes(
@@ -680,6 +778,10 @@ object JoiVoiceEngine {
             .setTransferMode(AudioTrack.MODE_STATIC)
             .build()
 
+        if (preferredDevice != null) {
+            runCatching { track.setPreferredDevice(preferredDevice) }
+        }
+
         track.write(pcm, 0, pcm.size)
         track.play()
         Thread.sleep((pcm.size * 1000L / sampleRate) + 70L)
@@ -692,10 +794,5 @@ object JoiVoiceEngine {
     private fun synthTempFile(uid: String): File {
         val dir = appCtx?.cacheDir ?: File(System.getProperty("java.io.tmpdir") ?: ".")
         return File(dir, "$uid.wav")
-    }
-
-    private fun sha256Short(input: String): String {
-        val digest = MessageDigest.getInstance("SHA-256").digest(input.toByteArray(Charsets.UTF_8))
-        return digest.take(10).joinToString("") { "%02x".format(it) }
     }
 }
