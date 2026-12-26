@@ -135,12 +135,22 @@ object JoiSemanticModelManager {
         return prefs.getBoolean(KEY_AI_ENABLED, true)
     }
 
+    fun isSemanticEnabled(context: Context): Boolean =
+        isSemanticAiEnabled(context)
+
     fun setSemanticAiEnabled(context: Context, enabled: Boolean) {
         context.applicationContext.getSharedPreferences(PREF_AI_CFG, Context.MODE_PRIVATE)
             .edit()
             .putBoolean(KEY_AI_ENABLED, enabled)
             .apply()
+        if (!enabled) {
+            runCatching { JoiSemanticEngine.unloadEngine() }
+        }
         notifyListeners(context.applicationContext, null)
+    }
+
+    fun setSemanticEnabled(context: Context, enabled: Boolean) {
+        setSemanticAiEnabled(context, enabled)
     }
 
     fun getDownloadedSizeBytes(context: Context): Long {
@@ -160,6 +170,7 @@ object JoiSemanticModelManager {
 
     fun deleteModel(context: Context) {
         cancelDownload()
+        runCatching { JoiSemanticEngine.unloadEngine() }
         val app = context.applicationContext
         val dir = modelDir(app)
         dir.listFiles()?.forEach { f -> runCatching { f.delete() } }
