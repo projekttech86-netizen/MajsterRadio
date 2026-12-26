@@ -22,10 +22,11 @@ import android.widget.ListView
 import android.widget.TextView
 
 /**
- * Wyspecjalizowany adapter głównej listy MajsterRadio (K-2049):
- * - obsługuje 2-kolumnową siatkę stacji radiowych i kanałów podcastów (w motywach CRT HUD i Klasycznym),
+ * Wyspecjalizowany adapter głównej listy 2049:
+ * - obsługuje 2-kolumnową siatkę stacji radiowych i kanałów podcastów z bezpośrednią gwiazdką ★/☆
+ *   na każdym kafelku (dodawanie/usuwanie z Ulubionych jednym dotknięciem z dowolnej kategorii i wyszukiwarki),
  * - renderuje karty odcinków RSS, Historii oraz pamięci Offline z paskami postępu i przyciskami akcji,
- * - odświeża widoczne karty na żywo (0 ms bez pełnego przebudowywania ListView).
+ * - odświeża widoczne karty i gwiazdki na żywo (0 ms bez gubienia pozycji przewijania ListView).
  */
 class MajsterRowsAdapter(
     private val context: Context,
@@ -91,14 +92,25 @@ class MajsterRowsAdapter(
         else mainHandler.post { applyUpdate() }
     }
 
+    /**
+     * Odświeża w 0 ms zarówno paski postępu widocznych odcinków, jak i stan gwiazdek ★/☆
+     * oraz obramowań aktywnej stacji na wszystkich widocznych kafelkach.
+     */
     fun refreshVisibleEpisodeCardsLive() {
         val lv = listViewProvider() ?: return
         for (i in 0 until lv.childCount) {
             val child = lv.getChildAt(i) ?: continue
-            val holder = child.tag as? EpisodeRowHolder ?: continue
-            val boundPod = holder.boundPodcast ?: continue
-            val boundEp = holder.boundEpisode ?: continue
-            updateEpisodeHolderDynamicState(holder, boundPod, boundEp, holder.boundSavedOverride)
+            when (val tagObj = child.tag) {
+                is EpisodeRowHolder -> {
+                    val boundPod = tagObj.boundPodcast ?: continue
+                    val boundEp = tagObj.boundEpisode ?: continue
+                    updateEpisodeHolderDynamicState(tagObj, boundPod, boundEp, tagObj.boundSavedOverride)
+                }
+                is TwoTileHolder -> {
+                    tagObj.left.boundEntry?.let { refreshSingleTileDynamicState(tagObj.left, it) }
+                    tagObj.right.boundEntry?.let { refreshSingleTileDynamicState(tagObj.right, it) }
+                }
+            }
         }
     }
 
@@ -186,6 +198,31 @@ class MajsterRowsAdapter(
                 .equals(entry.preset.name, ignoreCase = true)
     }
 
+    private fun isEntryFavorite(entry: GridTileEntry): Boolean = when (entry) {
+        is GridTileEntry.PresetRadio -> FavoritesAndRecentsStore.isRadioFavorite(context, entry.preset.name)
+        is GridTileEntry.OnlineRadio -> FavoritesAndRecentsStore.isRadioFavorite(context, entry.name)
+        is GridTileEntry.PodcastChannel -> FavoritesAndRecentsStore.isPodcastFavorite(context, entry.preset.name)
+    }
+
+    private fun toggleEntryFavorite(entry: GridTileEntry): Boolean {
+        val nowFav = when (entry) {
+            is GridTileEntry.PresetRadio -> FavoritesAndRecentsStore.toggleFavoriteRadio(context, entry.preset)
+            is GridTileEntry.OnlineRadio -> FavoritesAndRecentsStore.toggleFavoriteRadio(
+                context = context,
+                name = entry.name,
+                subtitle = entry.subtitle,
+                streamUrl = entry.streamUrl,
+                artworkUrl = entry.artworkUrl
+            )
+            is GridTileEntry.PodcastChannel -> FavoritesAndRecentsStore.toggleFavoritePodcast(context, entry.preset)
+        }
+        RadioCommander.onAutoCatalogChanged?.invoke()
+        RadioCommander.notifyUiState(context)
+        refreshVisibleEpisodeCardsLive()
+        onFavoriteChanged()
+        return nowFav
+    }
+
     private fun bindTwoColumnRow(row: UiRow.TwoColumnTiles, convertView: View?): View {
         val holder: TwoTileHolder
         val root: LinearLayout
@@ -216,8 +253,10 @@ class MajsterRowsAdapter(
             holder.right.root.visibility = View.VISIBLE
             populateCompactTile(holder.right, row.right)
         } else {
+            holder.right.boundEntry = null
             holder.right.root.visibility = View.INVISIBLE
             holder.right.root.setOnClickListener(null)
+            holder.right.favStarTv.setOnClickListener(null)
         }
         return root
     }
@@ -275,7 +314,7 @@ class MajsterRowsAdapter(
         val card = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(10), dp(10), dp(10), dp(if (classic) 10 else 9))
+            setPadding(dp(10), dp(10), dp(8), dp(if (classic) 10 else 9))
             background = idleDrawable
             minimumHeight = dp(if (classic) 76 else 80)
         }
@@ -286,8 +325,8 @@ class MajsterRowsAdapter(
                 scaleType = ImageView.ScaleType.CENTER_CROP
                 background = K2049ClassicPalette.roundedShape(context, "#1A2436", radiusDp = 12f)
                 clipToOutline = true
-                layoutParams = LinearLayout.LayoutParams(dp(54), dp(54)).apply {
-                    rightMargin = dp(10)
+                layoutParams = LinearLayout.LayoutParams(dp(52), dp(52)).apply {
+                    rightMargin = dp(9)
                 }
             }
             card.addView(iv)
@@ -301,8 +340,8 @@ class MajsterRowsAdapter(
                     strokeWidthDp = 1f,
                     radiusDp = 11f
                 )
-                layoutParams = LinearLayout.LayoutParams(dp(52), dp(52)).apply {
-                    rightMargin = dp(9)
+                layoutParams = LinearLayout.LayoutParams(dp(50), dp(50)).apply {
+                    rightMargin = dp(8)
                 }
             }
             iv = ImageView(context).apply {
@@ -322,17 +361,38 @@ class MajsterRowsAdapter(
             orientation = LinearLayout.VERTICAL
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         }
+
+        val headerRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.TOP
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+        }
+
         val titleTv = TextView(context).apply {
             setTextColor(Color.parseColor(K2049ClassicPalette.TEXT_PRIMARY))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, if (classic) 14.5f else 13.5f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, if (classic) 14f else 13.2f)
             typeface = Typeface.DEFAULT_BOLD
             maxLines = 2
             ellipsize = TextUtils.TruncateAt.END
-            if (!classic) setPadding(0, 0, dp(8), 0)
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         }
+
+        val favStarTv = TextView(context).apply {
+            text = "☆"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 16.5f)
+            gravity = Gravity.CENTER
+            setPadding(dp(6), 0, dp(2), dp(4))
+        }
+
+        headerRow.addView(titleTv)
+        headerRow.addView(favStarTv)
+
         val subTv = TextView(context).apply {
             setTextColor(Color.parseColor(K2049ClassicPalette.TEXT_SECONDARY))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, if (classic) 11.5f else 10.8f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, if (classic) 11.2f else 10.6f)
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
             layoutParams = LinearLayout.LayoutParams(
@@ -351,7 +411,7 @@ class MajsterRowsAdapter(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
             ).apply {
-                topMargin = dp(4)
+                topMargin = dp(3)
             }
         }
         val signalBarsView = K2049MiniSignalBarsView(context).apply {
@@ -370,18 +430,58 @@ class MajsterRowsAdapter(
         badgeRow.addView(signalBarsView)
         badgeRow.addView(badgeTv)
 
-        textCol.addView(titleTv)
+        textCol.addView(headerRow)
         textCol.addView(subTv)
         textCol.addView(badgeRow)
         card.addView(textCol)
 
-        return SingleTileRefs(card, iv, titleTv, subTv, signalBarsView, badgeTv, idleDrawable, activeDrawable)
+        return SingleTileRefs(
+            root = card,
+            artIv = iv,
+            titleTv = titleTv,
+            favStarTv = favStarTv,
+            subTv = subTv,
+            signalBarsView = signalBarsView,
+            badgeTv = badgeTv,
+            idleBg = idleDrawable,
+            activeBg = activeDrawable
+        )
+    }
+
+    private fun refreshSingleTileDynamicState(refs: SingleTileRefs, entry: GridTileEntry) {
+        val classic = isClassicThemeProvider()
+        val isActive = isEntryCurrentlyActive(entry)
+        val isFav = isEntryFavorite(entry)
+
+        refs.root.background = if (isActive) refs.activeBg else refs.idleBg
+        refs.favStarTv.text = if (isFav) "★" else "☆"
+        refs.favStarTv.setTextColor(
+            Color.parseColor(
+                when {
+                    isFav && classic -> K2049ClassicPalette.ACCENT_AMBER
+                    isFav -> K2049HudPalette.ACCENT_AMBER_BRIGHT
+                    else -> "#64748B"
+                }
+            )
+        )
+
+        if (entry is GridTileEntry.PresetRadio || entry is GridTileEntry.OnlineRadio) {
+            refs.badgeTv.text = if (isActive && RadioCommander.isPlaying) "● ON AIR" else "● LIVE"
+        }
     }
 
     private fun populateCompactTile(refs: SingleTileRefs, entry: GridTileEntry) {
         val classic = isClassicThemeProvider()
-        val isActive = isEntryCurrentlyActive(entry)
-        refs.root.background = if (isActive) refs.activeBg else refs.idleBg
+        refs.boundEntry = entry
+        refreshSingleTileDynamicState(refs, entry)
+
+        refs.favStarTv.setOnClickListener {
+            toggleEntryFavorite(entry)
+        }
+        refs.root.setOnLongClickListener {
+            toggleEntryFavorite(entry)
+            true
+        }
 
         when (entry) {
             is GridTileEntry.PresetRadio -> {
@@ -390,7 +490,6 @@ class MajsterRowsAdapter(
                 refs.subTv.text = r.subtitle
                 refs.subTv.setTextColor(Color.parseColor(if (classic) "#64748B" else "#94A3B8"))
                 refs.signalBarsView.visibility = View.GONE
-                refs.badgeTv.text = if (isActive && RadioCommander.isPlaying) "● ON AIR" else "● LIVE"
                 bindArtwork(refs.artIv, r.artworkUrl, "R_${r.name}") {
                     CarArtGenerator.getRadioLogoBytes(r)
                 }
@@ -403,7 +502,6 @@ class MajsterRowsAdapter(
                 refs.subTv.text = entry.subtitle.ifBlank { if (classic) "Polska • Live" else "Polska • 128 KBPS" }
                 refs.subTv.setTextColor(Color.parseColor(if (classic) "#64748B" else "#94A3B8"))
                 refs.signalBarsView.visibility = View.GONE
-                refs.badgeTv.text = if (isActive && RadioCommander.isPlaying) "● ON AIR" else "● LIVE"
                 bindArtwork(refs.artIv, entry.artworkUrl, "OR_${entry.name}") {
                     CarArtGenerator.getOnlineStationFallbackBytes(entry.name)
                 }
@@ -1029,6 +1127,7 @@ class MajsterRowsAdapter(
                 setOnClickListener {
                     val nowFav = FavoritesAndRecentsStore.toggleFavoritePodcast(context, pod)
                     text = if (nowFav) "★" else "☆"
+                    RadioCommander.onAutoCatalogChanged?.invoke()
                     onFavoriteChanged()
                 }
             }
@@ -1072,11 +1171,13 @@ class MajsterRowsAdapter(
         val root: LinearLayout,
         val artIv: ImageView,
         val titleTv: TextView,
+        val favStarTv: TextView,
         val subTv: TextView,
         val signalBarsView: View,
         val badgeTv: TextView,
         val idleBg: Drawable,
-        val activeBg: Drawable
+        val activeBg: Drawable,
+        var boundEntry: GridTileEntry? = null
     )
 
     private class TwoTileHolder(
