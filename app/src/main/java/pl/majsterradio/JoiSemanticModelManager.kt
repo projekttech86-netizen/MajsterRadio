@@ -12,50 +12,51 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.File
 import java.io.FileOutputStream
-import java.io.IOException
 import java.util.Locale
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.TimeUnit
 
-/**
- * Migawka stanu pobierania modelu lokalnego JOI 4.5 Mikro AI (ONNX int8 + tokenizer).
- */
 data class ModelDownloadSnapshot(
     val isDownloading: Boolean,
+    val isReady: Boolean,
     val progressPercent: Int,
     val downloadedBytes: Long,
     val totalBytes: Long,
     val statusMessage: String,
-    val isReady: Boolean
+    val errorMessage: String? = null
 )
 
 /**
- * Menedżer pobierania i pamięci plików lokalnego modelu wektorowego JOI 4.5 Mikro AI
- * (Xenova/multilingual-e5-small ONNX int8 + tokenizer.json, 384D, 100% offline, zero API).
+ * Menedżer pobierania i pamięci wag lokalnego modelu wektorowego JOI 4.5 Mikro AI
+ * (Xenova/multilingual-e5-small int8 ONNX + tokenizer SentencePiece Unigram).
+ *
+ * Działa w 100% bez kluczy API — pobiera publiczne pliki modelu jednorazowo do pamięci prywatnej aplikacji.
  */
 object JoiSemanticModelManager {
 
-    private const val PREF_NAME = "k2049_joi_micro_ai_45_prefs"
+    private const val PREF_AI_CFG = "k2049_joi_micro_ai_v45"
     private const val KEY_AI_ENABLED = "semantic_ai_enabled"
+    private const val MODEL_SUBDIR = "joi_micro_ai_e5_small"
 
-    private const val MODEL_DIR_NAME = "joi_micro_ai_e5_small"
-    private const val FILE_TOKENIZER = "tokenizer.json"
     private const val FILE_ONNX = "model_quantized.onnx"
+    private const val FILE_TOKENIZER = "tokenizer.json"
     private const val FILE_ANCHORS_CACHE = "intent_anchors_v1.bin"
     private const val FILE_LEARNED_VECTORS = "user_learned_vectors_v1.json"
 
-    // Publiczne wagi int8 z HuggingFace (bez kluczy API i bez tokenów autoryzacyjnych)
-    private const val URL_TOKENIZER =
+    // Minimalne rozmiary zabezpieczające przed niepełnym pobraniem lub stroną błędu HTML
+    private const val MIN_VALID_ONNX_BYTES = 80L * 1024L * 1024L      // ~118 MB docelowo
+    private const val MIN_VALID_TOKENIZER_BYTES = 5L * 1024L * 1024L  // ~17.1 MB docelowo
+    private const val FALLBACK_TOTAL_BYTES = 135L * 1024L * 1024L
+
+    private const val URL_TOKENIZER_JSON =
         "https://huggingface.co/Xenova/multilingual-e5-small/resolve/main/tokenizer.json?download=true"
-    private const val URL_MODEL_ONNX =
+
+    private const val URL_MODEL_ONNX_Q8 =
         "https://huggingface.co/Xenova/multilingual-e5-small/resolve/main/onnx/model_quantized.onnx?download=true"
 
-    private const val MIN_VALID_TOKENIZER_BYTES = 5_000_000L
-    private const val MIN_VALID_ONNX_BYTES = 50_000_000L
-    private const val EXPECTED_TOTAL_BYTES = 135_000_000L
-
     private val mainHandler = Handler(Looper.getMainLooper())
-    private val downloadScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val listeners = CopyOnWriteArrayList<(ModelDownloadSnapshot) -> Unit>()
 
     private val httpClient: OkHttpClient by lazy {
         OkHttpClient.Builder()
@@ -63,76 +64,25 @@ object JoiSemanticModelManager {
             .readTimeout(90, TimeUnit.SECONDS)
             .followRedirects(true)
             .followSslRedirects(true)
-            .retryOnConnectionFailure(true)
             .build()
     }
-
-    private val listeners = CopyOnWriteArrayList<(ModelDownloadSnapshot) -> Unit>()
 
     @Volatile
     var isDownloading: Boolean = false
         private set
 
     @Volatile
+    private var cancelRequested: Boolean = false
+
+    @Volatile
     var lastProgressPercent: Int = 0
         private set
 
     @Volatile
-    var lastStatusMessage: String = "Gotowy"
+    var lastStatusMessage: String = "Model niepobrany (~135 MB)"
         private set
 
-    @Volatile
-    private var cancelRequested: Boolean = false
-
-    private var activeDownloadJob: Job? = null
-
-    fun getModelDir(context: Context): File =
-        File(context.applicationContext.filesDir, MODEL_DIR_NAME).apply {
-            if (!exists()) mkdirs()
-        }
-
-    fun getTokenizerJsonFile(context: Context): File =
-        File(getModelDir(context), FILE_TOKENIZER)
-
-    fun getModelOnnxFile(context: Context): File =
-        File(getModelDir(context), FILE_ONNX)
-
-    fun getAnchorsCacheFile(context: Context): File =
-        File(getModelDir(context), FILE_ANCHORS_CACHE)
-
-    fun getLearnedVectorsFile(context: Context): File =
-        File(getModelDir(context), FILE_LEARNED_VECTORS)
-
-    fun isModelDownloaded(context: Context): Boolean {
-        val tok = getTokenizerJsonFile(context)
-        val onnx = getModelOnnxFile(context)
-        return tok.exists() && tok.length() >= MIN_VALID_TOKENIZER_BYTES &&
-            onnx.exists() && onnx.length() >= MIN_VALID_ONNX_BYTES
-    }
-
-    fun isSemanticAiEnabled(context: Context): Boolean {
-        val prefs = context.applicationContext.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
-        return prefs.getBoolean(KEY_AI_ENABLED, true)
-    }
-
-    fun setSemanticAiEnabled(context: Context, enabled: Boolean) {
-        context.applicationContext.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
-            .edit()
-            .putBoolean(KEY_AI_ENABLED, enabled)
-            .apply()
-        notifyListeners(context.applicationContext)
-    }
-
-    fun getDownloadedSizeMb(context: Context): String {
-        val dir = getModelDir(context)
-        val files = dir.listFiles() ?: return "0.0 MB"
-        var bytes = 0L
-        for (f in files) {
-            if (f.isFile) bytes += f.length()
-        }
-        val mb = bytes.toDouble() / (1024.0 * 1024.0)
-        return String.format(Locale.US, "%.1f MB", mb)
-    }
+    private var activeJob: Job? = null
 
     fun addListener(listener: (ModelDownloadSnapshot) -> Unit) {
         if (!listeners.contains(listener)) {
@@ -144,27 +94,86 @@ object JoiSemanticModelManager {
         listeners.remove(listener)
     }
 
-    fun cancelDownload() {
-        cancelRequested = true
-        activeDownloadJob?.cancel()
-        activeDownloadJob = null
-        isDownloading = false
-        lastStatusMessage = "Anulowano pobieranie"
+    fun modelDir(context: Context): File =
+        File(context.applicationContext.filesDir, MODEL_SUBDIR).apply { mkdirs() }
+
+    fun getModelDir(context: Context): File = modelDir(context)
+
+    fun modelOnnxFile(context: Context): File =
+        File(modelDir(context), FILE_ONNX)
+
+    fun getOnnxModelFile(context: Context): File = modelOnnxFile(context)
+
+    fun tokenizerJsonFile(context: Context): File =
+        File(modelDir(context), FILE_TOKENIZER)
+
+    fun getTokenizerFile(context: Context): File = tokenizerJsonFile(context)
+
+    fun anchorCacheFile(context: Context): File =
+        File(modelDir(context), FILE_ANCHORS_CACHE)
+
+    fun getAnchorCacheFile(context: Context): File = anchorCacheFile(context)
+
+    fun learnedVectorsFile(context: Context): File =
+        File(modelDir(context), FILE_LEARNED_VECTORS)
+
+    fun getLearnedVectorsFile(context: Context): File = learnedVectorsFile(context)
+
+    fun isModelDownloaded(context: Context): Boolean {
+        val onnx = modelOnnxFile(context)
+        val tok = tokenizerJsonFile(context)
+        return onnx.exists() && onnx.length() >= MIN_VALID_ONNX_BYTES &&
+            tok.exists() && tok.length() >= MIN_VALID_TOKENIZER_BYTES
+    }
+
+    fun isModelDownloadedAndValid(context: Context): Boolean =
+        isModelDownloaded(context)
+
+    fun isSemanticAiEnabled(context: Context): Boolean {
+        if (!isModelDownloaded(context)) return false
+        val prefs = context.applicationContext.getSharedPreferences(PREF_AI_CFG, Context.MODE_PRIVATE)
+        return prefs.getBoolean(KEY_AI_ENABLED, true)
+    }
+
+    fun setSemanticAiEnabled(context: Context, enabled: Boolean) {
+        context.applicationContext.getSharedPreferences(PREF_AI_CFG, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(KEY_AI_ENABLED, enabled)
+            .apply()
+        notifyListeners(context.applicationContext, null)
+    }
+
+    fun getDownloadedSizeBytes(context: Context): Long {
+        val dir = modelDir(context)
+        val files = dir.listFiles() ?: return 0L
+        var sum = 0L
+        for (f in files) {
+            if (f.isFile) sum += f.length()
+        }
+        return sum
+    }
+
+    fun getDownloadedSizeMb(context: Context): String {
+        val mb = getDownloadedSizeBytes(context).toDouble() / (1024.0 * 1024.0)
+        return String.format(Locale.US, "%.1f MB", mb)
     }
 
     fun deleteModel(context: Context) {
         cancelDownload()
-        val appCtx = context.applicationContext
-        val dir = getModelDir(appCtx)
-        dir.listFiles()?.forEach { f ->
-            // Zostawiamy wyuczone wektory użytkownika, kasujemy ciężkie wagi i cache bazowy
-            if (f.name != FILE_LEARNED_VECTORS) {
-                runCatching { f.delete() }
-            }
-        }
+        val app = context.applicationContext
+        val dir = modelDir(app)
+        dir.listFiles()?.forEach { f -> runCatching { f.delete() } }
         lastProgressPercent = 0
-        lastStatusMessage = "Usunięto pliki modelu"
-        notifyListeners(appCtx)
+        lastStatusMessage = "Model usunięty z pamięci"
+        notifyListeners(app, null)
+    }
+
+    fun cancelDownload() {
+        cancelRequested = true
+        activeJob?.cancel()
+        activeJob = null
+        isDownloading = false
+        lastStatusMessage = "Pobieranie anulowane"
     }
 
     fun startDownload(
@@ -172,204 +181,189 @@ object JoiSemanticModelManager {
         onProgress: (Int, String) -> Unit = { _, _ -> },
         onComplete: (Boolean, String) -> Unit = { _, _ -> }
     ) {
-        val appCtx = context.applicationContext
+        val app = context.applicationContext
         if (isDownloading) return
 
-        if (isModelDownloaded(appCtx)) {
-            onProgress(100, "Model jest już pobrany")
-            onComplete(true, "Model gotowy")
+        if (isModelDownloaded(app)) {
+            lastProgressPercent = 100
+            lastStatusMessage = "Model gotowy offline (${getDownloadedSizeMb(app)})"
+            mainHandler.post { onComplete(true, lastStatusMessage) }
+            notifyListeners(app, null)
             return
         }
 
         cancelRequested = false
         isDownloading = true
-        lastProgressPercent = 0
-        lastStatusMessage = "Inicjalizacja pobierania..."
-        notifyListeners(appCtx)
+        lastProgressPercent = 1
+        lastStatusMessage = "Łączenie z repozytorium modelu..."
+        notifyListeners(app, null)
 
-        activeDownloadJob = downloadScope.launch {
+        activeJob = ioScope.launch {
             try {
-                cleanupPartFiles(appCtx)
+                cleanupPartFiles(app)
 
-                // Etap 1/2: Pobranie słownika SentencePiece Unigram (tokenizer.json ~17.1 MB)
-                val tokDest = getTokenizerJsonFile(appCtx)
-                var tokBytesFinal = tokDest.length()
-                if (!tokDest.exists() || tokDest.length() < MIN_VALID_TOKENIZER_BYTES) {
-                    tokBytesFinal = downloadSingleFileBlocking(
-                        ctx = appCtx,
-                        url = URL_TOKENIZER,
-                        destFile = tokDest,
+                val tokTarget = tokenizerJsonFile(app)
+                val onnxTarget = modelOnnxFile(app)
+
+                val tokExpected = probeContentLength(URL_TOKENIZER_JSON, 17L * 1024L * 1024L)
+                val onnxExpected = probeContentLength(URL_MODEL_ONNX_Q8, 118L * 1024L * 1024L)
+                val grandTotal = (tokExpected + onnxExpected).coerceAtLeast(FALLBACK_TOTAL_BYTES)
+
+                var cumulativeDone = 0L
+
+                // 1. Pobieranie tokenizer.json
+                if (!tokTarget.exists() || tokTarget.length() < MIN_VALID_TOKENIZER_BYTES) {
+                    val okTok = downloadSingleFileStreaming(
+                        app = app,
+                        url = URL_TOKENIZER_JSON,
+                        destFile = tokTarget,
                         minValidBytes = MIN_VALID_TOKENIZER_BYTES,
-                        alreadyDownloadedBefore = 0L,
-                        grandTotalEstimate = EXPECTED_TOTAL_BYTES,
-                        stageLabel = "Pobieranie słownika PL/EN (1/2)",
-                        onProgress = onProgress
+                        label = "Pobieranie słownika PL/EN",
+                        alreadyDoneBeforeFile = cumulativeDone,
+                        grandTotalBytes = grandTotal,
+                        onProgressUi = onProgress
                     )
+                    if (!okTok) return@launch
                 }
+                cumulativeDone += tokTarget.length()
 
-                if (cancelRequested) {
-                    throw IOException("Pobieranie przerwane przez użytkownika")
-                }
-
-                // Etap 2/2: Pobranie skwantyzowanych wag ONNX int8 (~118 MB)
-                val onnxDest = getModelOnnxFile(appCtx)
-                if (!onnxDest.exists() || onnxDest.length() < MIN_VALID_ONNX_BYTES) {
-                    downloadSingleFileBlocking(
-                        ctx = appCtx,
-                        url = URL_MODEL_ONNX,
-                        destFile = onnxDest,
+                // 2. Pobieranie model_quantized.onnx
+                if (!onnxTarget.exists() || onnxTarget.length() < MIN_VALID_ONNX_BYTES) {
+                    val okOnnx = downloadSingleFileStreaming(
+                        app = app,
+                        url = URL_MODEL_ONNX_Q8,
+                        destFile = onnxTarget,
                         minValidBytes = MIN_VALID_ONNX_BYTES,
-                        alreadyDownloadedBefore = tokBytesFinal,
-                        grandTotalEstimate = EXPECTED_TOTAL_BYTES,
-                        stageLabel = "Pobieranie sieci neuronowej ONNX (2/2)",
-                        onProgress = onProgress
+                        label = "Pobieranie sieci neuronowej ONNX",
+                        alreadyDoneBeforeFile = cumulativeDone,
+                        grandTotalBytes = grandTotal,
+                        onProgressUi = onProgress
                     )
+                    if (!okOnnx) return@launch
                 }
 
-                // Wymuszenie świeżego przeliczenia kotwic przy pierwszym starcie nowego modelu
-                runCatching { getAnchorsCacheFile(appCtx).delete() }
+                // Włącz warstwę Mikro AI od razu po udanym pobraniu
+                app.getSharedPreferences(PREF_AI_CFG, Context.MODE_PRIVATE)
+                    .edit()
+                    .putBoolean(KEY_AI_ENABLED, true)
+                    .apply()
 
                 isDownloading = false
                 lastProgressPercent = 100
-                lastStatusMessage = "Pobrano i zweryfikowano (${getDownloadedSizeMb(appCtx)})"
-                notifyListeners(appCtx)
-
-                mainHandler.post {
-                    onProgress(100, lastStatusMessage)
-                    onComplete(true, lastStatusMessage)
-                }
+                val summary = "Gotowe (${getDownloadedSizeMb(app)})"
+                lastStatusMessage = summary
+                notifyListeners(app, null)
+                mainHandler.post { onComplete(true, summary) }
             } catch (t: Throwable) {
-                cleanupPartFiles(appCtx)
+                cleanupPartFiles(app)
                 isDownloading = false
-                val msg = if (cancelRequested) {
+                val errMsg = if (cancelRequested) {
                     "Anulowano pobieranie"
                 } else {
-                    t.message?.take(120) ?: "Błąd połączenia sieciowego"
+                    t.message ?: "Błąd połączenia podczas pobierania modelu"
                 }
-                lastStatusMessage = msg
-                notifyListeners(appCtx)
-
-                mainHandler.post {
-                    onComplete(false, msg)
-                }
+                lastStatusMessage = errMsg
+                notifyListeners(app, errMsg)
+                mainHandler.post { onComplete(false, errMsg) }
             }
         }
     }
 
-    @Throws(IOException::class)
-    private fun downloadSingleFileBlocking(
-        ctx: Context,
+    private fun downloadSingleFileStreaming(
+        app: Context,
         url: String,
         destFile: File,
         minValidBytes: Long,
-        alreadyDownloadedBefore: Long,
-        grandTotalEstimate: Long,
-        stageLabel: String,
-        onProgress: (Int, String) -> Unit
-    ): Long {
+        label: String,
+        alreadyDoneBeforeFile: Long,
+        grandTotalBytes: Long,
+        onProgressUi: (Int, String) -> Unit
+    ): Boolean {
         val partFile = File(destFile.parentFile, "${destFile.name}.part")
         if (partFile.exists()) partFile.delete()
 
         val req = Request.Builder()
             .url(url)
-            .header("User-Agent", "2049-Android-MicroAI/4.5")
+            .header("User-Agent", "2049-Audio-Android/4.5")
             .build()
 
-        httpClient.newCall(req).execute().use { response ->
-            if (!response.isSuccessful) {
-                throw IOException("Serwer zwrócił kod HTTP ${response.code}")
+        httpClient.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) {
+                throw IllegalStateException("Serwer zwrócił kod HTTP ${resp.code}")
             }
-            val body = response.body ?: throw IOException("Pusta odpowiedź serwera")
-            val contentLen = body.contentLength().coerceAtLeast(0L)
-            val effectiveGrandTotal = if (contentLen > 0L && alreadyDownloadedBefore > 0L) {
-                (alreadyDownloadedBefore + contentLen).coerceAtLeast(grandTotalEstimate)
-            } else {
-                grandTotalEstimate
-            }
+            val body = resp.body ?: throw IllegalStateException("Pusta odpowiedź serwera")
+            val input = body.byteStream()
+            val out = FileOutputStream(partFile)
 
-            var fileWritten = 0L
-            var lastReportedPct = -1
             val buffer = ByteArray(32 * 1024)
+            var fileWritten = 0L
+            var lastUiEmitMs = 0L
 
-            body.byteStream().use { input ->
-                FileOutputStream(partFile).use { output ->
-                    while (true) {
-                        if (cancelRequested) {
-                            throw IOException("Anulowano pobieranie")
-                        }
-                        val readCount: Int = input.read(buffer)
-                        if (readCount == -1) break
-
-                        output.write(buffer, 0, readCount)
-                        fileWritten += readCount.toLong()
-
-                        val combined = alreadyDownloadedBefore + fileWritten
-                        val pct = ((combined * 100L) / effectiveGrandTotal)
-                            .toInt()
-                            .coerceIn(1, 99)
-
-                        if (pct != lastReportedPct) {
-                            lastReportedPct = pct
-                            val mbNow = combined.toDouble() / (1024.0 * 1024.0)
-                            val mbTot = effectiveGrandTotal.toDouble() / (1024.0 * 1024.0)
-                            val msg = String.format(
-                                Locale.US,
-                                "%s (%.1f / %.0f MB)",
-                                stageLabel,
-                                mbNow,
-                                mbTot
-                            )
-                            updateProgressInternal(ctx, pct, combined, effectiveGrandTotal, msg)
-                            onProgress(pct, msg)
-                        }
+            try {
+                while (true) {
+                    if (cancelRequested || !isDownloading) {
+                        out.close()
+                        partFile.delete()
+                        return false
                     }
-                    output.flush()
+                    val readCount: Int = input.read(buffer)
+                    if (readCount == -1) break
+
+                    out.write(buffer, 0, readCount)
+                    fileWritten += readCount.toLong()
+
+                    val now = System.currentTimeMillis()
+                    if (now - lastUiEmitMs >= 180L) {
+                        lastUiEmitMs = now
+                        val totalNow = alreadyDoneBeforeFile + fileWritten
+                        val pct = ((totalNow * 100L) / grandTotalBytes).toInt().coerceIn(1, 99)
+                        val mbDone = totalNow.toDouble() / (1024.0 * 1024.0)
+                        val mbTotal = grandTotalBytes.toDouble() / (1024.0 * 1024.0)
+                        val msg = String.format(Locale.US, "%s: %.1f / %.0f MB", label, mbDone, mbTotal)
+
+                        lastProgressPercent = pct
+                        lastStatusMessage = msg
+                        notifyListeners(app, null, totalNow, grandTotalBytes)
+                        mainHandler.post { onProgressUi(pct, msg) }
+                    }
                 }
-            }
-
-            if (partFile.length() < minValidBytes) {
-                val badLen = partFile.length()
-                partFile.delete()
-                throw IOException("Pobrany plik jest niekompletny ($badLen B)")
-            }
-
-            if (destFile.exists()) destFile.delete()
-            if (!partFile.renameTo(destFile)) {
-                partFile.copyTo(destFile, overwrite = true)
-                partFile.delete()
-            }
-            return destFile.length()
-        }
-    }
-
-    private fun updateProgressInternal(
-        ctx: Context,
-        pct: Int,
-        downloaded: Long,
-        grandTotal: Long,
-        message: String
-    ) {
-        lastProgressPercent = pct
-        lastStatusMessage = message
-        val snap = ModelDownloadSnapshot(
-            isDownloading = isDownloading,
-            progressPercent = pct,
-            downloadedBytes = downloaded,
-            totalBytes = grandTotal,
-            statusMessage = message,
-            isReady = false
-        )
-        mainHandler.post {
-            for (cb in listeners) {
-                runCatching { cb.invoke(snap) }
+                out.flush()
+            } finally {
+                runCatching { out.close() }
+                runCatching { input.close() }
             }
         }
-        // Zachowanie użycia ctx dla spójności cyklu życia
-        if (ctx.packageName.isEmpty()) return
+
+        if (partFile.length() < minValidBytes) {
+            val badLen = partFile.length()
+            partFile.delete()
+            throw IllegalStateException("Pobrany plik ${destFile.name} jest niekompletny ($badLen B)")
+        }
+
+        if (destFile.exists()) destFile.delete()
+        if (!partFile.renameTo(destFile)) {
+            partFile.copyTo(destFile, overwrite = true)
+            partFile.delete()
+        }
+        return true
     }
 
-    private fun cleanupPartFiles(ctx: Context) {
-        val dir = getModelDir(ctx)
+    private fun probeContentLength(url: String, fallbackBytes: Long): Long {
+        return runCatching {
+            val req = Request.Builder()
+                .url(url)
+                .head()
+                .header("User-Agent", "2049-Audio-Android/4.5")
+                .build()
+            httpClient.newCall(req).execute().use { resp ->
+                val len = resp.header("Content-Length")?.toLongOrNull() ?: -1L
+                if (len > 1_000_000L) len else fallbackBytes
+            }
+        }.getOrDefault(fallbackBytes)
+    }
+
+    private fun cleanupPartFiles(app: Context) {
+        val dir = modelDir(app)
         dir.listFiles()?.forEach { f ->
             if (f.name.endsWith(".part")) {
                 runCatching { f.delete() }
@@ -377,15 +371,23 @@ object JoiSemanticModelManager {
         }
     }
 
-    private fun notifyListeners(context: Context) {
-        val ready = isModelDownloaded(context)
+    private fun notifyListeners(
+        app: Context,
+        errorMsg: String?,
+        downloadedOverride: Long = -1L,
+        totalOverride: Long = -1L
+    ) {
+        val ready = isModelDownloaded(app)
+        val dlBytes = if (downloadedOverride >= 0L) downloadedOverride else getDownloadedSizeBytes(app)
+        val totBytes = if (totalOverride > 0L) totalOverride else FALLBACK_TOTAL_BYTES
         val snap = ModelDownloadSnapshot(
             isDownloading = isDownloading,
-            progressPercent = if (ready) 100 else lastProgressPercent,
-            downloadedBytes = if (ready) EXPECTED_TOTAL_BYTES else 0L,
-            totalBytes = EXPECTED_TOTAL_BYTES,
+            isReady = ready,
+            progressPercent = if (ready && !isDownloading) 100 else lastProgressPercent,
+            downloadedBytes = dlBytes,
+            totalBytes = totBytes,
             statusMessage = lastStatusMessage,
-            isReady = ready
+            errorMessage = errorMsg
         )
         mainHandler.post {
             for (cb in listeners) {
