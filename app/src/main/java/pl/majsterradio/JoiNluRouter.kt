@@ -12,7 +12,7 @@ import org.json.JSONObject
 import java.util.Locale
 
 /**
- * Rezultat analizy i wykonania intencji głosowej lub tekstowej przez JoiNluRouter (JOI 4.0).
+ * Rezultat analizy i wykonania intencji głosowej lub tekstowej przez JoiNluRouter (JOI 4.5 Mikro AI).
  */
 data class JoiRouterOutcome(
     val spokenReply: String,
@@ -26,11 +26,12 @@ data class JoiRouterOutcome(
 )
 
 /**
- * Centralny, w 100% lokalny router NLU JOI 4.0 (bez zewnętrznych kluczy API i bez ONNX):
- * 1) Korekcja błędów fonetycznych Google STT ze słuchawek Bluetooth (na bazie logów),
- * 2) Żelazny podział: Polskie Stacje Radiowe vs Polskie Podcasty,
- * 3) Pełna niezależność od otwartej zakładki UI — sterowanie podcastem zawsze odnosi się
- *    do aktualnie odtwarzanego kontentu w RadioCommander.
+ * Centralny router hybrydowy JOI 4.5 Mikro AI (100% offline, bez kluczy API):
+ * 0) Gwarancja wątku Main dla wywołań ExoPlayera (chroni przed crashem z wątków IO),
+ * 1) Warstwa 0: Strażnik Negacji i Kontrastu („nie ściszaj”, „nie radio tylko podcast...”),
+ * 2) Warstwa 1: Korekcja błędów BT STT + deterministyczne szybkie reguły JOI 4.0,
+ * 3) Warstwa 2: Sieć neuronowa ONNX 384D (`JoiSemanticEngine` — `multilingual-e5-small`),
+ * 4) Warstwa 3: Żelazny podział Polskie Stacje Radiowe vs Polskie Podcasty.
  */
 object JoiNluRouter {
 
@@ -52,6 +53,13 @@ object JoiNluRouter {
 
     private val strictPodcastMarkers = listOf(
         "podcast", "podkast", "podcastu", "podkastu", "podcasty", "podkasty"
+    )
+
+    // Frazy konwersacyjne, których nigdy nie wolno wrzucać jako tytułu podcastu/radia do wyszukiwarki
+    private val conversationalNonMediaPrefixes = listOf(
+        "jest za ", "za glosno", "za cicho", "nie ", "nic nie ",
+        "uszy ", "ledwo ", "troche za ", "zbyt ", "mam ochote",
+        "nudzi ", "denerwuje ", "przeszkadza "
     )
 
     fun init(context: Context) {
@@ -115,13 +123,20 @@ object JoiNluRouter {
         return fixed.replace(Regex("\\s+"), " ").trim()
     }
 
+    /**
+     * Główny punkt wejścia — zawsze przełącza wykonanie sterowania ExoPlayerem na wątek Main,
+     * a ciężkie operacje (ONNX / sieć) deleguje wewnętrznie na Dispatchers.IO.
+     */
     suspend fun routeMultiCandidateAndExecute(
         ctx: Context,
         sttCandidates: List<String>,
         allowLearnedLookup: Boolean = true
-    ): JoiRouterOutcome {
+    ): JoiRouterOutcome = withContext(Dispatchers.Main.immediate) {
+        val appCtx = ctx.applicationContext
         val startNs = System.nanoTime()
-        val stateBefore = JoiContextSearchEngine.buildJoi4StateSnapshotJson(ctx)
+        val stateBefore = runCatching {
+            JoiContextSearchEngine.buildJoi4StateSnapshotJson(appCtx)
+        }.getOrDefault("{}")
         val podcastActive = isPodcastContentActiveInPlayer()
 
         val cleanedList = sttCandidates
@@ -131,25 +146,63 @@ object JoiNluRouter {
             .distinct()
 
         if (cleanedList.isEmpty()) {
-            return JoiRouterOutcome(
+            return@withContext JoiRouterOutcome(
                 spokenReply = "",
                 matchedIntent = JoiIntentKey.UNKNOWN,
                 stateSnapshotBeforeJson = stateBefore
             )
         }
 
+        // 0. Aktywna lista wyboru dialogowego
         if (JoiContextSearchEngine.hasActiveDialog()) {
             for ((idx, cand) in cleanedList.withIndex()) {
-                handleActiveDialogTurn(ctx, cand, idx, startNs, stateBefore)?.let { return it }
+                handleActiveDialogTurn(appCtx, cand, idx, startNs, stateBefore)?.let {
+                    return@withContext it
+                }
             }
         }
 
+        // 1. WARSTWA 0: Strażnik Negacji i Kontrastu („nie ściszaj”, „nie radio tylko podcast X”)
+        //    Działa ZANIM którakolwiek reguła dotknie głośności lub odtwarzacza!
+        for ((idx, cand) in cleanedList.withIndex()) {
+            when (val guard = JoiSemanticEngine.evaluateNegationOrContrast(cand)) {
+                is JoiSemanticEngine.NegationGuardResult.BlockedCancel -> {
+                    return@withContext buildOutcome(
+                        reply = guard.spokenReply,
+                        action = guard.reason,
+                        intent = JoiIntentKey.DIALOG_CANCEL,
+                        slots = mapOf("negatedInput" to cand, "sttRank" to idx),
+                        startNs = startNs,
+                        stateBefore = stateBefore,
+                        confidence = 0.99f
+                    )
+                }
+                is JoiSemanticEngine.NegationGuardResult.RewrittenPositiveClause -> {
+                    val rewrittenHit = executeSinglePhrase(
+                        ctx = appCtx,
+                        rawPhrase = guard.extractedCommand,
+                        candidateRank = idx,
+                        startNs = startNs,
+                        stateBefore = stateBefore,
+                        allowMediaFallback = true
+                    )
+                    if (rewrittenHit != null) {
+                        return@withContext rewrittenHit.copy(
+                            executedActionSummary = "${guard.note}: ${rewrittenHit.executedActionSummary}"
+                        )
+                    }
+                }
+                JoiSemanticEngine.NegationGuardResult.PassThrough -> Unit
+            }
+        }
+
+        // 2. Wyuczone reguły korekt z Trybu Nauki
         if (allowLearnedLookup) {
             for ((idx, cand) in cleanedList.withIndex()) {
-                val rule = JoiLearningStore.findMatchingRule(ctx, cand)
+                val rule = JoiLearningStore.findMatchingRule(appCtx, cand)
                 if (rule != null) {
                     val delegated = executeSinglePhrase(
-                        ctx = ctx,
+                        ctx = appCtx,
                         rawPhrase = rule.targetCommandRaw,
                         candidateRank = idx,
                         startNs = startNs,
@@ -157,7 +210,7 @@ object JoiNluRouter {
                         allowMediaFallback = true
                     )
                     if (delegated != null) {
-                        return delegated.copy(
+                        return@withContext delegated.copy(
                             executedActionSummary = "Reguła nauki („$cand” ➔ „${rule.targetCommandRaw}”): ${delegated.executedActionSummary}"
                         )
                     }
@@ -165,26 +218,114 @@ object JoiNluRouter {
             }
         }
 
+        // 3. Szybkie, deterministyczne reguły JOI 4.0 (bez rozmytego zgadywania mediów)
         for ((idx, cand) in cleanedList.withIndex()) {
             val strictHit = executeSinglePhrase(
-                ctx = ctx,
+                ctx = appCtx,
                 rawPhrase = cand,
                 candidateRank = idx,
                 startNs = startNs,
                 stateBefore = stateBefore,
                 allowMediaFallback = false
             )
-            if (strictHit != null) return strictHit
+            if (strictHit != null) return@withContext strictHit
         }
 
-        return executeSinglePhrase(
-            ctx = ctx,
-            rawPhrase = cleanedList.first(),
-            candidateRank = 0,
-            startNs = startNs,
-            stateBefore = stateBefore,
-            allowMediaFallback = true
-        ) ?: buildUnknownOutcome(cleanedList.first(), startNs, stateBefore)
+        // 4. WARSTWA MIKRO AI (ONNX 384D — `multilingual-e5-small` Offline)
+        if (JoiSemanticModelManager.isSemanticAiEnabled(appCtx)) {
+            var borderlineClarification: JoiRouterOutcome? = null
+
+            for ((idx, cand) in cleanedList.take(3).withIndex()) {
+                val classification = runCatching {
+                    JoiSemanticEngine.classifyUtterance(appCtx, cand)
+                }.getOrDefault(JoiSemanticEngine.SemanticClassification.EngineUnavailable)
+
+                when (classification) {
+                    is JoiSemanticEngine.SemanticClassification.ConfidentHit -> {
+                        val executed = executeSinglePhrase(
+                            ctx = appCtx,
+                            rawPhrase = classification.canonicalCommand,
+                            candidateRank = idx,
+                            startNs = startNs,
+                            stateBefore = stateBefore,
+                            allowMediaFallback = false
+                        )
+                        if (executed != null) {
+                            val simStr = String.format(Locale.US, "%.3f", classification.similarity)
+                            val marginStr = String.format(Locale.US, "%.3f", classification.margin)
+                            val diag = JoiContextSearchEngine.buildJoi4ToolDiagnosticJson(
+                                intent = executed.matchedIntent,
+                                slots = mapOf(
+                                    "engine" to "ONNX_E5_384D",
+                                    "canonical" to classification.canonicalCommand,
+                                    "anchor" to classification.matchedExampleText,
+                                    "sim" to simStr,
+                                    "margin" to marginStr,
+                                    "learnedVec" to classification.fromUserLearnedMemory,
+                                    "onnxMs" to classification.latencyMs
+                                ),
+                                confidence = classification.similarity,
+                                latencyMs = ((System.nanoTime() - startNs) / 1_000_000L).coerceAtLeast(1L)
+                            )
+                            return@withContext executed.copy(
+                                executedActionSummary = "Mikro AI ($simStr ➔ „${classification.canonicalCommand}”): ${executed.executedActionSummary}",
+                                nluDiagnosticJson = diag
+                            )
+                        }
+                    }
+                    is JoiSemanticEngine.SemanticClassification.AmbiguousNearTie -> {
+                        if (borderlineClarification == null) {
+                            val simStr = String.format(Locale.US, "%.3f", classification.similarity)
+                            val marginStr = String.format(Locale.US, "%.3f", classification.margin)
+                            borderlineClarification = buildOutcome(
+                                reply = classification.spokenClarification,
+                                action = "Bramka pewności Mikro AI: remis ${classification.topIntent.name} vs ${classification.runnerUpIntent?.name ?: "BRAK"} (sim=$simStr, margin=$marginStr)",
+                                intent = JoiIntentKey.UNKNOWN,
+                                slots = mapOf(
+                                    "engine" to "ONNX_E5_384D_AMBIGUOUS",
+                                    "top1" to classification.topIntent.name,
+                                    "top2" to (classification.runnerUpIntent?.name ?: "NONE"),
+                                    "sim" to simStr,
+                                    "margin" to marginStr
+                                ),
+                                startNs = startNs,
+                                stateBefore = stateBefore,
+                                expectFollowUp = true,
+                                confidence = classification.similarity
+                            )
+                        }
+                    }
+                    JoiSemanticEngine.SemanticClassification.BelowThreshold,
+                    JoiSemanticEngine.SemanticClassification.EngineUnavailable -> Unit
+                }
+            }
+
+            // Jeśli wypowiedź wygląda na potoczną prośbę sterującą (a nie nazwę stacji/podcastu), zwracamy prośbę o doprecyzowanie
+            val primaryFolded = JoiPolishGrammarCatalog.foldPl(cleanedList.first())
+            if (borderlineClarification != null && !hasLeadingPlayVerb(primaryFolded)) {
+                return@withContext borderlineClarification
+            }
+        }
+
+        // 5. Rozmyte wyszukiwanie nazwy polskiej stacji / podcastu (z ochroną przed zdaniami potocznymi)
+        val primary = cleanedList.first()
+        val primaryCleanFolded = JoiPolishGrammarCatalog.stripLeadingFillers(JoiPolishGrammarCatalog.foldPl(primary))
+        val looksConversational = conversationalNonMediaPrefixes.any {
+            primaryCleanFolded == it.trim() || primaryCleanFolded.startsWith(it)
+        }
+
+        if (!looksConversational) {
+            executeSinglePhrase(
+                ctx = appCtx,
+                rawPhrase = primary,
+                candidateRank = 0,
+                startNs = startNs,
+                stateBefore = stateBefore,
+                allowMediaFallback = true
+            )?.let { return@withContext it }
+        }
+
+        buildUnknownOutcome(primary, startNs, stateBefore)
     }
 
     suspend fun parseAndExecute(
@@ -244,7 +385,7 @@ object JoiNluRouter {
         return executePickedCandidate(ctx, picked, rank, startNs, stateBefore)
     }
 
-    private suspend fun executePickedCandidate(
+    private fun executePickedCandidate(
         ctx: Context,
         picked: JoiSearchCandidate,
         rank: Int,
@@ -296,6 +437,11 @@ object JoiNluRouter {
         val foldedFull = JoiPolishGrammarCatalog.foldPl(aliasedRaw)
         val f = JoiPolishGrammarCatalog.stripLeadingFillers(foldedFull)
         if (f.isBlank()) return null
+
+        // Dodatkowa blokada zaprzeczeń wewnątrz pojedynczej frazy
+        if (f.startsWith("nie ") && f != "nie wylaczaj" && !f.startsWith("nie wylaczaj radia")) {
+            return null
+        }
 
         if (f.startsWith("zapamietaj ") || f.startsWith("naucz sie ")) {
             return handleTeachAlias(ctx, f, startNs, stateBefore)
@@ -374,6 +520,10 @@ object JoiNluRouter {
         startNs: Long,
         stateBefore: String
     ): JoiRouterOutcome? {
+        if (f.startsWith("nie ") || f.contains(" nie scisz") || f.contains(" nie podgl") || f.contains(" nie zmniejsz") || f.contains(" nie zwieksz")) {
+            return null
+        }
+
         if (matchesDirectPhrase(f, JoiIntentKey.VOLUME_MUTE)) {
             RadioCommander.mutePlaybackAudio()
             return buildOutcome("Wyciszono.", "Wyciszenie 0%", JoiIntentKey.VOLUME_MUTE, emptyMap(), startNs, stateBefore)
@@ -395,8 +545,12 @@ object JoiNluRouter {
             return buildOutcome("Ściszyłam o jedną czwartą, do $newPct procent.", "Ściszenie o 25% -> $newPct%", JoiIntentKey.VOLUME_QUARTER_DOWN, mapOf("pct" to newPct), startNs, stateBefore)
         }
 
-        val isDown = f.contains("scisz") || f.contains("ciszej") || f.contains("przyscisz") || f.contains("przykrec") || f.contains("zmniejsz glos")
-        val isUp = f.contains("podglos") || f.contains("glosniej") || f.contains("zglosnij") || f.contains("podkrec") || f.contains("zwieksz glos")
+        val isDown = f.contains("scisz") || f.contains("ciszej") || f.contains("przyscisz") ||
+            f.contains("przykrec") || f.contains("zmniejsz glos") ||
+            f.contains("za glosno") || f.contains("zbyt glosno")
+        val isUp = f.contains("podglos") || f.contains("glosniej") || f.contains("zglosnij") ||
+            f.contains("podkrec") || f.contains("zwieksz glos") ||
+            f.contains("za cicho") || f.contains("zbyt cicho")
         val hasVolWord = f.contains("glosnosc") || f.contains("poziom glosu")
 
         if (!isDown && !isUp && !hasVolWord) return null
@@ -1118,7 +1272,12 @@ object JoiNluRouter {
         val foreignCode = JoiPolishGrammarCatalog.detectForeignMode(foldedClean)
 
         val strippedChannelCandidate = extractChannelNameFromPodcastCommand(body)
-        val isValidChannelQuery = strippedChannelCandidate.length >= 3 &&
+        val isConversationalNoise = conversationalNonMediaPrefixes.any {
+            strippedChannelCandidate == it.trim() || strippedChannelCandidate.startsWith(it)
+        }
+        val isValidChannelQuery = !isConversationalNoise &&
+            strippedChannelCandidate.length >= 3 &&
+            (hasPlayVerb || explicitPodcastDomain || strippedChannelCandidate.split(" ").size <= 3) &&
             !Regex("^(?:o\\s+)?\\d+\\s*(?:min|sek|godz).*").matches(strippedChannelCandidate)
 
         val contextualPodcast: PodcastPreset? = when {
@@ -1556,7 +1715,7 @@ object JoiNluRouter {
             slots = mapOf("unmatched" to rawText),
             confidence = 0.0f,
             latencyMs = latencyMs,
-            note = "Brak dopasowania w JOI 4.0"
+            note = "Brak dopasowania w JOI 4.5"
         )
         return JoiRouterOutcome(
             spokenReply = "Nie rozpoznałam tego polecenia. Powiedz nazwę polskiej stacji, podcastu albo komendę.",
