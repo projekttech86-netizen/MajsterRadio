@@ -6,6 +6,7 @@ import android.media.AudioAttributes
 import android.media.AudioDeviceInfo
 import android.media.AudioFocusRequest
 import android.media.AudioManager
+import android.media.MediaPlayer
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -24,13 +25,17 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.util.Locale
+import kotlin.math.abs
+import kotlin.math.sin
 
 /**
- * Silnik sesji głosowych, routingu Bluetooth (A2DP ⇄ HFP/BLE Mic) oraz filmowego głosu Joi K-2049.
- *
- * Wykorzystuje JoiVoiceEngine (ciepły polski głos żeński Neural + procesor Emanator DSP,
- * 4-nutowy dzwonek z Blade Runnera 2049 oraz opcjonalny klon głosu AI 1:1 z cache'em MP3),
- * a analizę wielohipotezową STT i kontekst odtwarzacza deleguje do JoiNluRouter.
+ * Kontroler sesji głosowych JOI 4.0 (100% lokalny, zero zewnętrznych API):
+ * - Słuchawki: wywołanie odtwarza wyłącznie syntetyczny akord (bez mówionego „Tak, słucham?”),
+ *   a po rozpoznaniu komendy pilnuje pełnego powrotu profilu Bluetooth A2DP, aby potwierdzenie
+ *   głosowe zawsze szło do słuchawek (nigdy na głośnik telefonu).
+ * - Smartfon: pierwsze wywołanie po starcie aplikacji odtwarza oryginalny dźwięk startup MP3
+ *   (z res/raw/joi_startup.mp3 lub assets/), a każde kolejne — syntetyczny akord.
+ * - Samochód (Android Auto): każde wywołanie w trasie odtwarza syntetyczny akord.
  */
 object JoiAssistant {
 
@@ -46,10 +51,17 @@ object JoiAssistant {
 
     private var appCtx: Context? = null
     private var recognizer: SpeechRecognizer? = null
+    private var startupMp3Player: MediaPlayer? = null
     private var activeAudioFocusReq: AudioFocusRequest? = null
 
     @Volatile private var listenMode: ListenMode = ListenMode.IDLE
     @Volatile private var currentSessionRoute: JoiAudioRoute = JoiAudioRoute.UNKNOWN
+
+    /**
+     * Pamięta w ramach bieżącego uruchomienia aplikacji, czy na smartfonie odegrano już
+     * oryginalny motyw MP3 z filmu (1. uruchomienie = MP3, każde następne = syntetyczny akord).
+     */
+    @Volatile private var hasPlayedSmartphoneStartupMp3: Boolean = false
 
     @Volatile var isSessionActive: Boolean = false
         private set
@@ -75,10 +87,12 @@ object JoiAssistant {
     @Volatile private var peakRmsDbInTurn: Float = -10f
     @Volatile private var wakeConfirmedInPartial: Boolean = false
     @Volatile private var btHeadsetMicRouted: Boolean = false
+    @Volatile private var wasBtMicUsedInCurrentTurn: Boolean = false
     @Volatile private var lastBtScoClosedElapsedMs: Long = 0L
 
     private var sessionWatchdogJob: Job? = null
     private var speechFallbackJob: Job? = null
+    private var startupAnimJob: Job? = null
     private var pendingAfterSpeechAction: (() -> Unit)? = null
 
     private val wakeTriggerStems = listOf(
@@ -99,13 +113,11 @@ object JoiAssistant {
         JoiVoiceEngine.init(app)
     }
 
-    private fun isVoiceOutputAvailable(ctx: Context): Boolean =
-        !RadioCommander.ttsMuted && (JoiVoiceEngine.isReady || JoiVoiceEngine.isCloudVoiceConfigured(ctx))
+    private fun isVoiceOutputAvailable(): Boolean =
+        !RadioCommander.ttsMuted && JoiVoiceEngine.isReady
 
     private fun notifyJoiState(ctx: Context? = appCtx) {
-        mainHandler.post {
-            onStateChanged?.invoke()
-        }
+        mainHandler.post { onStateChanged?.invoke() }
         RadioCommander.notifyUiState(ctx)
     }
 
@@ -120,26 +132,27 @@ object JoiAssistant {
 
     private fun emitVisualizer(level: Float, speaking: Boolean) {
         val clamped = level.coerceIn(0f, 1f)
-        mainHandler.post {
-            onVisualizerLevel?.invoke(clamped, speaking)
-        }
+        mainHandler.post { onVisualizerLevel?.invoke(clamped, speaking) }
     }
 
     private fun resolveAudioRouteSnapshot(ctx: Context, fromBackgroundGuard: Boolean): JoiAudioRoute {
         return when {
-            RadioCommander.isCarUiMode(ctx) -> JoiAudioRoute.ANDROID_AUTO
-            isBluetoothHeadsetWithMicActive(ctx) || JoiHeadsetDetector.isHeadsetWithMicConnected(ctx) ->
-                JoiAudioRoute.BT_HEADSET_MIC
+            MajsterCarCoPilotEngine.isCarSessionConnected || RadioCommander.isCarUiMode(ctx) ->
+                JoiAudioRoute.ANDROID_AUTO
+            isAnyHeadsetConnected(ctx) -> JoiAudioRoute.BT_HEADSET_MIC
             fromBackgroundGuard -> JoiAudioRoute.VOICE_GUARD_BG
             else -> JoiAudioRoute.PHONE_MIC
         }
     }
 
+    private fun isAnyHeadsetConnected(ctx: Context): Boolean =
+        JoiHeadsetDetector.isHeadsetWithMicConnected(ctx) || RadioCommander.isExternalHeadsetOutputConnected(ctx)
+
     /**
-     * Sprawdza, czy podłączone są bezprzewodowe słuchawki Bluetooth posiadające mikrofon
-     * (z wyłączeniem głośników Bluetooth bez mikrofonu oraz trybu Android Auto).
+     * Sprawdza, czy podłączone są bezprzewodowe słuchawki Bluetooth posiadające mikrofon.
      */
     private fun isBluetoothHeadsetWithMicActive(ctx: Context): Boolean {
+        if (MajsterCarCoPilotEngine.isCarSessionConnected || RadioCommander.isCarUiMode(ctx)) return false
         if (!JoiHeadsetDetector.isHeadsetWithMicConnected(ctx)) return false
         return try {
             val am = ctx.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return false
@@ -153,8 +166,25 @@ object JoiAssistant {
     }
 
     /**
-     * Aktywuje mikrofon w słuchawkach Bluetooth (HFP/SCO lub BLE Headset) wyłącznie na czas
-     * właściwego zbierania komendy głosowej, dzięki czemu telefon może leżeć w kieszeni.
+     * Sprawdza, czy profil wyjściowy Bluetooth stereo (A2DP / BLE) jest już z powrotem widoczny i gotowy.
+     */
+    private fun isBluetoothMediaOutputReady(ctx: Context): Boolean {
+        return try {
+            val am = ctx.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return true
+            @Suppress("DEPRECATION")
+            if (am.mode != AudioManager.MODE_NORMAL || am.isBluetoothScoOn) return false
+            am.getDevices(AudioManager.GET_DEVICES_OUTPUTS).any { dev ->
+                dev.type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP ||
+                    (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+                        (dev.type == AudioDeviceInfo.TYPE_BLE_HEADSET || dev.type == AudioDeviceInfo.TYPE_BLE_SPEAKER))
+            }
+        } catch (_: Throwable) {
+            true
+        }
+    }
+
+    /**
+     * Aktywuje mikrofon w słuchawkach Bluetooth (HFP/SCO lub BLE) wyłącznie na czas słuchania komendy.
      */
     private fun activateBluetoothHeadsetMicForCommand(ctx: Context): Boolean {
         if (!isBluetoothHeadsetWithMicActive(ctx)) return false
@@ -181,7 +211,10 @@ object JoiAssistant {
                 }
             }
             btHeadsetMicRouted = routed
-            if (routed) currentSessionRoute = JoiAudioRoute.BT_HEADSET_MIC
+            if (routed) {
+                wasBtMicUsedInCurrentTurn = true
+                currentSessionRoute = JoiAudioRoute.BT_HEADSET_MIC
+            }
             routed
         } catch (_: Throwable) {
             btHeadsetMicRouted = false
@@ -190,8 +223,7 @@ object JoiAssistant {
     }
 
     /**
-     * Zamyka kanał mikrofonu Bluetooth HFP/SCO i przywraca czysty profil muzyczny A2DP (MODE_NORMAL).
-     * Zapamiętuje czas zamknięcia SCO, aby JoiVoiceEngine odczekał na pełny powrót A2DP.
+     * Zamyka kanał mikrofonu Bluetooth HFP/SCO i wymusza powrót na profil muzyczny A2DP (MODE_NORMAL).
      */
     private fun ensureNormalMediaAudioMode(ctx: Context) {
         val wasBtMicActive = btHeadsetMicRouted
@@ -220,12 +252,182 @@ object JoiAssistant {
         RadioCommander.forceNormalBluetoothAudioMode(ctx)
     }
 
+    /**
+     * Czeka na pełne przełączenie słuchawek Bluetooth z trybu rozmowy (SCO) na stereo A2DP,
+     * aby zmiana głośności oraz odpowiedź głosowa Joi NIGDY nie uciekły na głośnik telefonu.
+     */
+    private suspend fun awaitBluetoothA2dpReadyIfNeeded(ctx: Context) {
+        ensureNormalMediaAudioMode(ctx)
+        val btConnected = isBluetoothHeadsetWithMicActive(ctx) ||
+            RadioCommander.findConnectedBluetoothAudioOutput(ctx) != null
+        if (!wasBtMicUsedInCurrentTurn && !btConnected) {
+            delay(80L)
+            return
+        }
+
+        val sinceClose = SystemClock.elapsedRealtime() - lastBtScoClosedElapsedMs
+        val minSettleMs = 760L
+        if (sinceClose in 0L until minSettleMs) {
+            delay((minSettleMs - sinceClose).coerceIn(180L, 760L))
+        }
+
+        var waitedExtra = 0L
+        while (!isBluetoothMediaOutputReady(ctx) && waitedExtra < 560L) {
+            ensureNormalMediaAudioMode(ctx)
+            delay(80L)
+            waitedExtra += 80L
+        }
+    }
+
     private fun computeRequiredA2dpSettleDelayMs(ctx: Context): Long {
         val sinceScoClose = SystemClock.elapsedRealtime() - lastBtScoClosedElapsedMs
-        return if (sinceScoClose in 0L..780L && isBluetoothHeadsetWithMicActive(ctx)) {
-            (720L - sinceScoClose).coerceIn(180L, 700L)
+        val btPresent = wasBtMicUsedInCurrentTurn || isBluetoothHeadsetWithMicActive(ctx) ||
+            RadioCommander.findConnectedBluetoothAudioOutput(ctx) != null
+        return if (btPresent && sinceScoClose in 0L..920L) {
+            (860L - sinceScoClose).coerceIn(220L, 840L)
         } else {
             90L
+        }
+    }
+
+    // =========================================================================
+    // DŹWIĘK STARTOWY MP3 (1x SMARTFON) vs SYNTETYCZNY AKORD (SŁUCHAWKI / KOLEJNE)
+    // =========================================================================
+
+    private fun stopStartupMp3IfPlaying() {
+        startupAnimJob?.cancel()
+        startupAnimJob = null
+        val mp = startupMp3Player ?: return
+        startupMp3Player = null
+        runCatching {
+            if (mp.isPlaying) mp.stop()
+            mp.release()
+        }
+    }
+
+    /**
+     * Odtwarza właściwy sygnał otwarcia Joi zgodnie z trasą audio:
+     * - Słuchawki lub Android Auto w trasie -> zawsze syntetyczny akord Emanatora.
+     * - Smartfon -> za pierwszym razem po włączeniu aplikacji oryginalny plik MP3
+     *   (szuka w res/raw/joi_startup oraz w assets/), a za każdym kolejnym razem syntetyczny akord.
+     */
+    private fun playPromptForCurrentSessionAndContinue(
+        ctx: Context,
+        token: Long,
+        onPromptFinished: () -> Unit
+    ) {
+        val inCar = MajsterCarCoPilotEngine.isCarSessionConnected || RadioCommander.isCarUiMode(ctx)
+        val onHeadset = isAnyHeadsetConnected(ctx)
+
+        if (!inCar && !onHeadset && !hasPlayedSmartphoneStartupMp3) {
+            hasPlayedSmartphoneStartupMp3 = true
+            val startedMp3 = tryPlayOriginalStartupMp3(ctx, token, onPromptFinished)
+            if (startedMp3) return
+        }
+
+        JoiVoiceEngine.playEmanatorChime()
+        mainHandler.postDelayed({
+            if (sessionToken == token && isSessionActive) {
+                onPromptFinished()
+            }
+        }, 460L)
+    }
+
+    /**
+     * Szuka oryginalnego pliku MP3 w `res/raw/joi_startup` albo w `assets/`
+     * (obsługuje też oryginalną nazwę `joi-notification-sound-100674.mp3` bez konieczności zmiany nazwy!).
+     */
+    private fun tryPlayOriginalStartupMp3(
+        ctx: Context,
+        token: Long,
+        onDone: () -> Unit
+    ): Boolean {
+        stopStartupMp3IfPlaying()
+        return try {
+            val app = ctx.applicationContext
+            val rawId = app.resources.getIdentifier("joi_startup", "raw", app.packageName)
+
+            val mp = MediaPlayer()
+            mp.setAudioAttributes(
+                AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_MEDIA)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                    .build()
+            )
+
+            var loaded = false
+            if (rawId != 0) {
+                app.resources.openRawResourceFd(rawId)?.use { afd ->
+                    mp.setDataSource(afd.fileDescriptor, afd.startOffset, afd.length)
+                    loaded = true
+                }
+            }
+
+            if (!loaded) {
+                val assetCandidates = buildList {
+                    add("joi-notification-sound-100674.mp3")
+                    add("joi_startup.mp3")
+                    runCatching {
+                        app.assets.list("")?.filter {
+                            it.endsWith(".mp3", ignoreCase = true) && it.contains("joi", ignoreCase = true)
+                        }?.let { addAll(it) }
+                    }
+                }.distinct()
+
+                for (assetName in assetCandidates) {
+                    val opened = runCatching {
+                        app.assets.openFd(assetName).use { afd ->
+                            mp.setDataSource(afd.fileDescriptor, afd.startOffset, afd.length)
+                            true
+                        }
+                    }.getOrDefault(false)
+                    if (opened) {
+                        loaded = true
+                        break
+                    }
+                }
+            }
+
+            if (!loaded) {
+                mp.release()
+                return false
+            }
+
+            startupMp3Player = mp
+            armWatchdog(app, token, 17_000L)
+
+            val finishOnce = {
+                if (startupMp3Player === mp) {
+                    startupMp3Player = null
+                    startupAnimJob?.cancel()
+                    runCatching { mp.release() }
+                    mainHandler.post {
+                        if (sessionToken == token && isSessionActive) onDone()
+                    }
+                }
+            }
+
+            mp.setOnCompletionListener { finishOnce() }
+            mp.setOnErrorListener { _, _, _ ->
+                finishOnce()
+                true
+            }
+            mp.prepare()
+            mp.start()
+
+            startupAnimJob = scope.launch {
+                var tick = 0
+                while (startupMp3Player === mp && isSessionActive && sessionToken == token) {
+                    val lvl = (0.24f + 0.45f * abs(sin(tick * 0.42)).toFloat()).coerceIn(0.15f, 0.85f)
+                    emitVisualizer(lvl, true)
+                    tick++
+                    delay(60L)
+                }
+            }
+            true
+        } catch (_: Throwable) {
+            stopStartupMp3IfPlaying()
+            false
         }
     }
 
@@ -260,6 +462,10 @@ object JoiAssistant {
         }
     }
 
+    // =========================================================================
+    // PUNKTY WEJŚCIA (SMARTFON / 1× KLIK SŁUCHAWKI / ANDROID AUTO / TŁO)
+    // =========================================================================
+
     fun startManualListen() {
         val ctx = appCtx ?: RadioCommander.appContext ?: return
         startManualListen(ctx, true)
@@ -284,14 +490,11 @@ object JoiAssistant {
             }
             autoCloseDrawerAfterTurn = autoCloseOnCommand && !JoiLearningStore.isLearningModeEnabled(app)
             currentSessionRoute = resolveAudioRouteSnapshot(app, fromBackgroundGuard = false)
-            val btHeadset = isBluetoothHeadsetWithMicActive(app)
-            val speakPrompt = btHeadset && isVoiceOutputAvailable(app)
             beginSessionInternal(
                 ctx = app,
                 mode = ListenMode.ACTIVE_COMMAND,
                 playPromptTone = true,
-                vibrateFeedback = false,
-                speakGreetingFirst = speakPrompt
+                vibrateFeedback = false
             )
         }
     }
@@ -302,9 +505,9 @@ object JoiAssistant {
 
     /**
      * Wywołanie Joi przez 1× klik słuchawki z mikrofonem:
-     * 1. Na aktywnym kanale A2DP (stereo) gra 4-nutowy dzwonek Emanatora + ciepłe „Tak, słucham?”
-     * 2. Po wybrzmieniu powitania przełącza wejście na mikrofon słuchawek BT (SCO/BLE).
-     * Gdy Joi już słucha lub mówi, ponowny 1× klik natychmiast anuluje sesję.
+     * - Odtwarza WYŁĄCZNIE krótki syntetyczny akord (bez mówionego „Tak, słucham?”),
+     * - Otwiera mikrofon słuchawek, a po wykonaniu komendy potwierdza głosem w słuchawkach.
+     * Ponowny 1× klik w trakcie sesji natychmiast ją anuluje.
      */
     fun startVolumeHoldListen(context: Context) {
         val app = context.applicationContext
@@ -317,13 +520,11 @@ object JoiAssistant {
             }
             autoCloseDrawerAfterTurn = !JoiLearningStore.isLearningModeEnabled(app)
             currentSessionRoute = resolveAudioRouteSnapshot(app, fromBackgroundGuard = false)
-            val shouldSpeakPrompt = isVoiceOutputAvailable(app)
             beginSessionInternal(
                 ctx = app,
                 mode = ListenMode.ACTIVE_COMMAND,
                 playPromptTone = true,
-                vibrateFeedback = true,
-                speakGreetingFirst = shouldSpeakPrompt
+                vibrateFeedback = true
             )
         }
     }
@@ -332,9 +533,6 @@ object JoiAssistant {
         startVolumeHoldListen(context.applicationContext)
     }
 
-    /**
-     * Cicha weryfikacja w tle z VoiceGuardService (po przejściu filtra VoiceID).
-     */
     fun onBackgroundWakeDetected(context: Context) {
         val app = context.applicationContext
         init(app)
@@ -346,8 +544,7 @@ object JoiAssistant {
                 ctx = app,
                 mode = ListenMode.WAKE_VERIFY,
                 playPromptTone = false,
-                vibrateFeedback = false,
-                speakGreetingFirst = false
+                vibrateFeedback = false
             )
         }
     }
@@ -385,7 +582,7 @@ object JoiAssistant {
                 updateTranscript(outcome.spokenReply)
                 RadioCommander.updateStatus(outcome.spokenReply)
             }
-            if (outcome.spokenReply.isNotBlank() && isVoiceOutputAvailable(app)) {
+            if (outcome.spokenReply.isNotBlank() && isVoiceOutputAvailable()) {
                 speakInternal(app, outcome.spokenReply, openFollowUpMicAfter = outcome.expectFollowUpAnswer)
             } else if (outcome.startedNewMedia && !outcome.expectFollowUpAnswer && !JoiLearningStore.isLearningModeEnabled(app)) {
                 mainHandler.post { onAutoCloseDrawerRequested?.invoke() }
@@ -393,10 +590,6 @@ object JoiAssistant {
         }
     }
 
-    /**
-     * Wywoływane z UI Trybu Nauki („✕ Źle — popraw Joi”):
-     * Zapisuje regułę korekty na stałe w JoiLearningStore, dopina notatkę w logach i wykonuje komendę.
-     */
     fun applyUserCorrectionAndExecute(context: Context, heardRaw: String, correctCommandRaw: String) {
         val app = context.applicationContext
         init(app)
@@ -420,7 +613,7 @@ object JoiAssistant {
             }
             updateTranscript(fullReply)
             RadioCommander.updateStatus(fullReply)
-            if (isVoiceOutputAvailable(app)) {
+            if (isVoiceOutputAvailable()) {
                 speakInternal(app, fullReply, openFollowUpMicAfter = outcome.expectFollowUpAnswer)
             }
         }
@@ -428,7 +621,7 @@ object JoiAssistant {
 
     fun speak(text: String) {
         val ctx = appCtx ?: RadioCommander.appContext ?: return
-        if (!isVoiceOutputAvailable(ctx) || text.isBlank()) return
+        if (!isVoiceOutputAvailable() || text.isBlank()) return
         mainHandler.post {
             updateTranscript(text)
             speakInternal(ctx, text, openFollowUpMicAfter = false)
@@ -446,6 +639,7 @@ object JoiAssistant {
             sessionToken = SystemClock.elapsedRealtimeNanos()
             sessionWatchdogJob?.cancel()
             speechFallbackJob?.cancel()
+            stopStartupMp3IfPlaying()
             pendingAfterSpeechAction = null
             isListening = false
             isSpeaking = false
@@ -469,13 +663,13 @@ object JoiAssistant {
         ctx: Context,
         mode: ListenMode,
         playPromptTone: Boolean,
-        vibrateFeedback: Boolean,
-        speakGreetingFirst: Boolean
+        vibrateFeedback: Boolean
     ) {
         sessionToken = SystemClock.elapsedRealtimeNanos()
         val myToken = sessionToken
         sessionWatchdogJob?.cancel()
         speechFallbackJob?.cancel()
+        stopStartupMp3IfPlaying()
         pendingAfterSpeechAction = null
 
         JoiVoiceEngine.init(ctx)
@@ -484,6 +678,7 @@ object JoiAssistant {
         emitVisualizer(0f, false)
         commandStartedNewPlayback = false
         wakeConfirmedInPartial = false
+        wasBtMicUsedInCurrentTurn = false
 
         val wasPlaying = RadioCommander.isPlaying || RadioCommander.pausedForActiveJoi
         if (!isSessionActive) {
@@ -506,41 +701,37 @@ object JoiAssistant {
         }
 
         pauseMediaSafelyForJoi()
-        updateTranscript("Tak, słucham — powiedz komendę...")
-        RadioCommander.updateStatus("Joi słucha — powiedz komendę...")
-        emitVisualizer(0.12f, false)
+        updateTranscript("Słucham — powiedz komendę...")
+        RadioCommander.updateStatus("Joi słucha...")
+        emitVisualizer(0.14f, false)
         notifyJoiState(ctx)
 
-        if (vibrateFeedback) vibrateShort(ctx, 55L)
-        if (playPromptTone) JoiVoiceEngine.playEmanatorChime()
+        if (vibrateFeedback) vibrateShort(ctx, 50L)
 
-        if (speakGreetingFirst && isVoiceOutputAvailable(ctx)) {
-            val chimeWaitMs = if (playPromptTone) 520L else 120L
-            mainHandler.postDelayed({
-                if (sessionToken != myToken || !isSessionActive) return@postDelayed
-                speakInternal(
+        if (playPromptTone) {
+            playPromptForCurrentSessionAndContinue(ctx, myToken) {
+                launchCommandRecognizerWithOptionalBtMic(
                     ctx = ctx,
-                    text = "Tak, słucham?",
-                    openFollowUpMicAfter = true,
-                    followUpMode = ListenMode.ACTIVE_COMMAND
+                    mode = mode,
+                    token = myToken,
+                    baseDelayMs = 60L
                 )
-            }, chimeWaitMs)
-            return
+            }
+        } else {
+            launchCommandRecognizerWithOptionalBtMic(
+                ctx = ctx,
+                mode = mode,
+                token = myToken,
+                baseDelayMs = 60L
+            )
         }
-
-        launchCommandRecognizerWithOptionalBtMic(
-            ctx = ctx,
-            mode = mode,
-            token = myToken,
-            baseDelayMs = if (playPromptTone) 460L else 60L
-        )
     }
 
     private fun launchCommandRecognizerWithOptionalBtMic(
         ctx: Context,
         mode: ListenMode,
         token: Long,
-        baseDelayMs: Long = 160L
+        baseDelayMs: Long = 120L
     ) {
         val btSwitched = if (mode != ListenMode.WAKE_VERIFY) {
             activateBluetoothHeadsetMicForCommand(ctx)
@@ -701,25 +892,16 @@ object JoiAssistant {
     private fun promptWakeAcknowledgementAndListen(ctx: Context, token: Long) {
         pauseMediaSafelyForJoi()
         listenMode = ListenMode.ACTIVE_COMMAND
-        updateTranscript("Tak, słucham?")
-        RadioCommander.updateStatus("Joi: Tak, słucham?")
+        updateTranscript("Słucham...")
+        RadioCommander.updateStatus("Joi słucha...")
         vibrateShort(ctx, 45L)
         JoiVoiceEngine.playEmanatorChime()
 
-        val delayMs = computeRequiredA2dpSettleDelayMs(ctx).coerceAtLeast(500L)
+        val delayMs = computeRequiredA2dpSettleDelayMs(ctx).coerceAtLeast(480L)
         mainHandler.postDelayed({
             if (sessionToken != token || !isSessionActive) return@postDelayed
             ensureNormalMediaAudioMode(ctx)
-            if (isVoiceOutputAvailable(ctx)) {
-                speakInternal(
-                    ctx = ctx,
-                    text = "Tak, słucham?",
-                    openFollowUpMicAfter = true,
-                    followUpMode = ListenMode.ACTIVE_COMMAND
-                )
-            } else {
-                launchCommandRecognizerWithOptionalBtMic(ctx, ListenMode.ACTIVE_COMMAND, token, baseDelayMs = 150L)
-            }
+            launchCommandRecognizerWithOptionalBtMic(ctx, ListenMode.ACTIVE_COMMAND, token, baseDelayMs = 80L)
         }, delayMs)
     }
 
@@ -780,8 +962,8 @@ object JoiAssistant {
     }
 
     /**
-     * Przekazuje wszystkie alternatywne hipotezy Google STT do JoiNluRouter,
-     * rejestruje kompletny wpis diagnostyczny (pod Joi 4.0) i odtwarza odpowiedź głosem JoiVoiceEngine.
+     * Czeka na pełne odzyskanie kanału stereo A2DP (na słuchawkach BT), przekazuje wszystkie
+     * hipotezy STT do JoiNluRouter i potwierdza wykonanie komendy głosem w słuchawkach.
      */
     private fun executeRecognizedCandidates(
         ctx: Context,
@@ -796,8 +978,11 @@ object JoiAssistant {
         RadioCommander.updateStatus("Joi: „$displayPrimary”")
 
         scope.launch {
-            ensureNormalMediaAudioMode(ctx)
-            delay(90L)
+            // Kluczowe dla słuchawek BT: najpierw zamykamy SCO i czekamy na stabilne A2DP,
+            // dzięki czemu zarówno zmiana głośności jak i głos potwierdzenia trafiają do słuchawek!
+            awaitBluetoothA2dpReadyIfNeeded(ctx)
+            if (sessionToken != token) return@launch
+
             val outcome = JoiNluRouter.routeMultiCandidateAndExecute(
                 ctx = ctx,
                 sttCandidates = distinctCandidates,
@@ -837,7 +1022,7 @@ object JoiAssistant {
                 RadioCommander.updateStatus(reply)
             }
 
-            if (reply.isNotBlank() && isVoiceOutputAvailable(ctx)) {
+            if (reply.isNotBlank() && isVoiceOutputAvailable()) {
                 if (RadioCommander.isPlaying && outcome.expectFollowUpAnswer) {
                     pauseMediaSafelyForJoi()
                 }
@@ -886,8 +1071,13 @@ object JoiAssistant {
 
         val errReply = "Nie usłyszałam komendy."
         updateTranscript(errReply)
-        if (isBluetoothHeadsetWithMicActive(ctx) && isVoiceOutputAvailable(ctx)) {
-            speakInternal(ctx, errReply, openFollowUpMicAfter = false)
+        if (isBluetoothHeadsetWithMicActive(ctx) && isVoiceOutputAvailable()) {
+            scope.launch {
+                awaitBluetoothA2dpReadyIfNeeded(ctx)
+                if (sessionToken == token) {
+                    speakInternal(ctx, errReply, openFollowUpMicAfter = false)
+                }
+            }
         } else {
             finishAndRestoreMedia(ctx, forceNoResume = false)
         }
@@ -917,7 +1107,7 @@ object JoiAssistant {
         speechFallbackJob?.cancel()
 
         val myToken = sessionToken
-        if (!isVoiceOutputAvailable(ctx)) {
+        if (!isVoiceOutputAvailable()) {
             if (openFollowUpMicAfter && isSessionActive && sessionToken == myToken) {
                 listenMode = followUpMode
                 JoiVoiceEngine.playEmanatorChime()
@@ -957,15 +1147,14 @@ object JoiAssistant {
         }
 
         val a2dpSettleMs = computeRequiredA2dpSettleDelayMs(ctx)
-        val cloudExtraMs = if (JoiVoiceEngine.isCloudVoiceConfigured(ctx)) 4_000L else 0L
-        val safetyTimeoutMs = (if (openFollowUpMicAfter || text.length > 90) 22_000L else 12_000L) + a2dpSettleMs + cloudExtraMs
+        val safetyTimeoutMs = (if (openFollowUpMicAfter || text.length > 90) 22_000L else 12_000L) + a2dpSettleMs
         if (isSessionActive) armWatchdog(ctx, myToken, safetyTimeoutMs)
 
         isSpeaking = true
         emitVisualizer(0.18f, true)
         notifyJoiState(ctx)
 
-        val estSpeakDurationMs = (2_200L + cloudExtraMs + a2dpSettleMs + text.length * 88L).coerceIn(3_200L, 20_000L)
+        val estSpeakDurationMs = (2_400L + a2dpSettleMs + text.length * 88L).coerceIn(3_200L, 20_000L)
         speechFallbackJob = scope.launch {
             delay(estSpeakDurationMs)
             if (isSpeaking && pendingAfterSpeechAction != null && sessionToken == myToken) {
@@ -1019,10 +1208,12 @@ object JoiAssistant {
     private fun finishAndRestoreMedia(ctx: Context?, forceNoResume: Boolean) {
         sessionWatchdogJob?.cancel()
         speechFallbackJob?.cancel()
+        stopStartupMp3IfPlaying()
         pendingAfterSpeechAction = null
         val prevMode = listenMode
         val wasWakeConfirmed = wakeConfirmedInPartial
         wakeConfirmedInPartial = false
+        wasBtMicUsedInCurrentTurn = false
         isListening = false
         isSpeaking = false
         emitVisualizer(0f, false)
@@ -1052,7 +1243,7 @@ object JoiAssistant {
         RadioCommander.pausedForActiveJoi = false
 
         if (shouldResume) {
-            val resumeDelay = if (ctx != null) computeRequiredA2dpSettleDelayMs(ctx).coerceAtLeast(200L) else 200L
+            val resumeDelay = if (ctx != null) computeRequiredA2dpSettleDelayMs(ctx).coerceAtLeast(220L) else 220L
             mainHandler.postDelayed({
                 if (!isSessionActive) {
                     val exo = RadioCommander.player
