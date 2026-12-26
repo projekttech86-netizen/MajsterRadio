@@ -1,9 +1,6 @@
 package pl.majsterradio
 
 import android.content.Context
-import android.media.AudioAttributes
-import android.media.AudioFormat
-import android.media.AudioTrack
 import android.os.Handler
 import android.os.Looper
 import androidx.media3.common.PlaybackException
@@ -21,15 +18,8 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
-import java.util.Calendar
 import java.util.Locale
-import kotlin.math.PI
-import kotlin.math.exp
-import kotlin.math.sin
 
-/**
- * Pojedyncza pozycja radaru „Teraz na antenie (Live RDS)” w Android Auto.
- */
 data class CarLiveRadarItem(
     val stationName: String,
     val stationSubtitle: String,
@@ -39,9 +29,6 @@ data class CarLiveRadarItem(
     val isCatalogPreset: Boolean
 )
 
-/**
- * Dopasowany odcinek podcastu w zakładce „Dopasuj do trasy (15 / 30 / 60 / 60+ min)”.
- */
 data class CarRoutePodcastFit(
     val preset: PodcastPreset,
     val episode: EpisodeItem,
@@ -51,18 +38,19 @@ data class CarRoutePodcastFit(
 )
 
 /**
- * Silnik Co-Pilota K-2049 dla Android Auto (wersja z poprawką wątku Media3 i trwałym Ignition):
- * 1. Sekwencja startowa „K-2049 Ignition” (zapis cooldownu w SharedPreferences).
- * 2. „⏭ Anty-Reklama” — skok na polską stację z muzyką w RDS + powrót po 3,5 min.
- * 3. „Zero Ciszy w Tunelu i Lesie” — bezpieczny odczyt ExoPlayer wyłącznie na wątku Main.
+ * Silnik Co-Pilota K-2049 dla Android Auto (z wbudowanym Hotfixem wątku Main):
+ * 1. Startup Android Auto: odtwarza wyłącznie oryginalny dźwięk `res/raw/joi_startup.mp3` (bez mówionego TTS),
+ *    a kolejne wywołania Joi w trakcie jazdy grają krótki syntetyczny akord Emanatora.
+ * 2. „⏭ Anty-Reklama” — przeskok na stację z muzyką w RDS + powrót po 3,5 min.
+ * 3. „Zero Ciszy w Tunelu i Lesie” — bezpieczny wątkowo fallback na pobrany podcast Offline.
  * 4. Skaner „🟢 Teraz na antenie (Live RDS)” oraz filtr „⏱ Dopasuj do trasy”.
  */
 object MajsterCarCoPilotEngine {
 
-    private const val PREF_COPILOT = "k2049_car_copilot_state_v1"
-    private const val KEY_LAST_IGNITION_MS = "last_ignition_wall_ms"
-    private const val ANTI_AD_DURATION_SEC = 210 // 3,5 minuty
-    private const val IGNITION_COOLDOWN_MS = 30L * 60L * 1000L
+    private const val PREF_COPILOT = "k2049_car_copilot_prefs"
+    private const val KEY_LAST_IGNITION_EPOCH = "last_ignition_epoch_ms"
+    private const val ANTI_AD_DURATION_SEC = 210
+    private const val IGNITION_COOLDOWN_MS = 25L * 60L * 1000L
     private const val LIVE_RADAR_CACHE_TTL_MS = 35_000L
 
     private data class SavedStationSnapshot(
@@ -73,10 +61,9 @@ object MajsterCarCoPilotEngine {
         val preset: RadioPreset?
     )
 
-    private val safeErrorHandler = CoroutineExceptionHandler { _, _ -> }
-    private val mainScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate + safeErrorHandler)
-    private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO + safeErrorHandler)
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val safeErrorHandler = CoroutineExceptionHandler { _, _ -> }
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO + safeErrorHandler)
 
     @Volatile var isCarSessionConnected: Boolean = false
         private set
@@ -89,9 +76,9 @@ object MajsterCarCoPilotEngine {
 
     var onHudStateChanged: (() -> Unit)? = null
 
+    private var bufferingCheckJob: Job? = null
     private var antiAdOriginStation: SavedStationSnapshot? = null
     private var antiAdCountdownJob: Job? = null
-    private var bufferingCheckJob: Job? = null
 
     private var tunnelOriginStation: SavedStationSnapshot? = null
     private var tunnelMonitorJob: Job? = null
@@ -105,38 +92,35 @@ object MajsterCarCoPilotEngine {
             val ctx = RadioCommander.appContext ?: return
             if (!isCarSessionConnected && !RadioCommander.isCarUiMode(ctx)) return
             if (!RadioCommander.hasActiveInternet(ctx)) {
-                triggerTunnelOfflineFallback(ctx)
+                mainHandler.post { triggerTunnelOfflineFallback(ctx) }
             }
         }
 
         override fun onPlaybackStateChanged(playbackState: Int) {
             val ctx = RadioCommander.appContext ?: return
-            if (!isCarSessionConnected && !RadioCommander.isCarUiMode(ctx)) {
-                bufferingCheckJob?.cancel()
-                return
-            }
+            if (!isCarSessionConnected && !RadioCommander.isCarUiMode(ctx)) return
+
+            bufferingCheckJob?.cancel()
             if (playbackState == Player.STATE_BUFFERING && !RadioCommander.isPodcastMode) {
-                bufferingCheckJob?.cancel()
-                // KLUCZOWE: mainScope gwarantuje odczyt ExoPlayer.playbackState na wątku głównym!
-                bufferingCheckJob = mainScope.launch {
-                    delay(5_500L)
-                    val p = RadioCommander.player
-                    val stillBuffering = runCatching {
-                        p != null && p.playbackState == Player.STATE_BUFFERING
-                    }.getOrDefault(false)
-                    if (stillBuffering && !RadioCommander.hasActiveInternet(ctx)) {
-                        triggerTunnelOfflineFallback(ctx)
+                bufferingCheckJob = scope.launch {
+                    delay(8_500L)
+                    if (!RadioCommander.hasActiveInternet(ctx)) {
+                        withContext(Dispatchers.Main) {
+                            val p = RadioCommander.player
+                            if (p != null &&
+                                p.playbackState == Player.STATE_BUFFERING &&
+                                !RadioCommander.isPodcastMode &&
+                                !RadioCommander.hasActiveInternet(ctx)
+                            ) {
+                                triggerTunnelOfflineFallback(ctx)
+                            }
+                        }
                     }
                 }
-            } else {
-                bufferingCheckJob?.cancel()
             }
         }
     }
 
-    /**
-     * Podpina strażnik błędu strumienia pod ExoPlayera (zawsze na wątku głównym).
-     */
     fun attachPlayerWatchdog(player: Player) {
         mainHandler.post {
             runCatching {
@@ -149,8 +133,8 @@ object MajsterCarCoPilotEngine {
     }
 
     /**
-     * Wywoływane przy podłączeniu Android Auto. Cooldown powitania jest trwale zapisywany
-     * w SharedPreferences, dzięki czemu nie zapętla się nawet po restarcie usługi.
+     * Wywoływane przy podłączeniu Android Auto: uruchamia telemetrię GPS oraz (raz na trasę)
+     * odtwarza oryginalny dźwięk startowy `joi_startup.mp3` bez głosowego powitania TTS.
      */
     fun onCarConnected(context: Context) {
         val app = context.applicationContext
@@ -158,26 +142,13 @@ object MajsterCarCoPilotEngine {
         isCarSessionConnected = true
         MajsterCarTelemetryAndBookmarks.startCarTelemetryIfPermitted(app)
 
-        if (wasConnected) return
-
         val prefs = app.getSharedPreferences(PREF_COPILOT, Context.MODE_PRIVATE)
-        val lastWallMs = prefs.getLong(KEY_LAST_IGNITION_MS, 0L)
-        val nowWallMs = System.currentTimeMillis()
+        val lastEpoch = prefs.getLong(KEY_LAST_IGNITION_EPOCH, 0L)
+        val nowEpoch = System.currentTimeMillis()
 
-        if (lastWallMs == 0L || nowWallMs - lastWallMs > IGNITION_COOLDOWN_MS) {
-            prefs.edit().putLong(KEY_LAST_IGNITION_MS, nowWallMs).apply()
-            ioScope.launch {
-                playSpinnerIgnitionChord()
-                delay(650L)
-                withContext(Dispatchers.Main) {
-                    val alreadyPlayingMedia = runCatching {
-                        RadioCommander.player?.isPlaying == true
-                    }.getOrDefault(false)
-                    if (!RadioCommander.ttsMuted && !JoiAssistant.isSessionActive && !alreadyPlayingMedia) {
-                        JoiAssistant.speak(app, buildIgnitionGreeting(app))
-                    }
-                }
-            }
+        if (!wasConnected && (lastEpoch == 0L || nowEpoch - lastEpoch > IGNITION_COOLDOWN_MS)) {
+            prefs.edit().putLong(KEY_LAST_IGNITION_EPOCH, nowEpoch).apply()
+            JoiVoiceEngine.playCarWelcomeStartupSound(app)
         }
     }
 
@@ -187,9 +158,6 @@ object MajsterCarCoPilotEngine {
         MajsterCarTelemetryAndBookmarks.stopCarTelemetry()
     }
 
-    /**
-     * Przycisk „⏭ Anty-Reklama”: skok na stację z muzyką na 3,5 min lub natychmiastowy powrót.
-     */
     fun toggleAntiAdJump(context: Context) {
         val app = context.applicationContext
         if (antiAdRemainingSec > 0 && antiAdOriginStation != null) {
@@ -204,7 +172,7 @@ object MajsterCarCoPilotEngine {
 
         if (RadioCommander.isPodcastMode) {
             RadioCommander.seekRelativeMs(60_000L)
-            JoiAssistant.speak(app, "Pomijam minutę reklamy w podcaście.")
+            JoiAssistant.speak(app, "Pomijam minutę reklamy.")
             return
         }
 
@@ -213,13 +181,11 @@ object MajsterCarCoPilotEngine {
         antiAdRemainingSec = ANTI_AD_DURATION_SEC
         notifyHudChanged()
 
-        ioScope.launch {
+        scope.launch {
             val musicTarget = findPlayingMusicStationExcluding(app, origin.name)
             withContext(Dispatchers.Main) {
                 if (musicTarget != null) {
-                    val preset = Catalog.radios.firstOrNull {
-                        it.name.equals(musicTarget.stationName, ignoreCase = true)
-                    }
+                    val preset = Catalog.radios.firstOrNull { it.name.equals(musicTarget.stationName, ignoreCase = true) }
                     if (preset != null) {
                         RadioCommander.playRadioPreset(preset, speakConfirm = false)
                     } else {
@@ -231,16 +197,10 @@ object MajsterCarCoPilotEngine {
                             speakConfirm = false
                         )
                     }
-                    JoiAssistant.speak(
-                        app,
-                        "Przeczekujemy reklamy na ${musicTarget.stationName}. Wrócę za trzy i pół minuty."
-                    )
+                    JoiAssistant.speak(app, "Przeczekujemy reklamy na ${musicTarget.stationName}.")
                 } else {
                     RadioCommander.nextRadioPreset(speakConfirm = false)
-                    JoiAssistant.speak(
-                        app,
-                        "Przełączam na ${RadioCommander.currentStationTitle}. Wrócę za trzy i pół minuty."
-                    )
+                    JoiAssistant.speak(app, "Przełączam na ${RadioCommander.currentStationTitle}.")
                 }
             }
             startAntiAdCountdown(app)
@@ -259,13 +219,11 @@ object MajsterCarCoPilotEngine {
 
     private fun startAntiAdCountdown(app: Context) {
         antiAdCountdownJob?.cancel()
-        antiAdCountdownJob = ioScope.launch {
+        antiAdCountdownJob = scope.launch {
             var rem = ANTI_AD_DURATION_SEC
             while (isActive && rem > 0) {
                 antiAdRemainingSec = rem
-                if (rem % 10 == 0 || rem <= 5) {
-                    notifyHudChanged()
-                }
+                if (rem % 5 == 0 || rem <= 5) notifyHudChanged()
                 delay(1_000L)
                 rem--
             }
@@ -277,7 +235,7 @@ object MajsterCarCoPilotEngine {
                 notifyHudChanged()
                 if (origin != null && !RadioCommander.isPodcastMode) {
                     restoreStationSnapshot(origin)
-                    JoiAssistant.speak(app, "Koniec przerwy reklamowej. Wracam na ${origin.name}.")
+                    JoiAssistant.speak(app, "Wracam na ${origin.name}.")
                 }
             }
         }
@@ -302,10 +260,10 @@ object MajsterCarCoPilotEngine {
         val preset = pickedOffline.toPodcastPreset(app)
         val ep = pickedOffline.toEpisodeItem()
         RadioCommander.playPodcastEpisode(preset, ep, autoResume = true, speakConfirm = false)
-        JoiAssistant.speak(app, "Brak zasięgu na trasie. Włączam pobrany odcinek ${preset.name}.")
+        JoiAssistant.speak(app, "Brak zasięgu. Włączam pobrany odcinek ${preset.name}.")
 
         tunnelMonitorJob?.cancel()
-        tunnelMonitorJob = ioScope.launch {
+        tunnelMonitorJob = scope.launch {
             var stableOnlineChecks = 0
             while (isActive && tunnelFallbackActive) {
                 delay(6_000L)
@@ -321,7 +279,7 @@ object MajsterCarCoPilotEngine {
                                 RadioCommander.currentEpisodeItem?.audioUrl == ep.audioUrl
                             ) {
                                 restoreStationSnapshot(origin)
-                                JoiAssistant.speak(app, "Zasięg wrócił. Przywracam stację ${origin.name}.")
+                                JoiAssistant.speak(app, "Zasięg wrócił. Przywracam ${origin.name}.")
                             }
                         }
                         break
@@ -375,7 +333,7 @@ object MajsterCarCoPilotEngine {
                 if (cleanTrack != null) {
                     val songArt = RadioRdsAndTrackArtEngine.fetchTrackArtworkUrl(cleanTrack.artist, cleanTrack.title)
                     if (songArt.startsWith("https://")) {
-                        OnlineArtworkCache.prefetchUrlsInBackground(context, listOf(songArt), 320)
+                        OnlineArtworkCache.prefetchUrlsInBackground(context, listOf(songArt), 360)
                     }
                     CarLiveRadarItem(
                         stationName = t.name,
@@ -527,86 +485,6 @@ object MajsterCarCoPilotEngine {
                 artworkUrl = snap.artworkUrl,
                 speakConfirm = false
             )
-        }
-    }
-
-    private fun buildIgnitionGreeting(context: Context): String {
-        val hour = Calendar.getInstance().get(Calendar.HOUR_OF_DAY)
-        val hello = when (hour) {
-            in 5..11 -> "Dzień dobry."
-            in 12..17 -> "Witaj na pokładzie."
-            else -> "Dobry wieczór."
-        }
-        val offlineCount = MajsterOfflineStore.getAllEntries(context).size
-        val unfinished = PodcastHistoryStore.getAll(context).firstOrNull {
-            !it.isCompleted && it.positionMs >= 30_000L
-        }
-
-        return buildString {
-            append("$hello System dwa tysiące czterdzieści dziewięć gotowy. ")
-            if (unfinished != null && unfinished.remainingMs >= 120_000L) {
-                val remMin = (unfinished.remainingMs / 60_000L).coerceAtLeast(2L)
-                append("W pamięci czeka ${unfinished.podcastName}, zostało $remMin minut. ")
-            } else if (offlineCount > 0) {
-                append("W schowku offline mamy $offlineCount odcinków. ")
-            }
-            append("Szerokiej drogi.")
-        }
-    }
-
-    private fun playSpinnerIgnitionChord() {
-        runCatching {
-            val sr = 24_000
-            val durSec = 1.05
-            val totalSamples = (sr * durSec).toInt()
-            val pcm = ShortArray(totalSamples)
-            val notes = doubleArrayOf(246.94, 369.99, 440.00, 587.33)
-
-            for (i in 0 until totalSamples) {
-                val t = i.toDouble() / sr
-                val attack = (t / 0.14).coerceIn(0.0, 1.0)
-                val decay = exp(-2.3 * (t - 0.10).coerceAtLeast(0.0))
-                var v = 0.0
-                for ((idx, freq) in notes.withIndex()) {
-                    val entryDelay = idx * 0.075
-                    if (t >= entryDelay) {
-                        val localT = t - entryDelay
-                        val localEnv = ((localT / 0.08).coerceIn(0.0, 1.0)) * exp(-2.5 * localT)
-                        v += sin(2.0 * PI * freq * localT) * localEnv * 0.24
-                    }
-                }
-                val sample = (v * attack * (0.45 + 0.55 * decay) * Short.MAX_VALUE * 0.72)
-                    .toInt()
-                    .coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
-                pcm[i] = sample.toShort()
-            }
-
-            val track = AudioTrack.Builder()
-                .setAudioAttributes(
-                    AudioAttributes.Builder()
-                        .setUsage(AudioAttributes.USAGE_MEDIA)
-                        .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
-                        .build()
-                )
-                .setAudioFormat(
-                    AudioFormat.Builder()
-                        .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-                        .setSampleRate(sr)
-                        .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
-                        .build()
-                )
-                .setBufferSizeInBytes(pcm.size * 2)
-                .setTransferMode(AudioTrack.MODE_STATIC)
-                .build()
-
-            track.write(pcm, 0, pcm.size)
-            track.play()
-            mainHandler.postDelayed({
-                runCatching {
-                    track.stop()
-                    track.release()
-                }
-            }, 1_300L)
         }
     }
 
