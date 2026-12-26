@@ -10,18 +10,18 @@ import android.graphics.Typeface
 import android.media.AudioAttributes
 import android.media.MediaPlayer
 import android.media.audiofx.LoudnessEnhancer
-import android.os.Handler
-import android.os.Looper
 import android.text.InputType
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
 import android.view.inputmethod.InputMethodManager
+import android.widget.Button
 import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.ScrollView
+import android.widget.Switch
 import android.widget.TextView
 import android.widget.Toast
 import kotlinx.coroutines.CoroutineScope
@@ -31,8 +31,8 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 /**
- * Czysty, typowany mostek UI dla VoiceID, Trybu Nauki Joi, uprawnień GPS Android Auto,
- * menedżera modelu lokalnego JOI 4.5 Mikro AI (ONNX 384D Offline) oraz eksportu logów.
+ * Czysty, typowany mostek UI dla VoiceID, Trybu Nauki Joi, menedżera modelu JOI 4.5 Mikro AI (ONNX),
+ * uprawnień GPS Android Auto oraz eksportu logów diagnostycznych.
  */
 object MajsterJoiUiBridge {
 
@@ -41,13 +41,12 @@ object MajsterJoiUiBridge {
     const val REQ_AUDIO_PERM_VOICE_ID = 2051
     const val REQ_LOCATION_PERM_CAR_HUD = 2052
 
-    private val mainHandler = Handler(Looper.getMainLooper())
-    private val uiScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+    private val bridgeScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
 
     private var voiceListener: (() -> Unit)? = null
     private var learningListener: (() -> Unit)? = null
-    private var activeStartupPreviewPlayer: MediaPlayer? = null
-    private var activeStartupEnhancer: LoudnessEnhancer? = null
+    private var testStartupPlayer: MediaPlayer? = null
+    private var testLoudnessEnhancer: LoudnessEnhancer? = null
 
     fun attachListeners(onAnyJoiConfigChanged: () -> Unit) {
         detachListeners()
@@ -64,7 +63,6 @@ object MajsterJoiUiBridge {
         learningListener?.let { JoiLearningStore.removeListener(it) }
         voiceListener = null
         learningListener = null
-        stopStartupSoundPreview()
     }
 
     fun hasRecordAudioPermission(context: Context): Boolean =
@@ -105,24 +103,10 @@ object MajsterJoiUiBridge {
         return fromStore.ifBlank { fallbackPhrase.trim() }
     }
 
-    /**
-     * Potwierdza prawidłową reakcję Joi („✓ Dobrze”), doucza wzorzec głosu właściciela
-     * i oznacza próbkę jako [GOLD_SAMPLE] pod zbiór treningowy Joi 4.5.
-     */
     fun confirmPositiveLearningTurn(activity: Activity, onUiRefresh: () -> Unit) {
         val appCtx = activity.applicationContext
-        val lastHeard = JoiLearningStore.lastTurnForFeedback?.heardRaw?.trim().orEmpty()
-        val lastExec = JoiLearningStore.lastTurnForFeedback?.executedCommand?.trim().orEmpty()
-
         JoiLearningStore.confirmLastTurnGood(appCtx)
         JoiLearningLogger.attachUserNoteToLast(appCtx, "[GOLD_SAMPLE] ✓ Potwierdzono dobrą reakcję Joi")
-
-        if (lastHeard.length >= 3 && lastExec.isNotBlank() && JoiSemanticModelManager.isModelDownloaded(appCtx)) {
-            uiScope.launch(Dispatchers.IO) {
-                runCatching { JoiSemanticEngine.reinforcePositiveTurn(appCtx, lastHeard, lastExec) }
-            }
-        }
-
         onUiRefresh()
         Toast.makeText(activity, "✓ Zapamiętano — dobra reakcja Joi!", Toast.LENGTH_SHORT).show()
     }
@@ -147,7 +131,7 @@ object MajsterJoiUiBridge {
             JoiAssistant.applyUserCorrectionAndExecute(appCtx, cleanHeard, cleanTarget)
             Toast.makeText(
                 activity,
-                "🧠 Joi 4.5 nauczyła się: „$cleanHeard” ➔ „$cleanTarget”",
+                "🧠 Joi nauczyła się: „$cleanHeard” ➔ „$cleanTarget”",
                 Toast.LENGTH_SHORT
             ).show()
         } else {
@@ -204,9 +188,9 @@ object MajsterJoiUiBridge {
         container.addView(targetInput)
 
         AlertDialog.Builder(activity)
-            .setTitle("Naucz Joi 4.5 właściwej reakcji")
+            .setTitle("Naucz Joi właściwej reakcji")
             .setView(container)
-            .setPositiveButton("Zapisz wektor i wykonaj") { d, _ ->
+            .setPositiveButton("Zapisz i wykonaj") { d, _ ->
                 val h = heardInput.text?.toString()?.trim().orEmpty()
                 val t = targetInput.text?.toString()?.trim().orEmpty()
                 hideKeyboard(activity, targetInput)
@@ -249,7 +233,7 @@ object MajsterJoiUiBridge {
     }
 
     /**
-     * Pełne menu narzędzi Joi K-2049 + Menedżer JOI 4.5 Mikro AI (ONNX 384D Offline).
+     * Pełne menu narzędzi 2049 & Joi (wraz z menedżerem modelu JOI 4.5 Mikro AI, testerem komend i startup MP3).
      */
     fun showLogsToolsDialog(activity: Activity, onLogsChanged: () -> Unit) {
         val appCtx = activity.applicationContext
@@ -260,22 +244,26 @@ object MajsterJoiUiBridge {
         val aiEnabled = JoiSemanticModelManager.isSemanticAiEnabled(appCtx)
 
         val aiMenuLabel = when {
-            JoiSemanticModelManager.isDownloading -> "🧠 JOI 4.5 Mikro AI: TRWA POBIERANIE..."
-            modelReady && aiEnabled -> "🧠 JOI 4.5 Mikro AI (ONNX 384D): AKTYWNA ✓"
-            modelReady -> "🧠 JOI 4.5 Mikro AI: POBRANA (WYŁĄCZONA)"
-            else -> "⬇ Pobierz JOI 4.5 Mikro AI Offline (~135 MB)"
+            JoiSemanticModelManager.isDownloading ->
+                "🧠 JOI 4.5 Mikro AI: POBIERANIE (${JoiSemanticModelManager.lastProgressPercent}%)"
+            modelReady && aiEnabled ->
+                "🧠 JOI 4.5 Mikro AI: AKTYWNA (${JoiSemanticModelManager.getDownloadedSizeMb(appCtx)})"
+            modelReady ->
+                "🧠 JOI 4.5 Mikro AI: POBRANA (WYŁĄCZONA)"
+            else ->
+                "🧠 Pobierz JOI 4.5 Mikro AI Offline (~135 MB)"
         }
 
         val options = arrayOf<CharSequence>(
             aiMenuLabel,
-            "🧪 Tester semantyczny Mikro AI (sprawdź rozumienie zdania)",
-            "🔊 Test dźwięku startowego joi_startup.mp3 (+8 dB)",
+            "🧪 Tester rozumienia komend JOI na żywo",
+            "🔊 Test dźwięku powitalnego joi_startup.mp3 (+8 dB)",
             "🎙 Test filmowego głosu Joi K-2049",
             if (gpsGranted) "🛰 Telemetria GPS Android Auto: AKTYWNA (km/h • m n.p.m.)"
             else "🛰 Włącz telemetrię GPS dla Android Auto HUD (km/h • m n.p.m.)",
             "📋 Kopiuj raport dla AI do schowka ($count wpisów)",
             "📤 Udostępnij plik .txt (raport Markdown)",
-            "📤 Udostępnij plik .json (dataset treningowy)",
+            "📤 Udostępnij plik .json (dataset pod Joi)",
             "📝 Dopisz uwagę do ostatniej wypowiedzi",
             "👁 Podgląd ostatnich wpisów na ekranie",
             if (loggingOn) "⏸ Wstrzymaj zapisywanie logów" else "▶ Włącz zapisywanie logów",
@@ -283,16 +271,16 @@ object MajsterJoiUiBridge {
         )
 
         AlertDialog.Builder(activity)
-            .setTitle("Narzędzia systemowe 2049 & Joi 4.5")
+            .setTitle("Narzędzia systemowe 2049 & Joi")
             .setItems(options) { dialog, which ->
                 dialog.dismiss()
                 when (which) {
                     0 -> showMicroAiManagerDialog(activity, onLogsChanged)
                     1 -> showMicroAiLiveTestDialog(activity)
-                    2 -> playStartupSoundPreview(activity)
+                    2 -> playBoostedStartupTest(activity)
                     3 -> JoiAssistant.speak(
                         activity,
-                        "Witaj na pokładzie systemu dwa tysiące czterdzieści dziewięć. Lokalny silnik Mikro A I jest gotowy do pracy."
+                        "Witaj na pokładzie systemu dwa tysiące czterdzieści dziewięć. Wszystkie moduły głosowe i pokładowe są gotowe."
                     )
                     4 -> {
                         if (ensureCarLocationPermission(activity)) {
@@ -329,173 +317,183 @@ object MajsterJoiUiBridge {
     }
 
     /**
-     * Dedykowane okno zarządzania modelem lokalnym JOI 4.5 Mikro AI (pobieranie z paskiem %,
-     * włączanie/wyłączanie warstwy ONNX 384D oraz zwalnianie miejsca na dysku).
+     * Okno zarządzania modelem wektorowym JOI 4.5 Mikro AI (pobieranie ONNX + tokenizer, włącznik, kasowanie).
      */
-    fun showMicroAiManagerDialog(activity: Activity, onStateChanged: () -> Unit = {}) {
+    fun showMicroAiManagerDialog(activity: Activity, onChanged: () -> Unit = {}) {
         val appCtx = activity.applicationContext
         val pad = K2049ClassicPalette.dp(activity, 18)
 
         val root = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(pad, K2049ClassicPalette.dp(activity, 14), pad, K2049ClassicPalette.dp(activity, 8))
+            setPadding(pad, K2049ClassicPalette.dp(activity, 14), pad, K2049ClassicPalette.dp(activity, 10))
         }
+
+        val infoTv = TextView(activity).apply {
+            text = "Lokalny silnik semantyczny 384D ONNX (multilingual-e5-small int8). " +
+                "Działa w 100% offline na telefonie, bez kluczy API, ze Strażnikiem Negacji i Bramką Pewności."
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+        }
+        root.addView(infoTv)
 
         val statusTv = TextView(activity).apply {
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
             typeface = Typeface.DEFAULT_BOLD
-            setTextColor(Color.parseColor("#38BDF8"))
-        }
-
-        val detailsTv = TextView(activity).apply {
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-            setPadding(0, K2049ClassicPalette.dp(activity, 6), 0, K2049ClassicPalette.dp(activity, 10))
-            text = "Lokalny model wektorowy ONNX int8 (multilingual-e5-small, 384D). " +
-                "Działa w 100% offline bez kluczy API, rozumie swobodną mowę potoczną i uczy się wektorowo z Twoich poprawek."
-        }
-
-        val progressBar = ProgressBar(activity, null, android.R.attr.progressBarStyleHorizontal).apply {
-            max = 100
-            progress = 0
-            visibility = View.GONE
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
             ).apply {
-                bottomMargin = K2049ClassicPalette.dp(activity, 6)
+                topMargin = K2049ClassicPalette.dp(activity, 12)
             }
         }
-
-        val progressInfoTv = TextView(activity).apply {
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
-            gravity = Gravity.CENTER_HORIZONTAL
-            visibility = View.GONE
-        }
-
-        fun refreshLabels() {
-            val downloaded = JoiSemanticModelManager.isModelDownloaded(appCtx)
-            val enabled = JoiSemanticModelManager.isSemanticAiEnabled(appCtx)
-            val sizeStr = JoiSemanticModelManager.getDownloadedSizeMb(appCtx)
-            statusTv.text = when {
-                JoiSemanticModelManager.isDownloading -> "Status: Trwa pobieranie pakietu ONNX..."
-                downloaded && enabled -> "Status: AKTYWNA ✓ ($sizeStr w pamięci aplikacji)"
-                downloaded && !enabled -> "Status: Pobrana ($sizeStr), tymczasowo wyłączona"
-                else -> "Status: Nie pobrano (wymagane ok. 135 MB Wi-Fi / LTE)"
-            }
-        }
-        refreshLabels()
-
         root.addView(statusTv)
-        root.addView(detailsTv)
+
+        val progressBar = ProgressBar(activity, null, android.R.attr.progressBarStyleHorizontal).apply {
+            max = 100
+            progress = JoiSemanticModelManager.lastProgressPercent
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply {
+                topMargin = K2049ClassicPalette.dp(activity, 8)
+            }
+        }
         root.addView(progressBar)
-        root.addView(progressInfoTv)
 
-        val downloadedNow = JoiSemanticModelManager.isModelDownloaded(appCtx)
-        val enabledNow = JoiSemanticModelManager.isSemanticAiEnabled(appCtx)
+        val enableSwitch = Switch(activity).apply {
+            text = "Używaj warstwy Mikro AI (ONNX 384D)"
+            isChecked = JoiSemanticModelManager.isSemanticAiEnabled(appCtx)
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply {
+                topMargin = K2049ClassicPalette.dp(activity, 12)
+            }
+            setOnCheckedChangeListener { _, checked ->
+                JoiSemanticModelManager.setSemanticAiEnabled(appCtx, checked)
+                onChanged()
+            }
+        }
+        root.addView(enableSwitch)
 
-        val builder = AlertDialog.Builder(activity)
+        val btnRow = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.END
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply {
+                topMargin = K2049ClassicPalette.dp(activity, 14)
+            }
+        }
+
+        val actionBtn = Button(activity)
+        val deleteBtn = Button(activity).apply {
+            text = "Usuń pliki"
+        }
+        btnRow.addView(deleteBtn)
+        btnRow.addView(actionBtn)
+        root.addView(btnRow)
+
+        fun refreshControls(snap: ModelDownloadSnapshot? = null) {
+            val downloading = snap?.isDownloading ?: JoiSemanticModelManager.isDownloading
+            val ready = snap?.isReady ?: JoiSemanticModelManager.isModelDownloaded(appCtx)
+            val pct = snap?.progressPercent ?: if (ready) 100 else JoiSemanticModelManager.lastProgressPercent
+            val msg = snap?.statusMessage ?: JoiSemanticModelManager.lastStatusMessage
+
+            progressBar.visibility = if (downloading) View.VISIBLE else View.GONE
+            progressBar.progress = pct
+
+            statusTv.text = when {
+                downloading -> "⬇ $msg ($pct%)"
+                ready -> "✓ Model gotowy offline (${JoiSemanticModelManager.getDownloadedSizeMb(appCtx)})"
+                else -> "Stan: niepobrany (~135 MB jednorazowo przez Wi-Fi/LTE)"
+            }
+            statusTv.setTextColor(
+                when {
+                    downloading -> Color.parseColor("#D97706")
+                    ready -> Color.parseColor("#16A34A")
+                    else -> Color.parseColor("#475569")
+                }
+            )
+
+            enableSwitch.isEnabled = ready && !downloading
+            deleteBtn.visibility = if (ready && !downloading) View.VISIBLE else View.GONE
+
+            when {
+                downloading -> {
+                    actionBtn.isEnabled = true
+                    actionBtn.text = "Anuluj"
+                }
+                ready -> {
+                    actionBtn.isEnabled = true
+                    actionBtn.text = "🧪 Przetestuj zdanie"
+                }
+                else -> {
+                    actionBtn.isEnabled = true
+                    actionBtn.text = "⬇ Pobierz (~135 MB)"
+                }
+            }
+        }
+
+        actionBtn.setOnClickListener {
+            when {
+                JoiSemanticModelManager.isDownloading -> {
+                    JoiSemanticModelManager.cancelDownload()
+                    refreshControls()
+                    onChanged()
+                }
+                JoiSemanticModelManager.isModelDownloaded(appCtx) -> {
+                    showMicroAiLiveTestDialog(activity)
+                }
+                else -> {
+                    JoiSemanticModelManager.startDownload(
+                        context = appCtx,
+                        onProgress = { _, _ -> },
+                        onComplete = { ok, message ->
+                            Toast.makeText(
+                                activity,
+                                if (ok) "✓ JOI 4.5 Mikro AI pobrana i gotowa!" else "Błąd: $message",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                            refreshControls()
+                            onChanged()
+                        }
+                    )
+                    refreshControls()
+                }
+            }
+        }
+
+        deleteBtn.setOnClickListener {
+            JoiSemanticModelManager.deleteModel(appCtx)
+            Toast.makeText(activity, "Usunięto wagi modelu ONNX z pamięci.", Toast.LENGTH_SHORT).show()
+            refreshControls()
+            onChanged()
+        }
+
+        val listener: (ModelDownloadSnapshot) -> Unit = { snap ->
+            if (!activity.isFinishing && !activity.isDestroyed) {
+                refreshControls(snap)
+            }
+        }
+        JoiSemanticModelManager.addListener(listener)
+        refreshControls()
+
+        AlertDialog.Builder(activity)
             .setTitle("🧠 JOI 4.5 Mikro AI (Offline)")
             .setView(root)
             .setNegativeButton("Zamknij", null)
-
-        if (!downloadedNow) {
-            builder.setPositiveButton("⬇ Pobierz model (~135 MB)", null)
-            if (JoiSemanticModelManager.isDownloading) {
-                builder.setNeutralButton("Anuluj pobieranie") { d, _ ->
-                    JoiSemanticModelManager.cancelDownload()
-                    Toast.makeText(activity, "Anulowano pobieranie Mikro AI.", Toast.LENGTH_SHORT).show()
-                    onStateChanged()
-                    d.dismiss()
-                }
+            .setOnDismissListener {
+                JoiSemanticModelManager.removeListener(listener)
             }
-        } else {
-            builder.setPositiveButton(
-                if (enabledNow) "⏸ Wyłącz Mikro AI" else "▶ Włącz Mikro AI"
-            ) { d, _ ->
-                val newState = !enabledNow
-                JoiSemanticModelManager.setSemanticAiEnabled(appCtx, newState)
-                if (newState) {
-                    JoiSemanticEngine.reloadOrWarmupAsync(appCtx)
-                } else {
-                    JoiSemanticEngine.releaseEngine()
-                }
-                Toast.makeText(
-                    activity,
-                    if (newState) "🧠 Warstwa JOI 4.5 Mikro AI WŁĄCZONA." else "Warstwa Mikro AI wstrzymana (działają szybkie reguły 4.0).",
-                    Toast.LENGTH_SHORT
-                ).show()
-                onStateChanged()
-                d.dismiss()
-            }
-            builder.setNeutralButton("🗑 Usuń pliki modelu") { d, _ ->
-                JoiSemanticEngine.releaseEngine()
-                JoiSemanticModelManager.deleteModel(appCtx)
-                Toast.makeText(activity, "🗑 Usunięto pliki modelu ONNX z pamięci.", Toast.LENGTH_SHORT).show()
-                onStateChanged()
-                d.dismiss()
-            }
-        }
-
-        val dialog = builder.create()
-        dialog.show()
-
-        if (!downloadedNow) {
-            dialog.getButton(AlertDialog.BUTTON_POSITIVE)?.setOnClickListener { btn ->
-                if (JoiSemanticModelManager.isDownloading) return@setOnClickListener
-                btn.isEnabled = false
-                progressBar.visibility = View.VISIBLE
-                progressInfoTv.visibility = View.VISIBLE
-                progressInfoTv.text = "Łączenie z repozytorium modelu ONNX..."
-
-                JoiSemanticModelManager.startDownload(
-                    context = appCtx,
-                    onProgress = { pct, stepMsg ->
-                        mainHandler.post {
-                            if (!activity.isFinishing) {
-                                progressBar.progress = pct.coerceIn(0, 100)
-                                progressInfoTv.text = "$pct% • $stepMsg"
-                                refreshLabels()
-                            }
-                        }
-                    },
-                    onComplete = { ok, summary ->
-                        mainHandler.post {
-                            if (!activity.isFinishing) {
-                                if (ok) {
-                                    JoiSemanticModelManager.setSemanticAiEnabled(appCtx, true)
-                                    JoiSemanticEngine.reloadOrWarmupAsync(appCtx)
-                                    Toast.makeText(
-                                        activity,
-                                        "✓ Pobrano i aktywowano JOI 4.5 Mikro AI!",
-                                        Toast.LENGTH_LONG
-                                    ).show()
-                                    onStateChanged()
-                                    dialog.dismiss()
-                                } else {
-                                    btn.isEnabled = true
-                                    progressInfoTv.text = "Błąd: $summary"
-                                    Toast.makeText(activity, "Nie udało się pobrać: $summary", Toast.LENGTH_LONG).show()
-                                }
-                            }
-                        }
-                    }
-                )
-            }
-        }
+            .show()
     }
 
     /**
-     * Interaktywny tester zdań dla JOI 4.5 Mikro AI — pokazuje wynik Strażnika Negacji,
-     * top-3 dopasowane intencje wektorowe, cosinus pewności oraz margines top1 - top2.
+     * Interaktywny tester pełnej kaskady NLU + Mikro AI na dowolnym zdaniu wpisanym ręcznie.
      */
-    fun showMicroAiLiveTestDialog(activity: Activity) {
+    private fun showMicroAiLiveTestDialog(activity: Activity) {
         val appCtx = activity.applicationContext
-        if (!JoiSemanticModelManager.isModelDownloaded(appCtx)) {
-            Toast.makeText(activity, "Najpierw pobierz pakiet JOI 4.5 Mikro AI (~135 MB).", Toast.LENGTH_SHORT).show()
-            showMicroAiManagerDialog(activity)
-            return
-        }
-
         val pad = K2049ClassicPalette.dp(activity, 18)
         val box = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
@@ -503,107 +501,121 @@ object MajsterJoiUiBridge {
         }
 
         val input = EditText(activity).apply {
-            hint = "Wpisz dowolne zdanie, np. „nie ściszaj” lub „ale tu głośno”"
+            hint = "Np. nie ściszaj / jest za głośno / stację radiową RMF na święta"
             inputType = InputType.TYPE_CLASS_TEXT
             setSingleLine(true)
         }
-
-        val resultTv = TextView(activity).apply {
+        val runBtn = Button(activity).apply {
+            text = "Sprawdź i wykonaj"
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply {
+                topMargin = K2049ClassicPalette.dp(activity, 8)
+            }
+        }
+        val outputTv = TextView(activity).apply {
+            text = "Wpisz dowolne sformułowanie powyżej, aby zobaczyć dopasowaną intencję i diagnostykę."
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             typeface = Typeface.MONOSPACE
-            setPadding(0, K2049ClassicPalette.dp(activity, 12), 0, 0)
-            text = "Wpisz frazę i kliknij „Sprawdź wektor 384D”."
             setTextIsSelectable(true)
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply {
+                topMargin = K2049ClassicPalette.dp(activity, 10)
+            }
         }
 
         box.addView(input)
-        box.addView(resultTv)
+        box.addView(runBtn)
+        box.addView(outputTv)
 
-        val dlg = AlertDialog.Builder(activity)
-            .setTitle("🧪 Tester JOI 4.5 Mikro AI")
-            .setView(box)
-            .setPositiveButton("Sprawdź wektor 384D", null)
-            .setNeutralButton("Wykonaj komendę") { d, _ ->
-                val q = input.text?.toString()?.trim().orEmpty()
-                hideKeyboard(activity, input)
-                if (q.isNotBlank()) JoiAssistant.handleTextCommand(appCtx, q)
-                d.dismiss()
-            }
-            .setNegativeButton("Zamknij", null)
-            .create()
-
-        dlg.show()
-        dlg.getButton(AlertDialog.BUTTON_POSITIVE)?.setOnClickListener {
+        runBtn.setOnClickListener {
             val q = input.text?.toString()?.trim().orEmpty()
             if (q.isBlank()) return@setOnClickListener
-            resultTv.text = "Obliczanie embeddingu 384D ONNX..."
-            uiScope.launch {
-                val diag = withContext(Dispatchers.IO) {
-                    JoiSemanticEngine.runDiagnosticProbe(appCtx, q)
+            hideKeyboard(activity, input)
+            outputTv.text = "Analizuję: „$q”..."
+            bridgeScope.launch {
+                val outcome = withContext(Dispatchers.IO) {
+                    JoiNluRouter.parseAndExecute(appCtx, q, allowLearnedLookup = true)
                 }
-                resultTv.text = diag
+                val formattedReport: String = buildString {
+                    appendLine("Wejście: „$q”")
+                    appendLine("Intencja: ${outcome.matchedIntent.name}")
+                    appendLine("Akcja: ${outcome.executedActionSummary}")
+                    appendLine("Odpowiedź Joi: ${outcome.spokenReply}")
+                    if (outcome.nluDiagnosticJson.isNotBlank()) {
+                        appendLine("Diagnostyka: ${outcome.nluDiagnosticJson}")
+                    }
+                }
+                outputTv.text = formattedReport
             }
         }
+
+        AlertDialog.Builder(activity)
+            .setTitle("🧪 Tester komend JOI 4.5")
+            .setView(box)
+            .setNegativeButton("Zamknij", null)
+            .show()
     }
 
-    /**
-     * Testuje plik res/raw/joi_startup.mp3 z podbiciem LoudnessEnhancer (+800 mB = +8 dB),
-     * niezależnie od otwierania mikrofonu SpeechRecognizer.
-     */
-    private fun playStartupSoundPreview(activity: Activity) {
-        stopStartupSoundPreview()
+    private fun playBoostedStartupTest(activity: Activity) {
         val appCtx = activity.applicationContext
-        val rawId = appCtx.resources.getIdentifier("joi_startup", "raw", appCtx.packageName)
-        if (rawId == 0) {
+        runCatching {
+            testLoudnessEnhancer?.release()
+            testStartupPlayer?.release()
+        }
+        testLoudnessEnhancer = null
+        testStartupPlayer = null
+
+        val resId = appCtx.resources.getIdentifier("joi_startup", "raw", appCtx.packageName)
+        if (resId == 0) {
             Toast.makeText(
                 activity,
-                "Brak pliku app/src/main/res/raw/joi_startup.mp3 w tej kompilacji APK.",
+                "Brak pliku app/src/main/res/raw/joi_startup.mp3 w tej kompilacji.",
                 Toast.LENGTH_LONG
             ).show()
             return
         }
 
         runCatching {
+            val afd = appCtx.resources.openRawResourceFd(resId) ?: return
             val mp = MediaPlayer()
-            activeStartupPreviewPlayer = mp
             mp.setAudioAttributes(
                 AudioAttributes.Builder()
                     .setUsage(AudioAttributes.USAGE_MEDIA)
                     .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
                     .build()
             )
-            appCtx.resources.openRawResourceFd(rawId)?.use { afd ->
-                mp.setDataSource(afd.fileDescriptor, afd.startOffset, afd.length)
-            }
+            mp.setDataSource(afd.fileDescriptor, afd.startOffset, afd.length)
+            afd.close()
             mp.setVolume(1.0f, 1.0f)
-            mp.setOnCompletionListener { stopStartupSoundPreview() }
-            mp.setOnErrorListener { _, _, _ ->
-                stopStartupSoundPreview()
-                true
-            }
             mp.prepare()
-            runCatching {
-                activeStartupEnhancer = LoudnessEnhancer(mp.audioSessionId).apply {
-                    setTargetGain(800)
+
+            val enhancer = runCatching {
+                LoudnessEnhancer(mp.audioSessionId).apply {
+                    setTargetGain(800) // +8.0 dB
                     enabled = true
+                }
+            }.getOrNull()
+
+            testStartupPlayer = mp
+            testLoudnessEnhancer = enhancer
+
+            mp.setOnCompletionListener { player ->
+                runCatching { enhancer?.release() }
+                runCatching { player.release() }
+                if (testStartupPlayer === player) {
+                    testStartupPlayer = null
+                    testLoudnessEnhancer = null
                 }
             }
             mp.start()
-            Toast.makeText(activity, "🔊 Odtwarzam joi_startup.mp3 (+8 dB)...", Toast.LENGTH_SHORT).show()
+            Toast.makeText(activity, "🔊 Odtwarzam joi_startup.mp3 (+8 dB)", Toast.LENGTH_SHORT).show()
         }.onFailure { err ->
-            stopStartupSoundPreview()
-            Toast.makeText(activity, "Błąd odtwarzania MP3: ${err.message}", Toast.LENGTH_LONG).show()
+            Toast.makeText(activity, "Błąd odtwarzania MP3: ${err.message}", Toast.LENGTH_SHORT).show()
         }
-    }
-
-    private fun stopStartupSoundPreview() {
-        runCatching { activeStartupEnhancer?.release() }
-        activeStartupEnhancer = null
-        runCatching {
-            activeStartupPreviewPlayer?.stop()
-            activeStartupPreviewPlayer?.release()
-        }
-        activeStartupPreviewPlayer = null
     }
 
     private fun showAttachNoteToLastLogDialog(activity: Activity, onSaved: () -> Unit) {
